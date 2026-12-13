@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::Stream;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::{authenticate, epoch_secs, error_response, Auth, AppState};
@@ -141,6 +142,30 @@ pub async fn list_models(State(state): State<AppState>, request: Request) -> Res
     Json(json!({"object": "list", "data": data})).into_response()
 }
 
+/// Derive a sticky-cache key for clients that never send `x-relay-cache-key`.
+///
+/// The messages array is the conversation's only identity, so we hash it here
+/// instead of requiring a header. Only the conversation's *opening prefix*
+/// (system + first user message) feeds the hash: hashing the full history
+/// would change on every appended turn and re-pin the conversation each time.
+/// The prefix is also exactly what a backend prefix cache stores, so an
+/// append-only conversation keeps hitting the warm worker.
+///
+/// Collisions are benign: two conversations that open identically share a key
+/// and therefore share a worker's prefix cache — correct, not harmful. The
+/// content is hashed and discarded (key -> LRU map only); nothing is stored.
+fn derive_cache_key(model: &str, body: &Value) -> String {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(model.as_bytes());
+    for message in messages.iter().take(2) {
+        hasher.update(serde_json::to_vec(message).unwrap_or_default());
+    }
+    hex::encode(hasher.finalize())
+}
+
 pub async fn chat_completions(State(state): State<AppState>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
@@ -179,7 +204,11 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     };
     let preference = preference_for(&headers, options);
     let cache_key = headers.get("x-relay-cache-key")
-        .and_then(|v| v.to_str().ok()).map(str::to_string);
+        .and_then(|v| v.to_str().ok()).map(str::to_string)
+        .or_else(|| {
+            let derived = derive_cache_key(&model, &parsed);
+            if derived.is_empty() { None } else { Some(derived) }
+        });
     let (session, rx) = Session::new(
         caller, key_id, options.min_context, preference.clone(), cache_key, model.clone(),
         parsed, JobKind::Chat);
@@ -236,5 +265,49 @@ async fn decision_response(state: &AppState, session: &Session, lease: &Arc<Leas
         Ok(response) => response,
         Err(_) => error_response(
             RelayError::new(500, "response_build", "Failed to build the response.")),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn derived_key_is_stable_for_appends() {
+        let turn1 = json!({"model": "m", "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hello"}
+        ]});
+        let turn2 = json!({"model": "m", "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi there"},
+            {"role": "user", "content": "how are you"}
+        ]});
+        let a = derive_cache_key("m", &turn1);
+        let b = derive_cache_key("m", &turn2);
+        assert_eq!(a, b, "appending turns must not change the derived key");
+        assert_eq!(a.len(), 64, "hex sha256");
+    }
+
+    #[test]
+    fn derived_key_separates_models_and_openings() {
+        let base = json!({"messages": [
+            {"role": "user", "content": "hello"}
+        ]});
+        let other_opening = json!({"messages": [
+            {"role": "user", "content": "hi"}
+        ]});
+        let m = derive_cache_key("model-a", &base);
+        let n = derive_cache_key("model-b", &base);
+        let o = derive_cache_key("model-a", &other_opening);
+        assert_ne!(m, n, "different models must differ");
+        assert_ne!(m, o, "different openings must differ");
+    }
+
+    #[test]
+    fn derived_key_empty_without_messages() {
+        let no_messages = json!({"model": "m"});
+        assert!(derive_cache_key("m", &no_messages).is_empty());
     }
 }
