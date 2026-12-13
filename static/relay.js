@@ -134,18 +134,29 @@ function render(data) {
       ? 'Paused — click to bring this worker back online'
       : 'Online — click to pause routing to this worker';
     pill.addEventListener('click', () => toggleWorker(worker.id));
-    const cooldownHeld = worker.effective_busy != null && worker.effective_busy > worker.busy;
-    const cooldownNote = worker.cooldown_remaining_secs > 0
-      ? ` (cooldown ${Math.ceil(worker.cooldown_remaining_secs / 60)}m)` : '';
-    const busyDisplay = cooldownHeld
-      ? `<span title="Cooldown held for cache affinity${worker.cooldown_remaining_secs ? ', expires in ' + Math.ceil(worker.cooldown_remaining_secs / 60) + 'm' : ''}">${worker.effective_busy}</span>`
-      : worker.busy;
-    const lastReq = worker.last_request
-      ? time.format(worker.last_request * 1000) + cooldownNote
-      : '—';
+    // Last request: relative "N min ago" while the cache cooldown is still
+    // active (tooltip: cache expiry); absolute timestamp once it expires.
+    let lastReq = '—';
+    let lastReqTitle = '';
+    if (worker.last_request) {
+      const cdLeft = worker.cooldown_remaining_secs || 0;
+      if (cdLeft > 0) {
+        const totalMin = data.cooldown_minutes || 10;
+        const agoMin = Math.max(1, Math.round(totalMin - cdLeft / 60));
+        lastReq = agoMin >= 60
+          ? `${Math.floor(agoMin / 60)}h ${agoMin % 60}m ago`
+          : `${agoMin} min ago`;
+        lastReqTitle = `Cache expires in ${Math.ceil(cdLeft / 60)} min`;
+      } else {
+        lastReq = time.format(worker.last_request * 1000);
+      }
+    }
+    const lastCell = document.createElement('td');
+    lastCell.textContent = lastReq;
+    if (lastReqTitle) lastCell.title = lastReqTitle;
     return row([
       worker.name, worker.owner, worker.models.join(', '),
-      busyDisplay, lastReq, speed(worker.benchmark), speed(worker.average),
+      `${worker.busy} / ${worker.slots}`, lastCell, speed(worker.benchmark), speed(worker.average),
       pill,
     ]);
   });
