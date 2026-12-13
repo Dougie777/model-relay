@@ -150,6 +150,7 @@ pub struct WorkerState {
     pub contexts: HashMap<String, u64>,
     pub connected_at: f64,
     pub last_assigned: AtomicU64,
+    pub last_request: AtomicU64,
     pub cmd: mpsc::UnboundedSender<ServerFrame>,
     pub closing: AtomicBool,
     pub paused: AtomicBool,
@@ -169,6 +170,7 @@ impl WorkerState {
             contexts,
             connected_at: epoch(),
             last_assigned: AtomicU64::new(0),
+            last_request: AtomicU64::new(0),
             cmd,
             closing: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -183,6 +185,43 @@ impl WorkerState {
 
     fn free(&self) -> bool {
         self.busy() < self.slots as usize
+    }
+
+    /// Effective free-slot count honouring the cache-affinity cooldown:
+    /// a worker used within `cooldown_minutes` counts as holding a slot,
+    /// so routing prefers workers already warm for the same conversation
+    /// instead of scattering requests and losing prompt-cache state.
+    fn cooldown_free(&self, cooldown_minutes: u64) -> usize {
+        let held = if cooldown_minutes > 0 {
+            let last = self.last_request.load(Ordering::Relaxed);
+            if last > 0 && (epoch() as u64).saturating_sub(last) < cooldown_minutes * 60 {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        (self.slots as usize)
+            .saturating_sub(self.busy())
+            .saturating_sub(held)
+    }
+
+    /// Free slots counting cooldown-held slots, with a fallback: when no
+    /// worker slot is available under cooldown, routing may still use a
+    /// cooldown-held worker rather than fail the request.
+    fn soft_free(&self, cooldown_minutes: u64) -> bool {
+        self.cooldown_free(cooldown_minutes) > 0
+    }
+
+    /// Seconds of cooldown remaining (0 if never used or expired). Dashboard only.
+    fn cooldown_remaining(&self, cooldown_minutes: u64) -> u64 {
+        let last = self.last_request.load(Ordering::Relaxed);
+        if last == 0 || cooldown_minutes == 0 {
+            return 0;
+        }
+        let elapsed = (epoch() as u64).saturating_sub(last);
+        (cooldown_minutes * 60).saturating_sub(elapsed)
     }
 
     fn speed_view(&self) -> (Option<f64>, f64, usize) {
@@ -258,6 +297,9 @@ pub fn human_context(value: u64) -> String {
 pub struct RelayCore {
     inner: Mutex<Core>,
     pub waiting: AtomicUsize,
+    /// Cache-affinity cooldown: a worker used within this window keeps its
+    /// slots "held" so follow-up requests stay on the same machine (KV cache).
+    pub cooldown_minutes: AtomicU64,
     usage: Arc<UsageStore>,
     changed: Notify,
 }
@@ -267,6 +309,7 @@ impl RelayCore {
         Arc::new(Self {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(crate::protocol::DEFAULT_COOLDOWN_MINUTES),
             usage,
             changed: Notify::new(),
         })
@@ -291,6 +334,7 @@ impl RelayCore {
     fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>, core: &mut Core) -> Arc<Lease> {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
+        worker.last_request.store(epoch() as u64, Ordering::Relaxed);
         let lease = Arc::new(Lease::new(session, worker.id.clone()));
         core.jobs.insert(lease.id.clone(), lease.clone());
         worker.job_count.fetch_add(1, Ordering::Relaxed);
@@ -445,7 +489,11 @@ impl RelayCore {
                 };
                 own.sort_by(|a, b| key_cmp(&rank(a), &rank(b)));
                 rest.sort_by(|a, b| key_cmp(&rank(a), &rank(b)));
-                if let Some(worker) = own.iter().find(|w| w.free()) {
+                let cooldown_minutes = self.cooldown_minutes.load(Ordering::Relaxed);
+                if let Some(worker) = own.iter()
+                    .find(|w| w.free() && w.soft_free(cooldown_minutes))
+                    .or_else(|| own.iter().find(|w| w.free()))
+                {
                     return Ok(self.lease_locked(session.clone(), worker, &mut core));
                 }
                 let victim: Option<Arc<Lease>> = if allow_preempt {
@@ -472,7 +520,10 @@ impl RelayCore {
                 };
                 if let Some(job) = victim {
                     Choice::Preempt(job)
-                } else if let Some(worker) = rest.iter().find(|w| w.free()) {
+                } else if let Some(worker) = rest.iter()
+                    .find(|w| w.free() && w.soft_free(cooldown_minutes))
+                    .or_else(|| rest.iter().find(|w| w.free()))
+                {
                     Choice::Lease(self.lease_locked(session.clone(), worker, &mut core))
                 } else {
                     if self.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
@@ -747,11 +798,16 @@ impl RelayCore {
         workers.sort_by(|a, b| a.name.cmp(&b.name));
         let worker_json: Vec<serde_json::Value> = workers.iter().map(|worker| {
             let (benchmark, average, samples) = worker.speed_view();
+            let cooldown_minutes = self.cooldown_minutes.load(Ordering::Relaxed);
+            let last_request = worker.last_request.load(Ordering::Relaxed);
             serde_json::json!({
                 "id": worker.id, "name": worker.name, "owner": worker.owner,
                 "models": worker.models, "slots": worker.slots, "busy": worker.busy(),
+                "effective_busy": worker.slots.saturating_sub(worker.cooldown_free(cooldown_minutes) as u32),
                 "since": worker.connected_at, "paused": worker.paused.load(Ordering::Relaxed), "benchmark": benchmark,
                 "average": average, "samples": samples,
+                "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
+                "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
             })
         }).collect();
         let activity: Vec<serde_json::Value> = core.activity.iter().map(|entry| serde_json::json!({
@@ -760,6 +816,7 @@ impl RelayCore {
         })).collect();
         serde_json::json!({
             "workers": worker_json,
+            "cooldown_minutes": self.cooldown_minutes.load(Ordering::Relaxed),
             "counts": {
                 "requests": core.counters.requests, "succeeded": core.counters.succeeded,
                 "failed": core.counters.failed, "preempts": core.counters.preempts,

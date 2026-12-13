@@ -47,8 +47,18 @@ async fn main() -> Result<()> {
         Ok(usage) => Arc::new(usage),
         Err(err) => anyhow::bail!("cannot open usage file {usage_file}: {err}"),
     };
+    let core = RelayCore::new(usage.clone());
+    if let Ok(raw) = std::env::var("RELAY_COOLDOWN_MINUTES") {
+        match raw.trim().parse::<u64>() {
+            Ok(minutes) => {
+                core.cooldown_minutes.store(minutes, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!("worker cache-affinity cooldown set to {minutes} minutes");
+            }
+            Err(err) => tracing::warn!("ignoring invalid RELAY_COOLDOWN_MINUTES {raw:?}: {err}"),
+        }
+    }
     let state = AppState::new(
-        RelayCore::new(usage.clone()),
+        core,
         registry,
         keys,
         usage,
