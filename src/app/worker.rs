@@ -72,8 +72,8 @@ fn validate_register(owner: &Owner, protocol: u32, who: &str, name: &str, slots:
 }
 
 async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
-    let Some(WorkerFrame::Register { protocol, owner: who, name, slots, models, contexts }) =
-        recv_frame(&mut socket).await
+    let Some(WorkerFrame::Register { protocol, owner: who, name, slots, models, contexts,
+                                     vision }) = recv_frame(&mut socket).await
     else {
         return;
     };
@@ -87,9 +87,12 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
     let contexts: HashMap<String, u64> = contexts.into_iter()
         .filter(|(model, ctx)| models.contains(model) && *ctx > 0 && *ctx <= MAX_CONTEXT)
         .collect();
+    let vision: HashMap<String, bool> = vision.into_iter()
+        .filter(|(model, capable)| models.contains(model) && *capable)
+        .collect();
     let (cmd, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let worker = match state.core.attach(WorkerState::new(
-        name, owner.name.clone(), slots, models, contexts, cmd)) {
+        name, owner.name.clone(), slots, models, contexts, vision, cmd)) {
         Ok(worker) => worker,
         Err(err) => {
             let _ = socket.send(Message::text(err.payload().to_string())).await;

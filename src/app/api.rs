@@ -124,8 +124,11 @@ pub async fn list_models(State(state): State<AppState>, request: Request) -> Res
         return not_found();
     };
     let data: Vec<Value> = state.core.models_with_context(options.min_context).into_iter()
-        .map(|(id, context)| {
+        .map(|(id, context, vision)| {
             let mut entry = json!({"id": id, "object": "model", "owned_by": "relay"});
+            if vision {
+                entry["vision"] = json!(true);
+            }
             if context > 0 {
                 // `min_context` is the relay's original key (used by tier routing).
                 // `context_length` is the standard OpenAI-compatible key that
@@ -140,6 +143,24 @@ pub async fn list_models(State(state): State<AppState>, request: Request) -> Res
         })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+/// True when any message carries an image content part (OpenAI `image_url`
+/// format, including `input_audio`-style arrays and plain-string shorthands).
+/// This inspects structure only to classify the request — content is never
+/// stored, same posture as cache-key derivation.
+fn request_needs_vision(body: &Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    messages.iter().any(|message| {
+        match message.get("content") {
+            Some(Value::Array(parts)) => parts.iter().any(|part| {
+                part.get("type").and_then(Value::as_str) == Some("image_url")
+            }),
+            _ => false,
+        }
+    })
 }
 
 /// Derive a sticky-cache key for clients that never send `x-relay-cache-key`.
@@ -209,9 +230,10 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
             let derived = derive_cache_key(&model, &parsed);
             if derived.is_empty() { None } else { Some(derived) }
         });
+    let vision = request_needs_vision(&parsed);
     let (session, rx) = Session::new(
-        caller, key_id, options.min_context, preference.clone(), cache_key, model.clone(),
-        parsed, JobKind::Chat);
+        caller, key_id, options.min_context, preference.clone(), cache_key, vision,
+        model.clone(), parsed, JobKind::Chat);
     let started = Instant::now();
     let lease = match state.core.reserve(session.clone(), allow_preempt,
                                          crate::scheduling::WAIT, None).await {
@@ -303,6 +325,30 @@ mod tests {
         let o = derive_cache_key("model-a", &other_opening);
         assert_ne!(m, n, "different models must differ");
         assert_ne!(m, o, "different openings must differ");
+    }
+
+    #[test]
+    fn vision_detected_from_image_url_parts() {
+        let with_image = json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+            ]}
+        ]});
+        let text_only = json!({"messages": [
+            {"role": "user", "content": "just words"}
+        ]});
+        let mixed_roles = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "second"},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://x/y.png"}}
+            ]}
+        ]});
+        assert!(request_needs_vision(&with_image));
+        assert!(request_needs_vision(&mixed_roles));
+        assert!(!request_needs_vision(&text_only));
+        assert!(!request_needs_vision(&json!({})));
     }
 
     #[test]

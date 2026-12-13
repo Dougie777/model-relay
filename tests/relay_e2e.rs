@@ -52,13 +52,22 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
 async fn fake_worker(url: String, bearer: String, owner: String, name: String,
                      models: Vec<String>, contexts: HashMap<String, u64>, content: String,
                      ready: mpsc::Sender<()>) {
+    fake_worker_vision(url, bearer, owner, name, models, contexts, HashMap::new(), content, ready)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fake_worker_vision(url: String, bearer: String, owner: String, name: String,
+                     models: Vec<String>, contexts: HashMap<String, u64>,
+                     vision: HashMap<String, bool>, content: String,
+                     ready: mpsc::Sender<()>) {
     let mut request = url.into_client_request().unwrap();
     request.headers_mut().insert("Authorization",
         HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
     let Ok((mut ws, _response)) = connect_async(request).await else { return };
 
     let register = WorkerFrame::Register { protocol: PROTOCOL, owner, name, slots: 2, models,
-                                           contexts };
+                                           contexts, vision };
     if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
         return;
     }
@@ -140,6 +149,75 @@ async fn routes_chat_to_owner_worker() {
     assert_eq!(body["choices"][0]["message"]["content"], "hello from w1");
 
     worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn vision_requests_route_to_vision_capable_worker() {
+    let server = start_server("vision", &[("alice", "alice-password-1")]).await;
+    let (t_tx, mut t_rx) = mpsc::channel::<()>(1);
+    let (v_tx, mut v_rx) = mpsc::channel::<()>(1);
+    // Text-only worker registered first so naive ranking would prefer it.
+    let w_text = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "text-w".to_string(),
+        vec!["vis-model".to_string()], HashMap::new(), "text-only reply".to_string(), t_tx));
+    let mut vision_map = HashMap::new();
+    vision_map.insert("vis-model".to_string(), true);
+    let w_vision = tokio::spawn(fake_worker_vision(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "vision-w".to_string(),
+        vec!["vis-model".to_string()], HashMap::new(), vision_map,
+        "vision reply".to_string(), v_tx));
+    t_rx.recv().await.unwrap();
+    v_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    // Plain text request: either worker may serve it.
+    let text_body = chat_completion(server.port, "alice-password-1", "vis-model").await;
+    assert!(text_body["choices"][0]["message"]["content"].as_str().is_some());
+
+    // Image request: must land on the vision-capable worker only.
+    let response = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth("alice-password-1")
+        .json(&serde_json::json!({
+            "model": "vis-model",
+            "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "what is this?" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } },
+            ] }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "vision reply");
+
+    // A vision request when NO worker supports vision => 503 no_vision_worker.
+    let w_text2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "text-w2".to_string(),
+        vec!["other-model".to_string()], HashMap::new(), "x".to_string(),
+        mpsc::channel::<()>(1).0));
+    let response = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth("alice-password-1")
+        .json(&serde_json::json!({
+            "model": "other-model",
+            "messages": [{ "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } },
+            ] }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 503);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "no_vision_worker");
+
+    w_text.abort();
+    w_vision.abort();
+    w_text2.abort();
     let _ = std::fs::remove_file(&server.path);
 }
 

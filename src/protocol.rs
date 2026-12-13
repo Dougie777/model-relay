@@ -111,6 +111,10 @@ pub enum WorkerFrame {
         models: Vec<String>,
         #[serde(default)]
         contexts: HashMap<String, u64>,
+        /// Models this machine can serve with image inputs (model -> vision).
+        /// Workers that don't send this field are assumed text-only.
+        #[serde(default)]
+        vision: HashMap<String, bool>,
     },
     Stats {
         id: String,

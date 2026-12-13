@@ -48,6 +48,12 @@ loopback), so machines behind NAT or firewalls need no ports forwarded.
 - **Fast / slow pools** — rank workers by measured speed; `fast` requests
   fall back to any free matching worker, `slow` requests prefer the
   leisurely ones.
+- **Vision-aware routing** — workers advertise which of their models accept
+  image inputs (auto-detected from Ollama/llama.cpp, or declared with
+  `--vision NAME`); a request containing `image_url` content parts is routed
+  only to workers whose model supports vision, and `/v1/models` reports
+  `vision: true` for models any connected worker can serve. Requests with no
+  vision-capable worker get a clean `503 no_vision_worker`.
 - **Speed measurement** — a synthetic benchmark on worker connect plus a
   rolling window of real tok/s samples from traffic.
 - **Prompt-cache friendly** — send `x-relay-cache-key` and the session stays
@@ -205,6 +211,11 @@ silently under-serves. The `x-relay-preference` header still overrides the
 Optional request headers:
 
 - `x-relay-preference: fastest|slowest` — override pool preference.
+
+Vision routing is automatic: any message whose `content` is an array containing
+an `image_url` part marks the request as needing a vision-capable worker. The
+relay inspects message structure only to classify it (same posture as cache-key
+derivation) — content is never stored.
 - `x-relay-cache-key: <string>` — pin this conversation to the worker that
   served it before (prompt-cache affinity). Optional: when omitted, the relay
   derives a key server-side from the conversation's opening messages (model +

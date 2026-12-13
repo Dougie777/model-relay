@@ -42,9 +42,13 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     models: Vec<String>,
     /// Declare a context window as NAME=SIZE (e.g. qwen4=1m or my-model=262144);
-    /// k/m suffixes are binary (256k = 262144). Overrides auto-detection.
+    /// k/m suffixes are binary (262k = 262144). Overrides auto-detection.
     #[arg(long, value_delimiter = ',')]
     context: Vec<String>,
+    /// Advertise NAME as vision-capable (accepts image inputs); auto-detected
+    /// from the backend when omitted. Pass NAME=off to force text-only.
+    #[arg(long, value_delimiter = ',')]
+    vision: Vec<String>,
 }
 
 fn valid_server(server: &str) -> bool {
@@ -140,6 +144,57 @@ async fn detect_ollama_context(client: &reqwest::Client, backend: &str,
     }
 }
 
+/// True when a model can accept image inputs. Checks the model family first
+/// (cheap, no network), then asks the backend: Ollama reports a `vision`
+/// projector in /api/show; llama.cpp-style backends expose it via /props.
+async fn detect_vision(client: &reqwest::Client, backend: &str, model: &str) -> Option<bool> {
+    let lower = model.to_ascii_lowercase();
+    let families = [
+        "llava", "bakllava", "minicpm-v", "moondream", "qwen2-vl", "qwen2.5-vl",
+        "qwen2vl", "qwen2_5_vl", "qwen-vl", "qwen2-audio", "omnillama", "vision",
+        "clip", "siglip", "gemma3", "paligemma", "janus", "ovis", "internvl",
+        "granite vision", "florence", "moondream", "miqu", "llama4", "gemma-3",
+    ];
+    if families.iter().any(|family| lower.contains(family)) {
+        return Some(true);
+    }
+    let root = backend.trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    // Ollama: model_info carries "<projector>.projected_in" for vision models.
+    if let Ok(response) = client.post(format!("{root}/api/show"))
+        .json(&serde_json::json!({"model": model}))
+        .send().await
+    {
+        if let Ok(value) = response.json::<Value>().await {
+            if let Some(info) = value.get("model_info").and_then(Value::as_object) {
+                for (key, _) in info {
+                    if key.ends_with(".projected_in") {
+                        return Some(true);
+                    }
+                }
+            }
+            // Some builds list capabilities in `capabilities`.
+            if let Some(list) = value.get("capabilities").and_then(Value::as_array) {
+                if list.iter().any(|cap| cap.as_str() == Some("vision")
+                    || cap.as_str() == Some("image"))
+                {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+    }
+    // llama.cpp /props: multimodal projectors present => vision.
+    let mut url = url::Url::parse(&format!("{root}/props")).ok()?;
+    url.query_pairs_mut().append_pair("model", model);
+    let response = client.get(url.as_str()).send().await.ok()?;
+    let value: Value = response.json().await.ok()?;
+    if value.get("multimodal_projector").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        return Some(true);
+    }
+    Some(false)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -200,10 +255,39 @@ async fn main() -> Result<()> {
     for (model, value) in &contexts {
         tracing::info!("context window for {model}: {value} tokens");
     }
+    let mut vision: HashMap<String, bool> = HashMap::new();
+    for entry in &cli.vision {
+        match entry.split_once('=') {
+            Some((model, flag)) => {
+                let capable = !matches!(flag.trim().to_ascii_lowercase().as_str(),
+                    "off" | "false" | "no" | "0" | "text");
+                vision.insert(model.trim().to_string(), capable);
+            }
+            None => {
+                vision.insert(entry.trim().to_string(), true);
+            }
+        }
+    }
+    for model in &models {
+        if vision.contains_key(model) {
+            continue;
+        }
+        match detect_vision(&client, &cli.backend, model).await {
+            Some(true) => {
+                vision.insert(model.clone(), true);
+                tracing::info!("{model} detected as vision-capable");
+            }
+            Some(false) => {}
+            None => tracing::warn!(
+                "could not detect vision support for {model}; treating as text-only"),
+        }
+    }
+    vision.retain(|model, _| models.iter().any(|advertised| advertised == model));
 
     let mut backoff = Duration::from_secs(1);
     loop {
-        match run_connection(&endpoint, &cli, &password, &name, slots, &models, &contexts, &client).await {
+        match run_connection(&endpoint, &cli, &password, &name, slots, &models, &contexts,
+                             &vision, &client).await {
             Ok(()) => {
                 tracing::warn!("disconnected from the relay; reconnecting");
                 backoff = Duration::from_secs(1);
@@ -218,6 +302,7 @@ async fn main() -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, slots: u32,
                         models: &[String], contexts: &HashMap<String, u64>,
+                        vision: &HashMap<String, bool>,
                         client: &reqwest::Client) -> Result<()> {
     let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert("Authorization",
@@ -231,6 +316,7 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
         slots,
         models: models.to_vec(),
         contexts: contexts.clone(),
+        vision: vision.clone(),
     };
     if ws.send(Message::text(serde_json::to_string(&register)?)).await.is_err() {
         bail!("could not send the registration frame");

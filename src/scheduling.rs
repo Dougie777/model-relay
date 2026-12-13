@@ -56,6 +56,8 @@ pub struct Session {
     pub min_context: u64,
     pub preference: String,
     pub cache_key: Option<String>,
+    /// True when the request carries image_url content parts.
+    pub vision: bool,
     pub model: String,
     pub body: serde_json::Value,
     pub kind: JobKind,
@@ -71,6 +73,7 @@ impl Session {
         min_context: u64,
         preference: String,
         cache_key: Option<String>,
+        vision: bool,
         model: String,
         body: serde_json::Value,
         kind: JobKind,
@@ -82,6 +85,7 @@ impl Session {
             min_context,
             preference,
             cache_key,
+            vision,
             model,
             body,
             kind,
@@ -148,6 +152,9 @@ pub struct WorkerState {
     pub slots: u32,
     pub models: Vec<String>,
     pub contexts: HashMap<String, u64>,
+    /// model -> whether this worker's backend accepts image inputs.
+    /// Missing entries mean text-only (never vision-routed).
+    pub vision: HashMap<String, bool>,
     pub connected_at: f64,
     pub last_assigned: AtomicU64,
     pub last_request: AtomicU64,
@@ -160,7 +167,8 @@ pub struct WorkerState {
 
 impl WorkerState {
     pub fn new(name: String, owner: String, slots: u32, models: Vec<String>,
-               contexts: HashMap<String, u64>, cmd: mpsc::UnboundedSender<ServerFrame>) -> Self {
+               contexts: HashMap<String, u64>, vision: HashMap<String, bool>,
+               cmd: mpsc::UnboundedSender<ServerFrame>) -> Self {
         Self {
             id: String::new(),
             name,
@@ -168,6 +176,7 @@ impl WorkerState {
             slots,
             models,
             contexts,
+            vision,
             connected_at: epoch(),
             last_assigned: AtomicU64::new(0),
             last_request: AtomicU64::new(0),
@@ -445,6 +454,8 @@ impl RelayCore {
                     .filter(|w| !w.closing.load(Ordering::Relaxed)
                         && !w.paused.load(Ordering::Relaxed)
                         && w.models.iter().any(|m| m == &session.model)
+                        && (!session.vision
+                            || w.vision.get(&session.model).copied().unwrap_or(false))
                         && (session.min_context == 0
                             || w.contexts.get(&session.model).copied().unwrap_or(0)
                                 >= session.min_context)
@@ -452,7 +463,11 @@ impl RelayCore {
                     .cloned()
                     .collect();
                 if eligible.is_empty() {
-                    return Err(if session.min_context > 0 {
+                    return Err(if session.vision {
+                        RelayError::new(503, "no_vision_worker",
+                            format!("No connected worker serves {} with vision support.",
+                                session.model))
+                    } else if session.min_context > 0 {
                         RelayError::new(503, "no_worker_sized",
                             format!("No connected worker serves {} with at least {} context.",
                                 session.model, human_context(session.min_context)))
@@ -722,7 +737,7 @@ impl RelayCore {
             "temperature": 0,
         });
         let (session, mut rx) = Session::new(
-            None, None, 0, SPEED_FASTEST.to_string(), None, model, body, JobKind::Benchmark);
+            None, None, 0, SPEED_FASTEST.to_string(), None, false, model, body, JobKind::Benchmark);
         let lease = match self.reserve(session, false, Duration::from_secs(2), None).await {
             Ok(lease) => lease,
             Err(_) => return,
@@ -764,18 +779,24 @@ impl RelayCore {
         }
     }
 
-    pub fn models_with_context(&self, min_context: u64) -> Vec<(String, u64)> {
+    /// (model, best context, any-worker-vision) filtered by min_context.
+    pub fn models_with_context(&self, min_context: u64) -> Vec<(String, u64, bool)> {
         let core = self.lock();
         let mut contexts: HashMap<String, u64> = HashMap::new();
+        let mut vision: HashMap<String, bool> = HashMap::new();
         for worker in core.workers.values() {
             for model in &worker.models {
                 let known = worker.contexts.get(model).copied().unwrap_or(0);
                 let entry = contexts.entry(model.clone()).or_insert(0);
                 *entry = (*entry).max(known);
+                let capable = worker.vision.get(model).copied().unwrap_or(false);
+                let entry = vision.entry(model.clone()).or_insert(false);
+                *entry = *entry || capable;
             }
         }
-        let mut pairs: Vec<(String, u64)> = contexts.into_iter()
-            .filter(|(_, best)| min_context == 0 || *best >= min_context)
+        let mut pairs: Vec<(String, u64, bool)> = contexts.into_iter()
+            .map(|(model, best)| (model.clone(), best, vision.get(&model).copied().unwrap_or(false)))
+            .filter(|(_, best, _)| min_context == 0 || *best >= min_context)
             .collect();
         pairs.sort();
         pairs
@@ -802,7 +823,11 @@ impl RelayCore {
             let last_request = worker.last_request.load(Ordering::Relaxed);
             serde_json::json!({
                 "id": worker.id, "name": worker.name, "owner": worker.owner,
-                "models": worker.models, "slots": worker.slots, "busy": worker.busy(),
+                "models": worker.models,
+                "vision": worker.models.iter()
+                    .map(|model| serde_json::json!({"model": model, "vision": worker.vision.get(model).copied().unwrap_or(false)}))
+                    .collect::<Vec<_>>(),
+                "slots": worker.slots, "busy": worker.busy(),
                 "effective_busy": worker.slots.saturating_sub(worker.cooldown_free(cooldown_minutes) as u32),
                 "since": worker.connected_at, "paused": worker.paused.load(Ordering::Relaxed), "benchmark": benchmark,
                 "average": average, "samples": samples,
