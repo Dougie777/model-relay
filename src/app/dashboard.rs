@@ -168,3 +168,18 @@ pub async fn toggle_worker_pause(State(state): State<AppState>, headers: HeaderM
         None => error_response(RelayError::new(404, "not_found", "No such worker.")),
     }
 }
+
+pub async fn set_cooldown(State(state): State<AppState>, headers: HeaderMap,
+                          Json(body): Json<Value>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to change relay settings.");
+    }
+    let minutes = match body.get("minutes").and_then(Value::as_u64) {
+        Some(minutes) if minutes <= 1440 => minutes,
+        _ => return error_response(
+            RelayError::new(400, "invalid_value",
+                "minutes must be a number between 0 and 1440.")),
+    };
+    state.core.cooldown_minutes.store(minutes, std::sync::atomic::Ordering::Relaxed);
+    (StatusCode::OK, Json(json!({"ok": true, "cooldown_minutes": minutes}))).into_response()
+}

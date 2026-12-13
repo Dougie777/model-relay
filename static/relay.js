@@ -134,13 +134,22 @@ function render(data) {
       ? 'Paused — click to bring this worker back online'
       : 'Online — click to pause routing to this worker';
     pill.addEventListener('click', () => toggleWorker(worker.id));
+    const cooldownHeld = worker.effective_busy != null && worker.effective_busy > worker.busy;
+    const cooldownNote = worker.cooldown_remaining_secs > 0
+      ? ` (cooldown ${Math.ceil(worker.cooldown_remaining_secs / 60)}m)` : '';
+    const busyDisplay = cooldownHeld
+      ? `<span title="Cooldown held for cache affinity${worker.cooldown_remaining_secs ? ', expires in ' + Math.ceil(worker.cooldown_remaining_secs / 60) + 'm' : ''}">${worker.effective_busy}</span>`
+      : worker.busy;
+    const lastReq = worker.last_request
+      ? time.format(worker.last_request * 1000) + cooldownNote
+      : '—';
     return row([
       worker.name, worker.owner, worker.models.join(', '),
-      `${worker.busy} / ${worker.slots}`, speed(worker.benchmark), speed(worker.average),
+      busyDisplay, lastReq, speed(worker.benchmark), speed(worker.average),
       pill,
     ]);
   });
-  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 7));
+  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 8));
   byId('worker-rows').replaceChildren(...workerRows);
   renderOwners(data.owners || []);
   renderKeys(data.keys || [], data.owners || []);
