@@ -170,6 +170,20 @@ function render(data) {
     const lastCell = document.createElement('td');
     lastCell.textContent = lastReq;
     if (lastReqTitle) lastCell.title = lastReqTitle;
+    // Models cell: append a vision chip for each vision-capable model.
+    const modelsCell = document.createElement('span');
+    const visionMap = new Map((worker.vision || []).map(entry => [entry.model, entry.vision]));
+    worker.models.forEach((name, index) => {
+      if (index) modelsCell.append(document.createTextNode(', '));
+      modelsCell.append(document.createTextNode(name));
+      if (visionMap.get(name)) {
+        const chip = document.createElement('span');
+        chip.className = 'tag';
+        chip.textContent = 'vision';
+        chip.title = 'This worker accepts image inputs for ' + name;
+        modelsCell.append(document.createTextNode(' '), chip);
+      }
+    });
     const nameCell = document.createElement('span');
     nameCell.append(document.createTextNode(worker.name));
     if (worker.last_client) {
@@ -180,7 +194,7 @@ function render(data) {
       nameCell.append(document.createTextNode(' '), chip);
     }
     return row([
-      nameCell, worker.owner, worker.models.join(', '),
+      nameCell, worker.owner, modelsCell,
       `${worker.busy} / ${worker.slots}`, lastCell, speed(worker.benchmark), speed(worker.average),
       pill,
     ]);
