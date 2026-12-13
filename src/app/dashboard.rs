@@ -5,7 +5,8 @@ use axum::Json;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{keys_response, registry_response, unauthorized, AppState};
+use super::{error_response, keys_response, registry_response, unauthorized, AppState};
+use crate::protocol::RelayError;
 use crate::protocol::constant_time_eq;
 
 fn session_token(password: &str) -> String {
@@ -155,5 +156,15 @@ pub async fn revoke_key(State(state): State<AppState>, headers: HeaderMap,
             (StatusCode::OK, Json(json!({"ok": true}))).into_response()
         }
         Err(err) => keys_response(err),
+    }
+}
+pub async fn toggle_worker_pause(State(state): State<AppState>, headers: HeaderMap,
+                                  Path(worker_id): Path<String>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to manage workers.");
+    }
+    match state.core.toggle_pause(&worker_id) {
+        Some(paused) => (StatusCode::OK, Json(json!({"ok": true, "paused": paused}))).into_response(),
+        None => error_response(RelayError::new(404, "not_found", "No such worker.")),
     }
 }
