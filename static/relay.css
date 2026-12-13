@@ -95,3 +95,16 @@ textarea{resize:vertical}
 .worker-toggle::before{content:"";width:7px;height:7px;background:currentColor;border-radius:50%}
 .worker-toggle:hover{filter:brightness(.96)}
 .worker-toggle.paused{background:var(--peach);color:var(--rust);border-color:#e7c9bb}
+
+/* Vision badges: tri-state, clickable to re-probe */
+.vision-badge {
+  cursor: pointer;
+  border: 1px solid transparent;
+  font: inherit;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.vision-badge.yes { background: #14532d; color: #bbf7d0; border-color: #166534; }
+.vision-badge.no { background: #3f1d1d; color: #fecaca; border-color: #7f1d1d; }
+.vision-badge.unknown { background: #27272a; color: #a1a1aa; border-color: #3f3f46; }
+.vision-badge:hover { filter: brightness(1.25); }

@@ -172,11 +172,12 @@ fn request_needs_vision(body: &Value) -> bool {
 /// Derive a sticky-cache key for clients that never send `x-relay-cache-key`.
 ///
 /// The messages array is the conversation's only identity, so we hash it here
-/// instead of requiring a header. Only the conversation's *opening prefix*
-/// (system + first user message) feeds the hash: hashing the full history
-/// would change on every appended turn and re-pin the conversation each time.
-/// The prefix is also exactly what a backend prefix cache stores, so an
-/// append-only conversation keeps hitting the warm worker.
+/// instead of requiring a header. We hash the first NON-system message (the
+/// opening user turn): system prompts are harness boilerplate that would
+/// collapse every conversation onto one key, and hashing the full history
+/// would change on every appended turn and re-pin each time. The opening turn
+/// is also the start of what a backend prefix cache stores, so an append-only
+/// conversation keeps hitting the warm worker.
 ///
 /// Collisions are benign: two conversations that open identically share a key
 /// and therefore share a worker's prefix cache — correct, not harmful. The
@@ -185,10 +186,26 @@ fn derive_cache_key(model: &str, body: &Value) -> String {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return String::new();
     };
+    // Skip system messages: harnesses send the same system prompt for every
+    // conversation, so including it would collapse all of them onto one key.
+    // Hash ONLY the first non-system message (the opening user turn). It is
+    // conversation-specific, and unlike a window that includes the first
+    // assistant reply it is stable from turn 1 onward — the reply does not
+    // exist yet on the first request, so any window containing it would
+    // re-pin the conversation when the reply arrives.
     let mut hasher = Sha256::new();
     hasher.update(model.as_bytes());
-    for message in messages.iter().take(2) {
+    let mut hashed = false;
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) == Some("system") {
+            continue;
+        }
         hasher.update(serde_json::to_vec(message).unwrap_or_default());
+        hashed = true;
+        break;
+    }
+    if !hashed {
+        return String::new();
     }
     hex::encode(hasher.finalize())
 }
@@ -316,6 +333,32 @@ mod tests {
         let b = derive_cache_key("m", &turn2);
         assert_eq!(a, b, "appending turns must not change the derived key");
         assert_eq!(a.len(), 64, "hex sha256");
+    }
+
+    #[test]
+    fn derived_key_ignores_system_boilerplate() {
+        // Same harness system prompt + same first user message => same key
+        let one = json!({"messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "hello"}
+        ]});
+        let two = json!({"messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "hello"}
+        ]});
+        assert_eq!(derive_cache_key("m", &one), derive_cache_key("m", &two));
+        // Different system prompt, same user opening => STILL same key
+        // (system content is skipped entirely).
+        let three = json!({"messages": [
+            {"role": "system", "content": "完全不同的提示词"},
+            {"role": "user", "content": "hello"}
+        ]});
+        assert_eq!(derive_cache_key("m", &one), derive_cache_key("m", &three));
+        // Only-system messages => no key (falls back to plain ranking).
+        let sys_only = json!({"messages": [
+            {"role": "system", "content": "sys"}
+        ]});
+        assert!(derive_cache_key("m", &sys_only).is_empty());
     }
 
     #[test]

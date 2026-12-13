@@ -105,6 +105,9 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
         return;
     }
     state.core.start_benchmark(&worker).await;
+    // Background vision discovery: probe unknown models through the worker's
+    // job channel; never blocks registration or the dashboard.
+    state.core.discover_vision(&worker, false);
 
     let mut outbox: Vec<ServerFrame> = Vec::new();
     let mut closed = false;

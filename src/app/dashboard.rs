@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -167,6 +167,31 @@ pub async fn toggle_worker_pause(State(state): State<AppState>, headers: HeaderM
         Some(paused) => (StatusCode::OK, Json(json!({"ok": true, "paused": paused}))).into_response(),
         None => error_response(RelayError::new(404, "not_found", "No such worker.")),
     }
+}
+
+pub async fn reprobe_worker_vision(State(state): State<AppState>, headers: HeaderMap,
+                                   Path(worker_id): Path<String>,
+                                   Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to manage workers.");
+    }
+    let model = query.get("model").map(String::as_str).unwrap_or("");
+    if model.is_empty() {
+        return error_response(RelayError::new(400, "invalid_value", "A model query parameter is required."));
+    }
+    if state.core.reprobe_vision(&worker_id, model) {
+        (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+    } else {
+        error_response(RelayError::new(404, "not_found", "No such worker or model."))
+    }
+}
+
+pub async fn rediscover_vision(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to manage workers.");
+    }
+    state.core.rediscover_all_vision();
+    (StatusCode::OK, Json(json!({"ok": true}))).into_response()
 }
 
 pub async fn set_cooldown(State(state): State<AppState>, headers: HeaderMap,

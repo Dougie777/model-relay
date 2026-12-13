@@ -125,6 +125,28 @@ function updateModels() {
   byId('send').disabled = !names.length || Boolean(generation);
 }
 
+async function reprobeVision(workerId, model) {
+  try {
+    await api(`/api/workers/${workerId}/vision?model=${encodeURIComponent(model)}`, { method: 'POST' });
+    setTimeout(refresh, 400);
+  } catch (error) {
+    alert(error.message || 'Could not start the vision probe.');
+  }
+}
+
+async function rediscoverVision() {
+  const button = byId('rediscover-vision');
+  button.disabled = true;
+  try {
+    await api('/api/workers/vision/rediscover', { method: 'POST' });
+    setTimeout(refresh, 600);
+  } catch (error) {
+    alert(error.message || 'Could not start rediscovery.');
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function toggleWorker(workerId) {
   try {
     await api(`/api/workers/${workerId}/toggle`, { method: 'POST' });
@@ -170,19 +192,26 @@ function render(data) {
     const lastCell = document.createElement('td');
     lastCell.textContent = lastReq;
     if (lastReqTitle) lastCell.title = lastReqTitle;
-    // Models cell: append a vision chip for each vision-capable model.
+    // Models cell: each model gets a tri-state vision badge —
+    // vision / no vision / unknown. Unknown or wrong-looking badges are
+    // clickable to re-probe that single model on this worker.
     const modelsCell = document.createElement('span');
     const visionMap = new Map((worker.vision || []).map(entry => [entry.model, entry.vision]));
     worker.models.forEach((name, index) => {
       if (index) modelsCell.append(document.createTextNode(', '));
       modelsCell.append(document.createTextNode(name));
-      if (visionMap.get(name)) {
-        const chip = document.createElement('span');
-        chip.className = 'tag';
-        chip.textContent = 'vision';
-        chip.title = 'This worker accepts image inputs for ' + name;
-        modelsCell.append(document.createTextNode(' '), chip);
-      }
+      const state = visionMap.get(name);
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'tag vision-badge ' + (state === true ? 'yes' : state === false ? 'no' : 'unknown');
+      chip.textContent = state === true ? 'vision' : state === false ? 'no vision' : 'unknown';
+      chip.title = state === true
+        ? 'Backend accepted an image probe for ' + name + ' — click to re-check'
+        : state === false
+          ? 'Backend rejected the image probe for ' + name + ' — click to re-check'
+          : 'Not yet probed — click to discover vision support for ' + name;
+      chip.addEventListener('click', () => reprobeVision(worker.id, name));
+      modelsCell.append(document.createTextNode(' '), chip);
     });
     const nameCell = document.createElement('span');
     nameCell.append(document.createTextNode(worker.name));
@@ -361,6 +390,8 @@ byId('playground-form').addEventListener('submit', async event => {
     if (epoch === sessionEpoch) refresh();
   }
 });
+
+byId('rediscover-vision').addEventListener('click', rediscoverVision);
 
 for (const [id, path] of [['fast-url', '/fast/v1'], ['slow-url', '/slow/v1']]) {
   setText(id, `${location.origin}${path}`);

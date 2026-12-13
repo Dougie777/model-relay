@@ -5,7 +5,7 @@ outbound local model workers.
 
 Run a small API on a server; attach GPUs around the world as workers; let
 each owner get their own machines back first — with transparent preemption,
-fast/slow pools, session-sticky prompt caching, and a live dashboard.
+fast/slow pools, prefix-match prompt-cache routing, and a live dashboard.
 
 > **Source repo:** [`github.com/aaron777collins/model-relay`](https://github.com/aaron777collins/model-relay)
 > — this README is the single source of truth. The live server embeds it:
@@ -20,7 +20,7 @@ fast/slow pools, session-sticky prompt caching, and a live dashboard.
                         ┌─────────────────────────────┐
    your code / apps     │        relayd (server)      │
    ── OpenAI API ─────► │  owner auth · scheduling    │
-   Bearer <pw or key>     │  fast/slow pools · sticky   │
+   Bearer <pw or key>     │  fast/slow · prefix match  │
                         │  cache · dashboard          │
                         └──────────▲──────────────────┘
                                    │ wss:// (workers dial out)
@@ -48,19 +48,33 @@ loopback), so machines behind NAT or firewalls need no ports forwarded.
 - **Fast / slow pools** — rank workers by measured speed; `fast` requests
   fall back to any free matching worker, `slow` requests prefer the
   leisurely ones.
-- **Vision-aware routing** — workers advertise which of their models accept
-  image inputs (auto-detected from Ollama/llama.cpp, or declared with
-  `--vision NAME`); a request containing `image_url` content parts is routed
-  only to workers whose model supports vision, and `/v1/models` reports
-  `vision: true` for models any connected worker can serve. Requests with no
-  vision-capable worker get a clean `503 no_vision_worker`.
+- **Vision-aware routing** — the relay *discovers* vision support itself:
+  for each worker model it sends a tiny 1x1-image chat completion through the
+  worker's normal job channel to the backend's standard OpenAI endpoint. A
+  2xx answer means vision-capable; anything else means text-only. Results are
+  cached per worker+model, discovered in the background at worker connect (the
+  dashboard never waits on probes), and refreshable from the dashboard: a
+  **Rediscover vision** button re-probes everything, and each model's badge
+  (vision / no vision / unknown) is clickable to re-probe that one model.
+  Requests containing `image_url` content parts are routed only to workers
+  whose model is *known* to support vision; unknown is never trusted.
+  `/v1/models` reports `vision: true` when any connected worker serves the
+  model. No vision-capable worker => clean `503 no_vision_worker`. Workers
+  stay standard OpenAI backends — no special endpoints or protocol required
+  (`--vision NAME` remains as a manual override only).
 - **Speed measurement** — a synthetic benchmark on worker connect plus a
   rolling window of real tok/s samples from traffic.
-- **Prompt-cache friendly** — send `x-relay-cache-key` and the session stays
-  sticky to the worker that already holds the KV cache (LRU, 512 keys). When
-  no key is sent, the relay derives one from the conversation's opening prefix
-  (system + first user message), so unaware apps get cache affinity too —
-  the prefix is hashed to a key and discarded, never stored.
+- **Prefix-match routing (prompt-cache friendly)** — each worker keeps one
+  bounded record of its last successful request (messages + the assistant
+  reply it produced). Incoming requests are scored by the longest conversation
+  prefix they share with each worker's record, counted from the first message
+  and stopping at the first difference; the highest-scoring worker wins, so
+  continuations land on the machine whose KV cache is already warm. Ties break
+  least-recently-dispatched (never-used workers first); owner-first still
+  applies. Records expire after 30 minutes and are cleared on any failure,
+  cancellation, or disconnect — a worker is never trusted after an uncertain
+  outcome. The full original request is always forwarded unchanged; nothing is
+  injected from the record.
 - **Auth that holds up** — PBKDF2-hashed owner passwords, constant-time
   comparisons, optional shared guest token, session-cookie dashboard.
 - **Streaming first-class** — SSE chunks are proxied end to end; token usage
@@ -216,12 +230,12 @@ Vision routing is automatic: any message whose `content` is an array containing
 an `image_url` part marks the request as needing a vision-capable worker. The
 relay inspects message structure only to classify it (same posture as cache-key
 derivation) — content is never stored.
-- `x-relay-cache-key: <string>` — pin this conversation to the worker that
-  served it before (prompt-cache affinity). Optional: when omitted, the relay
-  derives a key server-side from the conversation's opening messages (model +
-  first two messages, SHA-256), so apps that don't know the header still get
-  sticky routing. Only the opening prefix is hashed — appending turns keeps
-  the same key — and nothing is stored; the hash feeds an in-memory LRU.
+- `x-relay-cache-key: <string>` — optional client identifier. Routing no
+  longer depends on it (prefix-match scoring handles affinity), but when
+  present — or when the relay derives one from the conversation's first
+  non-system message (SHA-256, system prompts skipped) — it labels requests
+  with a stable dashboard client number. The hash is kept only as that label;
+  no conversation content is stored.
 
 ## Security notes
 
@@ -237,10 +251,13 @@ derivation) — content is never stored.
   loopback only (the bundled systemd unit does exactly this, hardened, as a
   dedicated unprivileged user).
 - The relay keeps prompts and responses in memory only for the duration of a
-  request; the dashboard shows metadata (model, worker, status, duration),
-  never content. Cache-key derivation reads message *content* to hash it, but
-  only the SHA-256 result is kept (in the sticky LRU); the prefix itself is
-  discarded like any other request body.
+  request, with one bounded exception: each worker holds a single prefix-match
+  record (its last successful request's messages plus the assistant reply) so
+  continuations can be routed to the warm machine. Records are scoped to one
+  caller+model, expire after 30 minutes, are cleared on failure/cancel/
+  disconnect, and are never logged or shown in the dashboard. Cache-key
+  derivation reads message content to hash it, but only the SHA-256 result is
+  kept (as a client label); the content itself is discarded.
 - Never commit `.env` or the owners file — `.gitignore` covers both.
 
 ## Deploy on systemd
