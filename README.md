@@ -7,6 +7,15 @@ Run a small API on a server; attach GPUs around the world as workers; let
 each owner get their own machines back first — with transparent preemption,
 fast/slow pools, session-sticky prompt caching, and a live dashboard.
 
+> **Source repo:** [`github.com/aaron777collins/model-relay`](https://github.com/aaron777collins/model-relay)
+> — this README is the single source of truth. The live server embeds it:
+> `GET /README.md` (and `/docs/HOW-TO-ADD-A-WORKER.md`,
+> `/docs/HOW-TO-SETUP-A-SERVER.md`) serve the same files, so the dashboard
+> login page and the docs never drift from GitHub.
+>
+> - [How to add a worker](docs/HOW-TO-ADD-A-WORKER.md) — attach a machine with a local model server to a running pool
+> - [How to set up a server](docs/HOW-TO-SETUP-A-SERVER.md) — run your own `relayd` hub
+
 ```
                         ┌─────────────────────────────┐
    your code / apps     │        relayd (server)      │
@@ -42,7 +51,10 @@ loopback), so machines behind NAT or firewalls need no ports forwarded.
 - **Speed measurement** — a synthetic benchmark on worker connect plus a
   rolling window of real tok/s samples from traffic.
 - **Prompt-cache friendly** — send `x-relay-cache-key` and the session stays
-  sticky to the worker that already holds the KV cache (LRU, 512 keys).
+  sticky to the worker that already holds the KV cache (LRU, 512 keys). When
+  no key is sent, the relay derives one from the conversation's opening prefix
+  (system + first user message), so unaware apps get cache affinity too —
+  the prefix is hashed to a key and discarded, never stored.
 - **Auth that holds up** — PBKDF2-hashed owner passwords, constant-time
   comparisons, optional shared guest token, session-cookie dashboard.
 - **Streaming first-class** — SSE chunks are proxied end to end; token usage
@@ -103,6 +115,9 @@ registration. Keys route with their owner's priority and are deleted (usage
 included) when the key is revoked or the owner is deleted.
 
 ### 3. Attach a worker
+
+Full walkthrough (binary downloads, checksums, flags, persistence, tier context):
+[docs/HOW-TO-ADD-A-WORKER.md](docs/HOW-TO-ADD-A-WORKER.md).
 
 On any machine with a local OpenAI-compatible model server (Ollama,
 LM Studio, vLLM, llama-swap, ...):
@@ -191,7 +206,11 @@ Optional request headers:
 
 - `x-relay-preference: fastest|slowest` — override pool preference.
 - `x-relay-cache-key: <string>` — pin this conversation to the worker that
-  served it before (prompt-cache affinity).
+  served it before (prompt-cache affinity). Optional: when omitted, the relay
+  derives a key server-side from the conversation's opening messages (model +
+  first two messages, SHA-256), so apps that don't know the header still get
+  sticky routing. Only the opening prefix is hashed — appending turns keeps
+  the same key — and nothing is stored; the hash feeds an in-memory LRU.
 
 ## Security notes
 
@@ -208,10 +227,15 @@ Optional request headers:
   dedicated unprivileged user).
 - The relay keeps prompts and responses in memory only for the duration of a
   request; the dashboard shows metadata (model, worker, status, duration),
-  never content.
+  never content. Cache-key derivation reads message *content* to hash it, but
+  only the SHA-256 result is kept (in the sticky LRU); the prefix itself is
+  discarded like any other request body.
 - Never commit `.env` or the owners file — `.gitignore` covers both.
 
 ## Deploy on systemd
+
+Full walkthrough (env vars, systemd unit, owners/keys, ops notes, peer-to-peer direction):
+[docs/HOW-TO-SETUP-A-SERVER.md](docs/HOW-TO-SETUP-A-SERVER.md).
 
 `deploy/model-relay.service` runs `relayd` as a dedicated unprivileged user
 (`llmcloud`, no login shell, no sudo) with sandboxing (`ProtectSystem`,

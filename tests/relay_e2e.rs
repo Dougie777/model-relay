@@ -240,3 +240,22 @@ async fn tier_routes_enforce_context_floor() {
     worker.abort();
     let _ = std::fs::remove_file(&server.path);
 }
+#[tokio::test]
+async fn docs_endpoints_serve_embedded_readme() {
+    let server = start_server("docs", &[]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    for (path, needle) in [
+        ("/README.md", "model-relay"),
+        ("/docs/HOW-TO-ADD-A-WORKER.md", "How to add a worker"),
+        ("/docs/HOW-TO-SETUP-A-SERVER.md", "How to set up a server"),
+    ] {
+        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert!(response.headers().get(reqwest::header::CONTENT_TYPE).unwrap()
+            .to_str().unwrap().starts_with("text/markdown"));
+        let body = response.text().await.unwrap();
+        assert!(body.contains(needle), "{path} missing {needle:?}");
+    }
+    let _ = std::fs::remove_file(&server.path);
+}
