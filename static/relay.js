@@ -49,6 +49,22 @@ function speed(value) {
   return value && value > 0 ? Number(value).toFixed(1) : '—';
 }
 
+// Small "Client N" chip; hovering reveals the underlying cache key (explicit
+// header value or derived SHA-256). Keys only ever appear on hover — the
+// table itself stays scannable and screenshot-safe.
+function clientChip(number, cacheKey) {
+  if (!number) return '—';
+  const chip = document.createElement('span');
+  chip.className = 'tag';
+  chip.textContent = `Client ${number}`;
+  if (cacheKey) {
+    chip.title = `Cache key: ${cacheKey}`;
+  } else {
+    chip.title = 'No cache key for this request';
+  }
+  return chip;
+}
+
 function renderOwners(owners) {
   const rows = owners.map(owner => {
     const reset = document.createElement('button');
@@ -154,8 +170,17 @@ function render(data) {
     const lastCell = document.createElement('td');
     lastCell.textContent = lastReq;
     if (lastReqTitle) lastCell.title = lastReqTitle;
+    const nameCell = document.createElement('span');
+    nameCell.append(document.createTextNode(worker.name));
+    if (worker.last_client) {
+      const known = (data.client_map || []).find(entry => entry.client === worker.last_client);
+      const chip = clientChip(worker.last_client, known ? known.key : null);
+      chip.title = `Last request from Client ${worker.last_client}`
+        + (known && known.key ? `\nCache key: ${known.key}` : '');
+      nameCell.append(document.createTextNode(' '), chip);
+    }
     return row([
-      worker.name, worker.owner, worker.models.join(', '),
+      nameCell, worker.owner, worker.models.join(', '),
       `${worker.busy} / ${worker.slots}`, lastCell, speed(worker.benchmark), speed(worker.average),
       pill,
     ]);
@@ -166,11 +191,12 @@ function render(data) {
   renderKeys(data.keys || [], data.owners || []);
   const activityRows = (data.activity || []).map(item => row([
     time.format(item.timestamp * 1000), item.model, item.preference,
-    item.caller || 'guest', item.worker || '—',
+    item.caller || 'guest', clientChip(item.client, item.cache_key),
+    item.worker || '—',
     tag(String(item.status), item.status >= 300 ? 'warning' : ''),
     `${(item.ms || 0).toLocaleString()} ms`,
   ]));
-  if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 7));
+  if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 8));
   byId('activity-rows').replaceChildren(...activityRows);
   updateModels();
 }

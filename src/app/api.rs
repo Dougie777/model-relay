@@ -76,11 +76,17 @@ fn not_found() -> axum::response::Response {
 }
 
 fn record(state: &AppState, session: &Session, worker: &str, started: Instant, status: u16) {
+    let (client, cache_key) = match session.cache_key.as_deref() {
+        Some(key) => (Some(state.core.client_number(key)), Some(key.to_string())),
+        None => (None, None),
+    };
     state.core.record_completion(Activity {
         timestamp: epoch_secs(),
         model: session.model.clone(),
         preference: session.preference.clone(),
         caller: session.caller.clone(),
+        client,
+        cache_key,
         status,
         worker: worker.to_string(),
         ms: started.elapsed().as_millis() as u64,

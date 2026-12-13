@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -158,6 +158,9 @@ pub struct WorkerState {
     pub connected_at: f64,
     pub last_assigned: AtomicU64,
     pub last_request: AtomicU64,
+    /// Stable dashboard client number of the most recent request on this
+    /// worker (0 = none yet).
+    pub last_client: AtomicU32,
     pub cmd: mpsc::UnboundedSender<ServerFrame>,
     pub closing: AtomicBool,
     pub paused: AtomicBool,
@@ -180,6 +183,7 @@ impl WorkerState {
             connected_at: epoch(),
             last_assigned: AtomicU64::new(0),
             last_request: AtomicU64::new(0),
+            last_client: AtomicU32::new(0),
             cmd,
             closing: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -264,6 +268,10 @@ pub struct Activity {
     pub model: String,
     pub preference: String,
     pub caller: Option<String>,
+    /// Dashboard client number (1-based, stable while the key lives) or None.
+    pub client: Option<u32>,
+    /// Underlying sticky key (explicit header or derived hash) for the tooltip.
+    pub cache_key: Option<String>,
     pub status: u16,
     pub worker: String,
     pub ms: u64,
@@ -284,6 +292,10 @@ struct Core {
     workers: HashMap<String, Arc<WorkerState>>,
     jobs: HashMap<String, Arc<Lease>>,
     sticky: VecDeque<(String, String)>,
+    /// cache key -> stable dashboard client number. Keys never leave the
+    /// server; the UI shows only the number and reveals the key on hover.
+    clients: HashMap<String, u32>,
+    next_client: u32,
     turn: u64,
     counters: Counters,
     activity: VecDeque<Activity>,
@@ -340,6 +352,22 @@ impl RelayCore {
         Ok(worker)
     }
 
+    /// Stable 1-based client number for a cache key, assigning a new one on
+    /// first sight. Caller holds the core lock.
+    pub fn client_number(&self, key: &str) -> u32 {
+        let mut core = self.lock();
+        self.client_number_locked(key, &mut core)
+    }
+
+    fn client_number_locked(&self, key: &str, core: &mut Core) -> u32 {
+        if let Some(number) = core.clients.get(key) {
+            return *number;
+        }
+        core.next_client = core.next_client.saturating_add(1).max(1);
+        core.clients.insert(key.to_string(), core.next_client);
+        core.next_client
+    }
+
     fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>, core: &mut Core) -> Arc<Lease> {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
@@ -348,6 +376,8 @@ impl RelayCore {
         core.jobs.insert(lease.id.clone(), lease.clone());
         worker.job_count.fetch_add(1, Ordering::Relaxed);
         if let Some(key) = lease.session.cache_key.clone() {
+            let number = self.client_number_locked(&key, core);
+            worker.last_client.store(number, Ordering::Relaxed);
             core.sticky.retain(|(k, _)| k != &key);
             core.sticky.push_front((key, worker.id.clone()));
             while core.sticky.len() > CACHE_KEYS {
@@ -833,11 +863,13 @@ impl RelayCore {
                 "average": average, "samples": samples,
                 "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
+                "last_client": worker.last_client.load(Ordering::Relaxed),
             })
         }).collect();
         let activity: Vec<serde_json::Value> = core.activity.iter().map(|entry| serde_json::json!({
             "timestamp": entry.timestamp, "model": entry.model, "preference": entry.preference,
-            "caller": entry.caller, "status": entry.status, "worker": entry.worker, "ms": entry.ms,
+            "caller": entry.caller, "client": entry.client, "cache_key": entry.cache_key,
+            "status": entry.status, "worker": entry.worker, "ms": entry.ms,
         })).collect();
         serde_json::json!({
             "workers": worker_json,
@@ -849,6 +881,9 @@ impl RelayCore {
             },
             "waiting": self.waiting.load(Ordering::Relaxed),
             "cache_entries": core.sticky.len(),
+            "client_map": core.clients.iter()
+                .map(|(key, number)| serde_json::json!({"client": number, "key": key}))
+                .collect::<Vec<_>>(),
             "activity": activity,
         })
     }
