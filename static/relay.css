@@ -88,3 +88,7 @@ textarea{resize:vertical}
 .key-secret .endpoint{margin-bottom:10px}
 #key-feedback{padding:12px 19px 15px}
 @media(max-width:740px){.owner-form{grid-template-columns:1fr}}
+.worker-toggle{padding:5px 12px;border-radius:999px;border:1px solid #bcd8c6;background:var(--pale);color:var(--green);font-size:12px;font-weight:620;display:inline-flex;align-items:center;gap:6px}
+.worker-toggle::before{content:"";width:7px;height:7px;background:currentColor;border-radius:50%}
+.worker-toggle:hover{filter:brightness(.96)}
+.worker-toggle.paused{background:var(--peach);color:var(--rust);border-color:#e7c9bb}

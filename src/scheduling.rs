@@ -152,6 +152,7 @@ pub struct WorkerState {
     pub last_assigned: AtomicU64,
     pub cmd: mpsc::UnboundedSender<ServerFrame>,
     pub closing: AtomicBool,
+    pub paused: AtomicBool,
     pub job_count: AtomicUsize,
     speed: Mutex<Speed>,
 }
@@ -170,6 +171,7 @@ impl WorkerState {
             last_assigned: AtomicU64::new(0),
             cmd,
             closing: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             job_count: AtomicUsize::new(0),
             speed: Mutex::new(Speed::default()),
         }
@@ -397,6 +399,7 @@ impl RelayCore {
                 let mut core = self.lock();
                 let eligible: Vec<Arc<WorkerState>> = core.workers.values()
                     .filter(|w| !w.closing.load(Ordering::Relaxed)
+                        && !w.paused.load(Ordering::Relaxed)
                         && w.models.iter().any(|m| m == &session.model)
                         && (session.min_context == 0
                             || w.contexts.get(&session.model).copied().unwrap_or(0)
@@ -727,6 +730,17 @@ impl RelayCore {
         pairs
     }
 
+
+    pub fn toggle_pause(&self, worker_id: &str) -> Option<bool> {
+        let core = self.lock();
+        let worker = core.workers.get(worker_id)?;
+        let new_state = !worker.paused.load(Ordering::Relaxed);
+        worker.paused.store(new_state, Ordering::Relaxed);
+        drop(core);
+        self.changed.notify_waiters();
+        Some(new_state)
+    }
+
     pub fn status(&self) -> serde_json::Value {
         let core = self.lock();
         let mut workers: Vec<&Arc<WorkerState>> = core.workers.values().collect();
@@ -736,7 +750,7 @@ impl RelayCore {
             serde_json::json!({
                 "id": worker.id, "name": worker.name, "owner": worker.owner,
                 "models": worker.models, "slots": worker.slots, "busy": worker.busy(),
-                "since": worker.connected_at, "benchmark": benchmark,
+                "since": worker.connected_at, "paused": worker.paused.load(Ordering::Relaxed), "benchmark": benchmark,
                 "average": average, "samples": samples,
             })
         }).collect();

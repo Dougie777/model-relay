@@ -22,7 +22,8 @@ mod worker;
 
 pub use api::{chat_completions, list_models, healthz};
 pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_owner,
-                    reset_owner_password, dashboard_login, create_key, revoke_key};
+                    reset_owner_password, dashboard_login, create_key, revoke_key,
+                    toggle_worker_pause};
 pub use worker::worker_upgrade;
 
 pub fn epoch_secs() -> f64 {
@@ -131,6 +132,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/owners/{name}/password", post(reset_owner_password))
         .route("/api/keys", post(create_key))
         .route("/api/keys/{key_id}", delete(revoke_key))
+        .route("/api/workers/{worker_id}/toggle", post(toggle_worker_pause))
         .with_state(state)
 }
 

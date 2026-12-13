@@ -109,6 +109,15 @@ function updateModels() {
   byId('send').disabled = !names.length || Boolean(generation);
 }
 
+async function toggleWorker(workerId) {
+  try {
+    await api(`/api/workers/${workerId}/toggle`, { method: 'POST' });
+    await refresh();
+  } catch (error) {
+    alert(error.message || 'Could not change the worker status.');
+  }
+}
+
 function render(data) {
   lastStatus = data;
   const workers = data.workers || [];
@@ -116,11 +125,21 @@ function render(data) {
   setText('waiting', data.waiting ?? 0);
   setText('succeeded', data.counts?.succeeded ?? 0);
   setText('preempts', data.counts?.preempts ?? 0);
-  const workerRows = workers.map(worker => row([
-    worker.name, worker.owner, worker.models.join(', '),
-    `${worker.busy} / ${worker.slots}`, speed(worker.benchmark), speed(worker.average),
-    time.format(worker.since * 1000),
-  ]));
+  const workerRows = workers.map(worker => {
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = 'worker-toggle' + (worker.paused ? ' paused' : '');
+    pill.textContent = worker.paused ? 'Paused' : 'Online';
+    pill.title = worker.paused
+      ? 'Paused — click to bring this worker back online'
+      : 'Online — click to pause routing to this worker';
+    pill.addEventListener('click', () => toggleWorker(worker.id));
+    return row([
+      worker.name, worker.owner, worker.models.join(', '),
+      `${worker.busy} / ${worker.slots}`, speed(worker.benchmark), speed(worker.average),
+      pill,
+    ]);
+  });
   if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 7));
   byId('worker-rows').replaceChildren(...workerRows);
   renderOwners(data.owners || []);
