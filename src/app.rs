@@ -116,6 +116,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(index_page))
         .route("/static/relay.css", get(relay_css))
         .route("/static/relay.js", get(relay_js))
+        .route("/README.md", get(readme_doc))
+        .route("/docs/HOW-TO-ADD-A-WORKER.md", get(worker_guide_doc))
+        .route("/docs/HOW-TO-SETUP-A-SERVER.md", get(server_guide_doc))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
         .route("/slow/v1/chat/completions", post(chat_completions))
@@ -155,4 +158,22 @@ async fn relay_css() -> Response {
 
 async fn relay_js() -> Response {
     asset(RELAY_JS, "text/javascript; charset=utf-8")
+}
+
+// Documentation is embedded from the repo so the live server always serves
+// the same single source of truth as GitHub -- no duplicated docs to drift.
+const README_MD: &str = include_str!("../README.md");
+const WORKER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-ADD-A-WORKER.md");
+const SERVER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-SETUP-A-SERVER.md");
+
+async fn readme_doc() -> Response {
+    asset(README_MD, "text/markdown; charset=utf-8")
+}
+
+async fn worker_guide_doc() -> Response {
+    asset(WORKER_GUIDE_MD, "text/markdown; charset=utf-8")
+}
+
+async fn server_guide_doc() -> Response {
+    asset(SERVER_GUIDE_MD, "text/markdown; charset=utf-8")
 }

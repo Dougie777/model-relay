@@ -7,6 +7,15 @@ Run a small API on a server; attach GPUs around the world as workers; let
 each owner get their own machines back first — with transparent preemption,
 fast/slow pools, session-sticky prompt caching, and a live dashboard.
 
+> **Source repo:** [`github.com/aaron777collins/model-relay`](https://github.com/aaron777collins/model-relay)
+> — this README is the single source of truth. The live server embeds it:
+> `GET /README.md` (and `/docs/HOW-TO-ADD-A-WORKER.md`,
+> `/docs/HOW-TO-SETUP-A-SERVER.md`) serve the same files, so the dashboard
+> login page and the docs never drift from GitHub.
+>
+> - [How to add a worker](docs/HOW-TO-ADD-A-WORKER.md) — attach a machine with a local model server to a running pool
+> - [How to set up a server](docs/HOW-TO-SETUP-A-SERVER.md) — run your own `relayd` hub
+
 ```
                         ┌─────────────────────────────┐
    your code / apps     │        relayd (server)      │
@@ -98,6 +107,9 @@ registration. Keys route with their owner's priority and are deleted (usage
 included) when the key is revoked or the owner is deleted.
 
 ### 3. Attach a worker
+
+Full walkthrough (binary downloads, checksums, flags, persistence, tier context):
+[docs/HOW-TO-ADD-A-WORKER.md](docs/HOW-TO-ADD-A-WORKER.md).
 
 On any machine with a local OpenAI-compatible model server (Ollama,
 LM Studio, vLLM, llama-swap, ...):
@@ -202,6 +214,9 @@ Optional request headers:
 - Never commit `.env` or the owners file — `.gitignore` covers both.
 
 ## Deploy on systemd
+
+Full walkthrough (env vars, systemd unit, owners/keys, ops notes, peer-to-peer direction):
+[docs/HOW-TO-SETUP-A-SERVER.md](docs/HOW-TO-SETUP-A-SERVER.md).
 
 `deploy/model-relay.service` runs `relayd` as a dedicated unprivileged user
 (`llmcloud`, no login shell, no sudo) with sandboxing (`ProtectSystem`,
