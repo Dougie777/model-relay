@@ -42,9 +42,14 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     models: Vec<String>,
     /// Declare a context window as NAME=SIZE (e.g. qwen4=1m or my-model=262144);
-    /// k/m suffixes are binary (256k = 262144). Overrides auto-detection.
+    /// k/m suffixes are binary (262k = 262144). Overrides auto-detection.
     #[arg(long, value_delimiter = ',')]
     context: Vec<String>,
+    /// Optional manual override: NAME marks the model vision-capable, or
+    /// NAME=off forces text-only. Normally omitted — the relay discovers
+    /// vision support by probing the backend itself.
+    #[arg(long, value_delimiter = ',')]
+    vision: Vec<String>,
 }
 
 fn valid_server(server: &str) -> bool {
@@ -200,10 +205,28 @@ async fn main() -> Result<()> {
     for (model, value) in &contexts {
         tracing::info!("context window for {model}: {value} tokens");
     }
+    // Vision is discovered server-side by the relay probing the backend
+    // through this worker's job channel (standard OpenAI chat completions).
+    // The CLI only carries explicit --vision overrides, if any.
+    let mut vision: HashMap<String, bool> = HashMap::new();
+    for entry in &cli.vision {
+        match entry.split_once('=') {
+            Some((model, flag)) => {
+                let capable = !matches!(flag.trim().to_ascii_lowercase().as_str(),
+                    "off" | "false" | "no" | "0" | "text");
+                vision.insert(model.trim().to_string(), capable);
+            }
+            None => {
+                vision.insert(entry.trim().to_string(), true);
+            }
+        }
+    }
+    vision.retain(|model, _| models.iter().any(|advertised| advertised == model));
 
     let mut backoff = Duration::from_secs(1);
     loop {
-        match run_connection(&endpoint, &cli, &password, &name, slots, &models, &contexts, &client).await {
+        match run_connection(&endpoint, &cli, &password, &name, slots, &models, &contexts,
+                             &vision, &client).await {
             Ok(()) => {
                 tracing::warn!("disconnected from the relay; reconnecting");
                 backoff = Duration::from_secs(1);
@@ -218,6 +241,7 @@ async fn main() -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, slots: u32,
                         models: &[String], contexts: &HashMap<String, u64>,
+                        vision: &HashMap<String, bool>,
                         client: &reqwest::Client) -> Result<()> {
     let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert("Authorization",
@@ -231,6 +255,7 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
         slots,
         models: models.to_vec(),
         contexts: contexts.clone(),
+        vision: vision.clone(),
     };
     if ws.send(Message::text(serde_json::to_string(&register)?)).await.is_err() {
         bail!("could not send the registration frame");

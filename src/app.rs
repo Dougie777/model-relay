@@ -22,7 +22,8 @@ mod worker;
 
 pub use api::{chat_completions, list_models, healthz};
 pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_owner,
-                    reset_owner_password, dashboard_login, create_key, revoke_key};
+                    reset_owner_password, dashboard_login, create_key, revoke_key,
+                    toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision};
 pub use worker::worker_upgrade;
 
 pub fn epoch_secs() -> f64 {
@@ -115,6 +116,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(index_page))
         .route("/static/relay.css", get(relay_css))
         .route("/static/relay.js", get(relay_js))
+        .route("/README.md", get(readme_doc))
+        .route("/docs/HOW-TO-ADD-A-WORKER.md", get(worker_guide_doc))
+        .route("/docs/HOW-TO-SETUP-A-SERVER.md", get(server_guide_doc))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
         .route("/slow/v1/chat/completions", post(chat_completions))
@@ -131,6 +135,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/owners/{name}/password", post(reset_owner_password))
         .route("/api/keys", post(create_key))
         .route("/api/keys/{key_id}", delete(revoke_key))
+        .route("/api/workers/{worker_id}/toggle", post(toggle_worker_pause))
+        .route("/api/settings/cooldown", post(set_cooldown))
+        .route("/api/workers/vision/rediscover", post(rediscover_vision))
+        .route("/api/workers/{worker_id}/vision", post(reprobe_worker_vision))
         .with_state(state)
 }
 
@@ -152,4 +160,22 @@ async fn relay_css() -> Response {
 
 async fn relay_js() -> Response {
     asset(RELAY_JS, "text/javascript; charset=utf-8")
+}
+
+// Documentation is embedded from the repo so the live server always serves
+// the same single source of truth as GitHub -- no duplicated docs to drift.
+const README_MD: &str = include_str!("../README.md");
+const WORKER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-ADD-A-WORKER.md");
+const SERVER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-SETUP-A-SERVER.md");
+
+async fn readme_doc() -> Response {
+    asset(README_MD, "text/markdown; charset=utf-8")
+}
+
+async fn worker_guide_doc() -> Response {
+    asset(WORKER_GUIDE_MD, "text/markdown; charset=utf-8")
+}
+
+async fn server_guide_doc() -> Response {
+    asset(SERVER_GUIDE_MD, "text/markdown; charset=utf-8")
 }

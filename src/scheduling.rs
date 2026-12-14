@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,19 +8,26 @@ use tokio::sync::{mpsc, Notify};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::protocol::{
-    BENCHMARK_TOKENS, CACHE_KEYS, CHUNK_SIZE, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
+    BENCHMARK_TOKENS, CHUNK_SIZE, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
     WorkerFrame,
 };
+use crate::routing::{matching_prefix, same_scope, WorkerRecord};
 use crate::usage::UsageStore;
 
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
 pub const JOB: Duration = Duration::from_secs(300);
 pub const BENCHMARK: Duration = Duration::from_secs(90);
+/// Vision probes are tiny; a backend that cannot take them answers fast.
+pub const PROBE: Duration = Duration::from_secs(60);
 pub const MAX_WAITING: usize = 128;
 pub const MAX_WORKERS: usize = 128;
 pub const CHANNEL_CAPACITY: usize = 64;
 pub const MAX_SPEED: f64 = 100_000.0;
+/// Prefix-match records older than this score zero (bounded retention).
+pub const RECORD_TTL: f64 = 30.0 * 60.0;
+/// Cap on response bytes accumulated per lease for reply assembly.
+pub const REPLY_CAP: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalKind {
@@ -38,6 +45,9 @@ enum Choice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobKind {
     Chat,
+    /// Server-initiated vision probe (1x1 image through the worker's job
+    /// channel -> backend /chat/completions). Success => vision-capable.
+    Probe,
     Benchmark,
 }
 
@@ -56,6 +66,8 @@ pub struct Session {
     pub min_context: u64,
     pub preference: String,
     pub cache_key: Option<String>,
+    /// True when the request carries image_url content parts.
+    pub vision: bool,
     pub model: String,
     pub body: serde_json::Value,
     pub kind: JobKind,
@@ -71,6 +83,7 @@ impl Session {
         min_context: u64,
         preference: String,
         cache_key: Option<String>,
+        vision: bool,
         model: String,
         body: serde_json::Value,
         kind: JobKind,
@@ -82,6 +95,7 @@ impl Session {
             min_context,
             preference,
             cache_key,
+            vision,
             model,
             body,
             kind,
@@ -101,6 +115,11 @@ pub struct Lease {
     pub abandoned: AtomicBool,
     pub preempted: AtomicBool,
     pub has_headers: AtomicBool,
+    /// Response bytes accumulated (capped at REPLY_CAP) so the assistant
+    /// reply can be appended to the worker's prefix record on success.
+    /// Cleared on any incomplete/oversized/ambiguous outcome.
+    pub accumulated: Mutex<Vec<u8>>,
+    pub accumulated_too_big: AtomicBool,
 }
 
 impl Lease {
@@ -114,6 +133,8 @@ impl Lease {
             abandoned: AtomicBool::new(false),
             preempted: AtomicBool::new(false),
             has_headers: AtomicBool::new(false),
+            accumulated: Mutex::new(Vec::new()),
+            accumulated_too_big: AtomicBool::new(false),
         }
     }
 }
@@ -131,6 +152,7 @@ impl Speed {
         }
         match kind {
             JobKind::Benchmark => self.benchmark = Some(value),
+            JobKind::Probe => {}
             JobKind::Chat => {
                 self.samples.push_back(value);
                 while self.samples.len() > OWNER_SAMPLES {
@@ -148,17 +170,30 @@ pub struct WorkerState {
     pub slots: u32,
     pub models: Vec<String>,
     pub contexts: HashMap<String, u64>,
+    /// model -> discovered vision capability. Missing = unknown (never
+    /// vision-routed until a probe says otherwise). Filled by the server-side
+    /// probe (see RelayCore::probe_vision), not by worker registration.
+    pub vision: Mutex<HashMap<String, bool>>,
     pub connected_at: f64,
     pub last_assigned: AtomicU64,
+    pub last_request: AtomicU64,
+    /// Stable dashboard client number of the most recent request on this
+    /// worker (0 = none yet).
+    pub last_client: AtomicU32,
     pub cmd: mpsc::UnboundedSender<ServerFrame>,
     pub closing: AtomicBool,
+    pub paused: AtomicBool,
     pub job_count: AtomicUsize,
+    /// Bounded prefix-match record: the last successful request's messages
+    /// plus its assistant reply (see crate::routing). One record per backend.
+    record: Mutex<Option<WorkerRecord>>,
     speed: Mutex<Speed>,
 }
 
 impl WorkerState {
     pub fn new(name: String, owner: String, slots: u32, models: Vec<String>,
-               contexts: HashMap<String, u64>, cmd: mpsc::UnboundedSender<ServerFrame>) -> Self {
+               contexts: HashMap<String, u64>, vision: HashMap<String, bool>,
+               cmd: mpsc::UnboundedSender<ServerFrame>) -> Self {
         Self {
             id: String::new(),
             name,
@@ -166,11 +201,16 @@ impl WorkerState {
             slots,
             models,
             contexts,
+            vision: Mutex::new(vision),
             connected_at: epoch(),
             last_assigned: AtomicU64::new(0),
+            last_request: AtomicU64::new(0),
+            last_client: AtomicU32::new(0),
             cmd,
             closing: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             job_count: AtomicUsize::new(0),
+            record: Mutex::new(None),
             speed: Mutex::new(Speed::default()),
         }
     }
@@ -183,6 +223,36 @@ impl WorkerState {
         self.busy() < self.slots as usize
     }
 
+    /// Effective free-slot count honouring the cache-affinity cooldown:
+    /// a worker used within `cooldown_minutes` counts as holding a slot,
+    /// so routing prefers workers already warm for the same conversation
+    /// instead of scattering requests and losing prompt-cache state.
+    fn cooldown_free(&self, cooldown_minutes: u64) -> usize {
+        let held = if cooldown_minutes > 0 {
+            let last = self.last_request.load(Ordering::Relaxed);
+            if last > 0 && (epoch() as u64).saturating_sub(last) < cooldown_minutes * 60 {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        (self.slots as usize)
+            .saturating_sub(self.busy())
+            .saturating_sub(held)
+    }
+
+    /// Seconds of cooldown remaining (0 if never used or expired). Dashboard only.
+    fn cooldown_remaining(&self, cooldown_minutes: u64) -> u64 {
+        let last = self.last_request.load(Ordering::Relaxed);
+        if last == 0 || cooldown_minutes == 0 {
+            return 0;
+        }
+        let elapsed = (epoch() as u64).saturating_sub(last);
+        (cooldown_minutes * 60).saturating_sub(elapsed)
+    }
+
     fn speed_view(&self) -> (Option<f64>, f64, usize) {
         let guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
         let average = if guard.samples.is_empty() {
@@ -193,14 +263,6 @@ impl WorkerState {
         (guard.benchmark, average.unwrap_or(0.0), guard.samples.len())
     }
 
-    fn effective_speed(&self) -> f64 {
-        let guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.samples.is_empty() {
-            guard.benchmark.unwrap_or(0.0)
-        } else {
-            guard.samples.iter().sum::<f64>() / guard.samples.len() as f64
-        }
-    }
 
     fn record(&self, kind: JobKind, value: f64) {
         let mut guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
@@ -214,6 +276,10 @@ pub struct Activity {
     pub model: String,
     pub preference: String,
     pub caller: Option<String>,
+    /// Dashboard client number (1-based, stable while the key lives) or None.
+    pub client: Option<u32>,
+    /// Underlying sticky key (explicit header or derived hash) for the tooltip.
+    pub cache_key: Option<String>,
     pub status: u16,
     pub worker: String,
     pub ms: u64,
@@ -233,7 +299,14 @@ pub struct Counters {
 struct Core {
     workers: HashMap<String, Arc<WorkerState>>,
     jobs: HashMap<String, Arc<Lease>>,
-    sticky: VecDeque<(String, String)>,
+    /// cache key -> stable dashboard client number. Keys never leave the
+    /// server; the UI shows only the number and reveals the key on hover.
+    clients: HashMap<String, u32>,
+    next_client: u32,
+    /// probe lease id -> (worker_id, model) so responses map back
+    probing: HashMap<String, (String, String)>,
+    /// worker_id -> models currently being probed (dedupe)
+    probing_models: HashMap<String, std::collections::HashSet<String>>,
     turn: u64,
     counters: Counters,
     activity: VecDeque<Activity>,
@@ -256,6 +329,9 @@ pub fn human_context(value: u64) -> String {
 pub struct RelayCore {
     inner: Mutex<Core>,
     pub waiting: AtomicUsize,
+    /// Cache-affinity cooldown: a worker used within this window keeps its
+    /// slots "held" so follow-up requests stay on the same machine (KV cache).
+    pub cooldown_minutes: AtomicU64,
     usage: Arc<UsageStore>,
     changed: Notify,
 }
@@ -265,6 +341,7 @@ impl RelayCore {
         Arc::new(Self {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(crate::protocol::DEFAULT_COOLDOWN_MINUTES),
             usage,
             changed: Notify::new(),
         })
@@ -286,18 +363,32 @@ impl RelayCore {
         Ok(worker)
     }
 
+    /// Stable 1-based client number for a cache key, assigning a new one on
+    /// first sight. Caller holds the core lock.
+    pub fn client_number(&self, key: &str) -> u32 {
+        let mut core = self.lock();
+        self.client_number_locked(key, &mut core)
+    }
+
+    fn client_number_locked(&self, key: &str, core: &mut Core) -> u32 {
+        if let Some(number) = core.clients.get(key) {
+            return *number;
+        }
+        core.next_client = core.next_client.saturating_add(1).max(1);
+        core.clients.insert(key.to_string(), core.next_client);
+        core.next_client
+    }
+
     fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>, core: &mut Core) -> Arc<Lease> {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
+        worker.last_request.store(epoch() as u64, Ordering::Relaxed);
         let lease = Arc::new(Lease::new(session, worker.id.clone()));
         core.jobs.insert(lease.id.clone(), lease.clone());
         worker.job_count.fetch_add(1, Ordering::Relaxed);
         if let Some(key) = lease.session.cache_key.clone() {
-            core.sticky.retain(|(k, _)| k != &key);
-            core.sticky.push_front((key, worker.id.clone()));
-            while core.sticky.len() > CACHE_KEYS {
-                core.sticky.pop_back();
-            }
+            let number = self.client_number_locked(&key, core);
+            worker.last_client.store(number, Ordering::Relaxed);
         }
         self.changed.notify_waiters();
         lease
@@ -316,7 +407,8 @@ impl RelayCore {
         worker.closing.store(true, Ordering::Relaxed);
         let mut core = self.lock();
         core.workers.remove(&worker.id);
-        core.sticky.retain(|(_, id)| id != &worker.id);
+        core.probing_models.remove(&worker.id);
+        core.probing.retain(|_, (wid, _)| wid != &worker.id);
         let doomed: Vec<Arc<Lease>> = core.jobs.values()
             .filter(|lease| lease.worker == worker.id)
             .cloned()
@@ -397,7 +489,12 @@ impl RelayCore {
                 let mut core = self.lock();
                 let eligible: Vec<Arc<WorkerState>> = core.workers.values()
                     .filter(|w| !w.closing.load(Ordering::Relaxed)
+                        && !w.paused.load(Ordering::Relaxed)
                         && w.models.iter().any(|m| m == &session.model)
+                        && (!session.vision || {
+                            let known = w.vision.lock().unwrap_or_else(|e| e.into_inner());
+                            known.get(&session.model).copied().unwrap_or(false)
+                        })
                         && (session.min_context == 0
                             || w.contexts.get(&session.model).copied().unwrap_or(0)
                                 >= session.min_context)
@@ -405,7 +502,11 @@ impl RelayCore {
                     .cloned()
                     .collect();
                 if eligible.is_empty() {
-                    return Err(if session.min_context > 0 {
+                    return Err(if session.vision {
+                        RelayError::new(503, "no_vision_worker",
+                            format!("No connected worker serves {} with vision support.",
+                                session.model))
+                    } else if session.min_context > 0 {
                         RelayError::new(503, "no_worker_sized",
                             format!("No connected worker serves {} with at least {} context.",
                                 session.model, human_context(session.min_context)))
@@ -414,8 +515,33 @@ impl RelayCore {
                             format!("No connected worker serves the model {}.", session.model))
                     });
                 }
-                let sticky_id: Option<String> = session.cache_key.as_ref().and_then(|key|
-                    core.sticky.iter().find(|(k, _)| k == key).map(|(_, wid)| wid.clone()));
+                // Prefix-match routing: score each eligible worker by the
+                // longest conversation prefix its last successful request
+                // shares with this one (from index zero, scope-checked).
+                // Highest score wins; ties (including all-zero) break by
+                // least recently dispatched, never-used workers first.
+                // Owner-first still applies as the primary partition.
+                let incoming: Option<&Vec<serde_json::Value>> =
+                    session.body.get("messages").and_then(serde_json::Value::as_array);
+                let score_of = |w: &WorkerState| -> usize {
+                    let record = w.record.lock().unwrap_or_else(|e| e.into_inner());
+                    let record = record.as_ref();
+                    if !same_scope(record, session.caller.as_deref(), &session.model) {
+                        return 0;
+                    }
+                    let record = record.filter(|r| epoch() - r.dispatched <= RECORD_TTL);
+                    match incoming {
+                        Some(messages) => matching_prefix(record, messages),
+                        None => 0,
+                    }
+                };
+                let dispatch_of = |w: &WorkerState| -> f64 {
+                    w.record.lock().unwrap_or_else(|e| e.into_inner())
+                        .as_ref().map(|r| r.dispatched).unwrap_or(0.0)
+                };
+                let rank = |w: &WorkerState| -> (std::cmp::Reverse<usize>, f64, String) {
+                    (std::cmp::Reverse(score_of(w)), dispatch_of(w), w.name.clone())
+                };
                 let mut own: Vec<Arc<WorkerState>> = Vec::new();
                 let mut rest: Vec<Arc<WorkerState>> = Vec::new();
                 for worker in &eligible {
@@ -428,20 +554,14 @@ impl RelayCore {
                         rest.push(worker.clone());
                     }
                 }
-                let fastest = session.preference != crate::protocol::SPEED_SLOWEST;
-                let rank = |w: &WorkerState| -> (bool, f64, f64, u64, String) {
-                    let sticky_miss = sticky_id.as_deref().map(|id| w.id != id).unwrap_or(false);
-                    let speed = w.effective_speed();
-                    let sign = if fastest { -1.0 } else { 1.0 };
-                    (sticky_miss, sign * speed, w.busy() as f64 / w.slots.max(1) as f64,
-                     w.last_assigned.load(Ordering::Relaxed), w.name.clone())
-                };
-                let key_cmp = |a: &(bool, f64, f64, u64, String), b: &(bool, f64, f64, u64, String)| {
-                    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2))
-                        .then(a.3.cmp(&b.3)).then(a.4.cmp(&b.4))
-                };
-                own.sort_by(|a, b| key_cmp(&rank(a), &rank(b)));
-                rest.sort_by(|a, b| key_cmp(&rank(a), &rank(b)));
+                own.sort_by(|a, b| {
+                    let (ka, kb) = (rank(a), rank(b));
+                    ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
+                });
+                rest.sort_by(|a, b| {
+                    let (ka, kb) = (rank(a), rank(b));
+                    ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
+                });
                 if let Some(worker) = own.iter().find(|w| w.free()) {
                     return Ok(self.lease_locked(session.clone(), worker, &mut core));
                 }
@@ -536,6 +656,9 @@ impl RelayCore {
             }
             return;
         }
+        // Cancellation mid-flight: the worker's KV cache may hold a partial
+        // conversation — clear its record before any reuse.
+        self.clear_record(&lease.worker);
         {
             let mut core = self.lock();
             core.counters.preempts += 1;
@@ -595,10 +718,78 @@ impl RelayCore {
     pub fn dispatch(&self, lease: &Arc<Lease>) -> Result<(), RelayError> {
         let core = self.lock();
         match core.workers.get(&lease.worker) {
-            Some(worker) => worker.cmd
-                .send(ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() })
-                .map_err(|_| RelayError::new(502, "worker_disconnected", "The worker disconnected.")),
+            Some(worker) => {
+                // Mark the worker's record as dispatched now: tie-breaking
+                // uses least-recently-dispatched, and the record itself is
+                // only replaced on success (failures clear it instead).
+                let now = epoch();
+                if let Some(record) = worker.record.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    record.dispatched = now;
+                }
+                worker.cmd
+                    .send(ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() })
+                    .map_err(|_| RelayError::new(502, "worker_disconnected", "The worker disconnected."))
+            }
             None => Err(RelayError::new(502, "worker_disconnected", "The worker disconnected.")),
+        }
+    }
+
+    /// Accumulate response bytes for reply assembly (capped; over-cap marks
+    /// the lease so its record gets cleared instead of stored).
+    fn accumulate(&self, lease: &Arc<Lease>, bytes: &[u8]) {
+        if lease.session.kind != JobKind::Chat {
+            return;
+        }
+        let mut buffer = lease.accumulated.lock().unwrap_or_else(|e| e.into_inner());
+        if buffer.len() + bytes.len() > REPLY_CAP {
+            drop(buffer);
+            lease.accumulated_too_big.store(true, Ordering::Relaxed);
+            let mut cleared = lease.accumulated.lock().unwrap_or_else(|e| e.into_inner());
+            cleared.clear();
+            return;
+        }
+        buffer.extend_from_slice(bytes);
+    }
+
+    /// On a clean success: replace the worker's record with this request's
+    /// messages plus the assistant reply assembled from the response.
+    /// Non-streaming: parse the JSON body. Streaming: reassemble content and
+    /// tool calls by index from the SSE deltas. Anything incomplete,
+    /// ambiguous, oversized, or multi-choice clears the record instead.
+    fn update_record(&self, lease: &Arc<Lease>) {
+        if lease.session.kind != JobKind::Chat || lease.accumulated_too_big.load(Ordering::Relaxed) {
+            self.clear_record(&lease.worker);
+            return;
+        }
+        let bytes = lease.accumulated.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let text = String::from_utf8_lossy(&bytes);
+        let reply = if text.contains("data:") {
+            assemble_stream_reply(&text)
+        } else {
+            assemble_plain_reply(&text)
+        };
+        let Some(reply) = reply else {
+            self.clear_record(&lease.worker);
+            return;
+        };
+        let Some(messages) = lease.session.body.get("messages").and_then(serde_json::Value::as_array)
+        else {
+            self.clear_record(&lease.worker);
+            return;
+        };
+        let record = WorkerRecord::new(
+            (lease.session.caller.clone(), lease.session.model.clone()),
+            messages.clone(), Some(reply), epoch());
+        if let Some(worker) = self.lock().workers.get(&lease.worker) {
+            *worker.record.lock().unwrap_or_else(|e| e.into_inner()) = Some(record);
+        }
+    }
+
+    /// Uncertain failure, cancellation, preemption, or disconnect: the
+    /// worker's cached state can no longer be trusted — clear it.
+    fn clear_record(&self, worker_id: &str) {
+        if let Some(worker) = self.lock().workers.get(worker_id) {
+            *worker.record.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 
@@ -611,6 +802,22 @@ impl RelayCore {
                 None => return,
             }
         };
+        if lease.session.kind == JobKind::Probe {
+            // Probe finished without a usable answer (or with an error frame):
+            // the spawn loop already drained/timeout-ed; just release accounting.
+            let mut core = self.lock();
+            core.probing.remove(&lease.id);
+            if let Some(set) = core.probing_models.get_mut(worker_id) {
+                set.remove(&lease.session.model);
+                if set.is_empty() {
+                    core.probing_models.remove(worker_id);
+                }
+            }
+            self.drop_lease(&lease, &mut core);
+            self.changed.notify_waiters();
+            return;
+        }
+        let succeeded = !abandoned && kind == TerminalKind::End && has_headers;
         if !abandoned && kind != TerminalKind::Error {
             let item = if kind == TerminalKind::End && has_headers {
                 Downstream::End
@@ -618,6 +825,15 @@ impl RelayCore {
                 Downstream::Failed(self.backend_failed())
             };
             self.forward(&lease, item).await;
+        }
+        if lease.session.kind == JobKind::Chat {
+            if succeeded {
+                self.update_record(&lease);
+            } else {
+                // Failure, cancellation, or disconnect: never trust the
+                // worker's cached conversation state again.
+                self.clear_record(&lease.worker);
+            }
         }
         let mut core = self.lock();
         self.drop_lease(&lease, &mut core);
@@ -633,6 +849,24 @@ impl RelayCore {
             }
             WorkerFrame::Headers { id, status, content_type } => {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
+                if lease.session.kind == JobKind::Probe {
+                    // Probe answered: record the capability, release the lease.
+                    let model = lease.session.model.clone();
+                    let vision = (200..300).contains(&status);
+                    {
+                        let mut core = self.lock();
+                        core.probing.remove(&id);
+                        if let Some(set) = core.probing_models.get_mut(worker_id) {
+                            set.remove(&model);
+                            if set.is_empty() {
+                                core.probing_models.remove(worker_id);
+                            }
+                        }
+                        self.drop_lease(&lease, &mut core);
+                    }
+                    self.finish_probe(worker_id, &model, vision).await;
+                    return;
+                }
                 lease.has_headers.store(true, Ordering::Relaxed);
                 let media = content_type.split(';').next().unwrap_or("")
                     .trim().to_ascii_lowercase();
@@ -643,6 +877,7 @@ impl RelayCore {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
                 match STANDARD.decode(data.as_bytes()) {
                     Ok(bytes) if !bytes.is_empty() && bytes.len() <= CHUNK_SIZE => {
+                        self.accumulate(&lease, &bytes);
                         self.forward(&lease, Downstream::Chunk(bytes)).await;
                     }
                     _ => {
@@ -668,7 +903,7 @@ impl RelayCore {
             "temperature": 0,
         });
         let (session, mut rx) = Session::new(
-            None, None, 0, SPEED_FASTEST.to_string(), None, model, body, JobKind::Benchmark);
+            None, None, 0, SPEED_FASTEST.to_string(), None, false, model, body, JobKind::Benchmark);
         let lease = match self.reserve(session, false, Duration::from_secs(2), None).await {
             Ok(lease) => lease,
             Err(_) => return,
@@ -696,6 +931,182 @@ impl RelayCore {
         });
     }
 
+    /// Send a 1x1-image chat completion to a worker's backend through the
+    /// standard job channel. The worker forwards it verbatim to its OpenAI-
+    /// compatible backend; a 2xx response means the backend accepted image
+    /// input => vision-capable, anything else => not. The probe job never
+    /// reaches a client, so its session channel is drained here.
+    async fn send_probe(self: &Arc<Self>, worker: &Arc<WorkerState>, model: &str) {
+        // Smallest valid PNG (1x1 transparent pixel), base64.
+        const TINY_PNG: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Reply with exactly: ok"},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{TINY_PNG}")}}
+                ]
+            }],
+            "max_tokens": 8,
+            "stream": false,
+        });
+        let (session, mut rx) = Session::new(
+            None, None, 0, SPEED_FASTEST.to_string(), None, true, model.to_string(),
+            body, JobKind::Probe);
+        // Reserve WITHOUT competing with real traffic: probes may use a worker
+        // even when busy, but never displace anything.
+        let lease = {
+            let mut core = self.lock();
+            let target = match core.workers.get(&worker.id) {
+                Some(w) if !w.closing.load(Ordering::Relaxed) => w.clone(),
+                _ => return,
+            };
+            self.lease_locked(session.clone(), &target, &mut core)
+        };
+        let command = { 
+            let core = self.lock();
+            core.workers.get(&worker.id).map(|w| w.cmd.clone())
+        };
+        let Some(command) = command else {
+            let mut core = self.lock();
+            Self::release_probe(&lease, &mut core);
+            return;
+        };
+        {
+            let mut core = self.lock();
+            core.probing.insert(lease.id.clone(), (worker.id.clone(), model.to_string()));
+        }
+        let _ = command.send(ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() });
+        let core = self.clone();
+        let lease_id = lease.id.clone();
+        let worker_id = worker.id.clone();
+        let model_name = model.to_string();
+        tokio::spawn(async move {
+            // Drain the probe session; the first Headers frame decides.
+            let deadline = tokio::time::Instant::now() + PROBE;
+            let mut vision = false;
+            loop {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Some(Downstream::Headers { status, .. })) => {
+                        vision = (200..300).contains(&status);
+                        break;
+                    }
+                    Ok(Some(Downstream::Failed(_))) | Ok(None) | Err(_) => break,
+                    Ok(Some(_)) => {}
+                }
+            }
+            if vision {
+                // Headers already recorded + lease dropped in route(); done.
+                return;
+            }
+            // No Headers frame arrived (error/timeout/disconnect). route_terminal
+            // handles Error/End frames; this covers the silent-timeout case.
+            let mut core_lock = core.lock();
+            core_lock.probing.remove(&lease_id);
+            if let Some(set) = core_lock.probing_models.get_mut(&worker_id) {
+                set.remove(&model_name);
+                if set.is_empty() {
+                    core_lock.probing_models.remove(&worker_id);
+                }
+            }
+            if let Some(lease) = core_lock.jobs.get(&lease_id).cloned() {
+                // release_probe, not drop_lease: probing bookkeeping was already
+                // cleared above and drop_lease would notify again.
+                Self::release_probe(&lease, &mut core_lock);
+            }
+            core.changed.notify_waiters();
+        });
+    }
+
+    /// Record a probe result. Lease bookkeeping stays with route_terminal /
+    /// drop_lease so job counts are never double-decremented.
+    async fn finish_probe(&self, worker_id: &str, model: &str, vision: bool) {
+        if let Some(worker) = self.lock().workers.get(worker_id) {
+            let mut known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
+            known.insert(model.to_string(), vision);
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Remove a probe lease and free its slot (no double-notify).
+    fn release_probe(lease: &Arc<Lease>, core: &mut Core) {
+        if core.jobs.remove(&lease.id).is_some() {
+            if let Some(worker) = core.workers.get(&lease.worker) {
+                worker.job_count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Kick off vision discovery for one worker's models. Unknown models are
+    /// probed in the background; already-known ones are skipped unless `force`.
+    /// Never blocks the caller — returns immediately.
+    pub fn discover_vision(self: &Arc<Self>, worker: &Arc<WorkerState>, force: bool) {
+        let candidates: Vec<String> = {
+            let core = self.lock();
+            let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
+            let busy = core.probing_models.get(&worker.id)
+                .map(|set| set.clone()).unwrap_or_default();
+            worker.models.iter()
+                .filter(|model| force || !known.contains_key(*model as &str))
+                .filter(|model| !busy.contains(*model))
+                .cloned()
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        {
+            let mut core = self.lock();
+            let set = core.probing_models.entry(worker.id.clone()).or_default();
+            for model in &candidates {
+                set.insert(model.clone());
+            }
+        }
+        for model in candidates {
+            let worker = { 
+                let core = self.lock();
+                core.workers.get(&worker.id).cloned()
+            };
+            let Some(worker) = worker else { continue };
+            let core = self.clone();
+            tokio::spawn(async move {
+                core.send_probe(&worker, &model).await;
+            });
+        }
+    }
+
+    /// Re-probe one model on one worker (badge click), forcing a fresh answer.
+    pub fn reprobe_vision(self: &Arc<Self>, worker_id: &str, model: &str) -> bool {
+        let worker = {
+            let core = self.lock();
+            core.workers.get(worker_id).cloned()
+        };
+        let Some(worker) = worker else { return false };
+        if !worker.models.iter().any(|m| m == model) {
+            return false;
+        }
+        // Force: clear any cached answer so discover_vision re-probes.
+        {
+            let mut known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
+            known.remove(model);
+        }
+        self.discover_vision(&worker, true);
+        true
+    }
+
+    /// Rediscover vision for every connected worker (dashboard button).
+    pub fn rediscover_all_vision(self: &Arc<Self>) {
+        let workers: Vec<Arc<WorkerState>> = {
+            let core = self.lock();
+            core.workers.values().cloned().collect()
+        };
+        for worker in workers {
+            self.discover_vision(&worker, true);
+        }
+    }
+
     pub fn record_completion(&self, entry: Activity, status: u16) {
         let mut core = self.lock();
         core.counters.requests += 1;
@@ -710,21 +1121,39 @@ impl RelayCore {
         }
     }
 
-    pub fn models_with_context(&self, min_context: u64) -> Vec<(String, u64)> {
+    /// (model, best context, any-worker-vision) filtered by min_context.
+    pub fn models_with_context(&self, min_context: u64) -> Vec<(String, u64, bool)> {
         let core = self.lock();
         let mut contexts: HashMap<String, u64> = HashMap::new();
+        let mut vision: HashMap<String, bool> = HashMap::new();
         for worker in core.workers.values() {
             for model in &worker.models {
                 let known = worker.contexts.get(model).copied().unwrap_or(0);
                 let entry = contexts.entry(model.clone()).or_insert(0);
                 *entry = (*entry).max(known);
+                let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
+                let capable = known.get(model).copied().unwrap_or(false);
+                let entry = vision.entry(model.clone()).or_insert(false);
+                *entry = *entry || capable;
             }
         }
-        let mut pairs: Vec<(String, u64)> = contexts.into_iter()
-            .filter(|(_, best)| min_context == 0 || *best >= min_context)
+        let mut pairs: Vec<(String, u64, bool)> = contexts.into_iter()
+            .map(|(model, best)| (model.clone(), best, vision.get(&model).copied().unwrap_or(false)))
+            .filter(|(_, best, _)| min_context == 0 || *best >= min_context)
             .collect();
         pairs.sort();
         pairs
+    }
+
+
+    pub fn toggle_pause(&self, worker_id: &str) -> Option<bool> {
+        let core = self.lock();
+        let worker = core.workers.get(worker_id)?;
+        let new_state = !worker.paused.load(Ordering::Relaxed);
+        worker.paused.store(new_state, Ordering::Relaxed);
+        drop(core);
+        self.changed.notify_waiters();
+        Some(new_state)
     }
 
     pub fn status(&self) -> serde_json::Value {
@@ -733,27 +1162,174 @@ impl RelayCore {
         workers.sort_by(|a, b| a.name.cmp(&b.name));
         let worker_json: Vec<serde_json::Value> = workers.iter().map(|worker| {
             let (benchmark, average, samples) = worker.speed_view();
+            let cooldown_minutes = self.cooldown_minutes.load(Ordering::Relaxed);
+            let last_request = worker.last_request.load(Ordering::Relaxed);
+            let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
+            let vision: Vec<serde_json::Value> = worker.models.iter().map(|model| {
+                serde_json::json!({
+                    "model": model,
+                    // true | false | null (null = unknown, not yet probed)
+                    "vision": known.get(model).copied(),
+                })
+            }).collect();
+            drop(known);
             serde_json::json!({
                 "id": worker.id, "name": worker.name, "owner": worker.owner,
-                "models": worker.models, "slots": worker.slots, "busy": worker.busy(),
-                "since": worker.connected_at, "benchmark": benchmark,
+                "models": worker.models,
+                "vision": vision,
+                "slots": worker.slots, "busy": worker.busy(),
+                "effective_busy": worker.slots.saturating_sub(worker.cooldown_free(cooldown_minutes) as u32),
+                "since": worker.connected_at, "paused": worker.paused.load(Ordering::Relaxed), "benchmark": benchmark,
                 "average": average, "samples": samples,
+                "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
+                "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
+                "last_client": worker.last_client.load(Ordering::Relaxed),
             })
         }).collect();
         let activity: Vec<serde_json::Value> = core.activity.iter().map(|entry| serde_json::json!({
             "timestamp": entry.timestamp, "model": entry.model, "preference": entry.preference,
-            "caller": entry.caller, "status": entry.status, "worker": entry.worker, "ms": entry.ms,
+            "caller": entry.caller, "client": entry.client, "cache_key": entry.cache_key,
+            "status": entry.status, "worker": entry.worker, "ms": entry.ms,
         })).collect();
         serde_json::json!({
             "workers": worker_json,
+            "cooldown_minutes": self.cooldown_minutes.load(Ordering::Relaxed),
             "counts": {
                 "requests": core.counters.requests, "succeeded": core.counters.succeeded,
                 "failed": core.counters.failed, "preempts": core.counters.preempts,
                 "reissued": core.counters.reissued, "benchmarks": core.counters.benchmarks,
             },
             "waiting": self.waiting.load(Ordering::Relaxed),
-            "cache_entries": core.sticky.len(),
+            "cache_entries": core.workers.values().filter(|w| w.record.lock().unwrap_or_else(|e| e.into_inner()).is_some()).count(),
+            "client_map": core.clients.iter()
+                .map(|(key, number)| serde_json::json!({"client": number, "key": key}))
+                .collect::<Vec<_>>(),
             "activity": activity,
         })
+    }
+}
+
+/// Assemble the assistant reply from a non-streaming JSON response body.
+/// Returns None when ambiguous (multiple choices), incomplete, or invalid.
+fn assemble_plain_reply(text: &str) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let choices = value.get("choices")?.as_array()?;
+    if choices.len() != 1 {
+        return None;
+    }
+    let message = choices[0].get("message")?;
+    // Only store when the turn actually completed.
+    if choices[0].get("finish_reason").and_then(serde_json::Value::as_str) != Some("stop") {
+        return None;
+    }
+    Some(message.clone())
+}
+
+/// Reassemble the assistant reply from an SSE stream: content and tool calls
+/// by index, across deltas. Returns None on incomplete/ambiguous streams.
+fn assemble_stream_reply(text: &str) -> Option<serde_json::Value> {
+    let mut content = String::new();
+    let mut tool_calls: Vec<serde_json::Value> = Vec::new();
+    let mut finished = false;
+    let mut saw_choice = false;
+    for line in text.lines() {
+        let Some(payload) = line.strip_prefix("data:").map(str::trim) else { continue };
+        if payload == "[DONE]" {
+            break;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else { continue };
+        let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) else { continue };
+        if choices.len() != 1 {
+            return None;
+        }
+        let choice = &choices[0];
+        saw_choice = true;
+        if let Some(delta) = choice.get("delta") {
+            if let Some(piece) = delta.get("content").and_then(serde_json::Value::as_str) {
+                content.push_str(piece);
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(serde_json::Value::as_array) {
+                for call in calls {
+                    let index = call.get("index").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+                    while tool_calls.len() <= index {
+                        tool_calls.push(serde_json::json!({"id": "", "type": "function",
+                            "function": {"name": "", "arguments": ""}}));
+                    }
+                    let slot = &mut tool_calls[index];
+                    if let Some(id) = call.get("id").and_then(serde_json::Value::as_str) {
+                        slot["id"] = serde_json::json!(id);
+                    }
+                    if let Some(function) = call.get("function") {
+                        if let Some(name) = function.get("name").and_then(serde_json::Value::as_str) {
+                            slot["function"]["name"] = serde_json::json!(name);
+                        }
+                        if let Some(args) = function.get("arguments").and_then(serde_json::Value::as_str) {
+                            slot["function"]["arguments"] =
+                                serde_json::json!(slot["function"]["arguments"].as_str().unwrap_or("").to_string() + args);
+                        }
+                    }
+                }
+            }
+        }
+        if choice.get("finish_reason").and_then(serde_json::Value::as_str).is_some() {
+            finished = true;
+        }
+    }
+    if !saw_choice || !finished {
+        return None;
+    }
+    let mut message = serde_json::json!({"role": "assistant", "content": content});
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = serde_json::Value::Array(tool_calls);
+    }
+    Some(message)
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn plain_reply_requires_single_stopped_choice() {
+        let ok = r#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+        assert!(assemble_plain_reply(ok).is_some());
+        let multi = r#"{"choices":[{"message":{"content":"a"},"finish_reason":"stop"},{"message":{"content":"b"},"finish_reason":"stop"}]}"#;
+        assert!(assemble_plain_reply(multi).is_none());
+        let incomplete = r#"{"choices":[{"message":{"content":"a"},"finish_reason":"length"}]}"#;
+        assert!(assemble_plain_reply(incomplete).is_none());
+        assert!(assemble_plain_reply("not json").is_none());
+    }
+
+    #[test]
+    fn stream_reply_assembles_content_and_tool_calls() {
+        // Build every SSE line as a json! value — no literal JSON strings,
+        // so no escaping traps.
+        let line = |value: &serde_json::Value| format!("data: {}\n", value);
+        let content_delta = |text: &str| {
+            serde_json::json!({"choices": [{"delta": {"content": text}}]})
+        };
+        let mut stream = String::new();
+        stream.push_str(&line(&content_delta("Hello ")));
+        stream.push_str(&line(&content_delta("world")));
+        let arg1 = serde_json::json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1",
+             "function": {"name": "get_weather", "arguments": "{\"city\":"}}
+        ]}}]});
+        let arg2 = serde_json::json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "\"Paris\"}"}}
+        ]}}]});
+        let finish = serde_json::json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]});
+        for value in [&arg1, &arg2, &finish] {
+            stream.push_str(&line(value));
+        }
+        stream.push_str("data: [DONE]\n");
+        let reply = assemble_stream_reply(&stream).unwrap();
+        assert_eq!(reply["content"], "Hello world");
+        assert_eq!(reply["tool_calls"][0]["id"], "call_1");
+        assert_eq!(reply["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(reply["tool_calls"][0]["function"]["arguments"], "{\"city\":\"Paris\"}");
+        // incomplete stream (no finish_reason) => None
+        let incomplete = line(&content_delta("hi"));
+        assert!(assemble_stream_reply(&incomplete).is_none());
     }
 }

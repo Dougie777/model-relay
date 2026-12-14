@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::Stream;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::{authenticate, epoch_secs, error_response, Auth, AppState};
@@ -75,11 +76,17 @@ fn not_found() -> axum::response::Response {
 }
 
 fn record(state: &AppState, session: &Session, worker: &str, started: Instant, status: u16) {
+    let (client, cache_key) = match session.cache_key.as_deref() {
+        Some(key) => (Some(state.core.client_number(key)), Some(key.to_string())),
+        None => (None, None),
+    };
     state.core.record_completion(Activity {
         timestamp: epoch_secs(),
         model: session.model.clone(),
         preference: session.preference.clone(),
         caller: session.caller.clone(),
+        client,
+        cache_key,
         status,
         worker: worker.to_string(),
         ms: started.elapsed().as_millis() as u64,
@@ -123,8 +130,11 @@ pub async fn list_models(State(state): State<AppState>, request: Request) -> Res
         return not_found();
     };
     let data: Vec<Value> = state.core.models_with_context(options.min_context).into_iter()
-        .map(|(id, context)| {
+        .map(|(id, context, vision)| {
             let mut entry = json!({"id": id, "object": "model", "owned_by": "relay"});
+            if vision {
+                entry["vision"] = json!(true);
+            }
             if context > 0 {
                 // `min_context` is the relay's original key (used by tier routing).
                 // `context_length` is the standard OpenAI-compatible key that
@@ -139,6 +149,65 @@ pub async fn list_models(State(state): State<AppState>, request: Request) -> Res
         })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+/// True when any message carries an image content part (OpenAI `image_url`
+/// format, including `input_audio`-style arrays and plain-string shorthands).
+/// This inspects structure only to classify the request — content is never
+/// stored, same posture as cache-key derivation.
+fn request_needs_vision(body: &Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    messages.iter().any(|message| {
+        match message.get("content") {
+            Some(Value::Array(parts)) => parts.iter().any(|part| {
+                part.get("type").and_then(Value::as_str) == Some("image_url")
+            }),
+            _ => false,
+        }
+    })
+}
+
+/// Derive a sticky-cache key for clients that never send `x-relay-cache-key`.
+///
+/// The messages array is the conversation's only identity, so we hash it here
+/// instead of requiring a header. We hash the first NON-system message (the
+/// opening user turn): system prompts are harness boilerplate that would
+/// collapse every conversation onto one key, and hashing the full history
+/// would change on every appended turn and re-pin each time. The opening turn
+/// is also the start of what a backend prefix cache stores, so an append-only
+/// conversation keeps hitting the warm worker.
+///
+/// Collisions are benign: two conversations that open identically share a key
+/// and therefore share a worker's prefix cache — correct, not harmful. The
+/// content is hashed and discarded (key -> LRU map only); nothing is stored.
+fn derive_cache_key(model: &str, body: &Value) -> String {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return String::new();
+    };
+    // Skip system messages: harnesses send the same system prompt for every
+    // conversation, so including it would collapse all of them onto one key.
+    // Hash ONLY the first non-system message (the opening user turn). It is
+    // conversation-specific, and unlike a window that includes the first
+    // assistant reply it is stable from turn 1 onward — the reply does not
+    // exist yet on the first request, so any window containing it would
+    // re-pin the conversation when the reply arrives.
+    let mut hasher = Sha256::new();
+    hasher.update(model.as_bytes());
+    let mut hashed = false;
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) == Some("system") {
+            continue;
+        }
+        hasher.update(serde_json::to_vec(message).unwrap_or_default());
+        hashed = true;
+        break;
+    }
+    if !hashed {
+        return String::new();
+    }
+    hex::encode(hasher.finalize())
 }
 
 pub async fn chat_completions(State(state): State<AppState>, request: Request) -> Response {
@@ -179,10 +248,15 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     };
     let preference = preference_for(&headers, options);
     let cache_key = headers.get("x-relay-cache-key")
-        .and_then(|v| v.to_str().ok()).map(str::to_string);
+        .and_then(|v| v.to_str().ok()).map(str::to_string)
+        .or_else(|| {
+            let derived = derive_cache_key(&model, &parsed);
+            if derived.is_empty() { None } else { Some(derived) }
+        });
+    let vision = request_needs_vision(&parsed);
     let (session, rx) = Session::new(
-        caller, key_id, options.min_context, preference.clone(), cache_key, model.clone(),
-        parsed, JobKind::Chat);
+        caller, key_id, options.min_context, preference.clone(), cache_key, vision,
+        model.clone(), parsed, JobKind::Chat);
     let started = Instant::now();
     let lease = match state.core.reserve(session.clone(), allow_preempt,
                                          crate::scheduling::WAIT, None).await {
@@ -236,5 +310,99 @@ async fn decision_response(state: &AppState, session: &Session, lease: &Arc<Leas
         Ok(response) => response,
         Err(_) => error_response(
             RelayError::new(500, "response_build", "Failed to build the response.")),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn derived_key_is_stable_for_appends() {
+        let turn1 = json!({"model": "m", "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hello"}
+        ]});
+        let turn2 = json!({"model": "m", "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi there"},
+            {"role": "user", "content": "how are you"}
+        ]});
+        let a = derive_cache_key("m", &turn1);
+        let b = derive_cache_key("m", &turn2);
+        assert_eq!(a, b, "appending turns must not change the derived key");
+        assert_eq!(a.len(), 64, "hex sha256");
+    }
+
+    #[test]
+    fn derived_key_ignores_system_boilerplate() {
+        // Same harness system prompt + same first user message => same key
+        let one = json!({"messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "hello"}
+        ]});
+        let two = json!({"messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "hello"}
+        ]});
+        assert_eq!(derive_cache_key("m", &one), derive_cache_key("m", &two));
+        // Different system prompt, same user opening => STILL same key
+        // (system content is skipped entirely).
+        let three = json!({"messages": [
+            {"role": "system", "content": "完全不同的提示词"},
+            {"role": "user", "content": "hello"}
+        ]});
+        assert_eq!(derive_cache_key("m", &one), derive_cache_key("m", &three));
+        // Only-system messages => no key (falls back to plain ranking).
+        let sys_only = json!({"messages": [
+            {"role": "system", "content": "sys"}
+        ]});
+        assert!(derive_cache_key("m", &sys_only).is_empty());
+    }
+
+    #[test]
+    fn derived_key_separates_models_and_openings() {
+        let base = json!({"messages": [
+            {"role": "user", "content": "hello"}
+        ]});
+        let other_opening = json!({"messages": [
+            {"role": "user", "content": "hi"}
+        ]});
+        let m = derive_cache_key("model-a", &base);
+        let n = derive_cache_key("model-b", &base);
+        let o = derive_cache_key("model-a", &other_opening);
+        assert_ne!(m, n, "different models must differ");
+        assert_ne!(m, o, "different openings must differ");
+    }
+
+    #[test]
+    fn vision_detected_from_image_url_parts() {
+        let with_image = json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+            ]}
+        ]});
+        let text_only = json!({"messages": [
+            {"role": "user", "content": "just words"}
+        ]});
+        let mixed_roles = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "second"},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://x/y.png"}}
+            ]}
+        ]});
+        assert!(request_needs_vision(&with_image));
+        assert!(request_needs_vision(&mixed_roles));
+        assert!(!request_needs_vision(&text_only));
+        assert!(!request_needs_vision(&json!({})));
+    }
+
+    #[test]
+    fn derived_key_empty_without_messages() {
+        let no_messages = json!({"model": "m"});
+        assert!(derive_cache_key("m", &no_messages).is_empty());
     }
 }

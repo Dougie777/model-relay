@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde_json::Value;
 use futures::{SinkExt, StreamExt};
 use relay::app::{build_router, AppState, Config};
 use relay::owners::Registry;
@@ -23,6 +24,18 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
 struct Server {
     port: u16,
     path: std::path::PathBuf,
+}
+
+/// Log in to the dashboard and return the session cookie value.
+async fn dashboard_cookie(port: u16) -> String {
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/login"))
+        .json(&serde_json::json!({"password": "dashboard-password-123"}))
+        .send().await.unwrap();
+    response.headers().get("set-cookie").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or("").to_string()
 }
 
 async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
@@ -52,13 +65,22 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
 async fn fake_worker(url: String, bearer: String, owner: String, name: String,
                      models: Vec<String>, contexts: HashMap<String, u64>, content: String,
                      ready: mpsc::Sender<()>) {
+    fake_worker_vision(url, bearer, owner, name, models, contexts, HashMap::new(), content, ready)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fake_worker_vision(url: String, bearer: String, owner: String, name: String,
+                     models: Vec<String>, contexts: HashMap<String, u64>,
+                     vision: HashMap<String, bool>, content: String,
+                     ready: mpsc::Sender<()>) {
     let mut request = url.into_client_request().unwrap();
     request.headers_mut().insert("Authorization",
         HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
     let Ok((mut ws, _response)) = connect_async(request).await else { return };
 
     let register = WorkerFrame::Register { protocol: PROTOCOL, owner, name, slots: 2, models,
-                                           contexts };
+                                           contexts, vision: vision.clone() };
     if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
         return;
     }
@@ -81,10 +103,63 @@ async fn fake_worker(url: String, bearer: String, owner: String, name: String,
                 let Ok(ServerFrame::Job { id, body }) = serde_json::from_str::<ServerFrame>(&text) else {
                     continue;
                 };
+                // Vision probe detection: image_url content part => answer with
+                // an error (text-only backend) or a normal completion (vision).
+                let is_probe = body.get("messages").and_then(Value::as_array).is_some_and(|msgs| {
+                    msgs.iter().any(|m| match m.get("content") {
+                        Some(Value::Array(parts)) => parts.iter().any(|p| {
+                            p.get("type").and_then(Value::as_str) == Some("image_url")
+                        }),
+                        _ => false,
+                    })
+                });
+                // Probes carry max_tokens: 8; real image requests do not.
+                let is_probe = is_probe && body.get("max_tokens").and_then(Value::as_u64) == Some(8);
+                if is_probe {
+                    let capable = vision.get(body.get("model").and_then(Value::as_str).unwrap_or(""))
+                        .copied().unwrap_or(false);
+                    let (status, payload) = if capable {
+                        (200, serde_json::json!({
+                            "id": format!("chatcmpl-{id}"), "model": body.get("model"),
+                            "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" },
+                                          "finish_reason": "stop" }],
+                            "usage": { "prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11 },
+                        }))
+                    } else {
+                        (400, serde_json::json!({
+                            "error": { "message": "model does not support image inputs", "type": "invalid_request_error" }
+                        }))
+                    };
+                    let frames = [
+                        WorkerFrame::Headers { id: id.clone(), status,
+                            content_type: "application/json".to_string() },
+                        WorkerFrame::Chunk { id: id.clone(),
+                            data: STANDARD.encode(serde_json::to_string(&payload).unwrap().as_bytes()) },
+                        WorkerFrame::End { id: id.clone() },
+                    ];
+                    for frame in frames {
+                        if ws.send(Message::text(serde_json::to_string(&frame).unwrap())).await.is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                // Echo the last user message so tests can trace which worker
+                // served a request (prefix routing assertions).
+                let last_user = body.get("messages").and_then(Value::as_array)
+                    .and_then(|msgs| msgs.iter().rev()
+                        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                        .and_then(|m| m.get("content").and_then(Value::as_str)))
+                    .unwrap_or("");
+                let reply = if content.starts_with("echo:") {
+                    format!("{} {}", content.trim_start_matches("echo:"), last_user)
+                } else {
+                    content.clone()
+                };
                 let completion = serde_json::json!({
                     "id": format!("chatcmpl-{id}"),
                     "model": body.get("model").cloned().unwrap_or(serde_json::Value::Null),
-                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": content.clone() },
+                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": reply },
                                   "finish_reason": "stop" }],
                     "usage": { "prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15 },
                 });
@@ -144,6 +219,113 @@ async fn routes_chat_to_owner_worker() {
 }
 
 #[tokio::test]
+async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
+    let server = start_server("vision", &[("alice", "alice-password-1")]).await;
+    let (t_tx, mut t_rx) = mpsc::channel::<()>(1);
+    let (v_tx, mut v_rx) = mpsc::channel::<()>(1);
+    // Both workers serve the same model. The text-only worker registers first;
+    // neither declares vision up front — the relay must discover it by probing.
+    let w_text = tokio::spawn(fake_worker_vision(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "text-w".to_string(),
+        vec!["vis-model".to_string()], HashMap::new(), HashMap::new(),
+        "text-only reply".to_string(), t_tx));
+    let mut vision_map = HashMap::new();
+    vision_map.insert("vis-model".to_string(), true);
+    let w_vision = tokio::spawn(fake_worker_vision(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "vision-w".to_string(),
+        vec!["vis-model".to_string()], HashMap::new(), vision_map,
+        "vision reply".to_string(), v_tx));
+    t_rx.recv().await.unwrap();
+    v_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let cookie = dashboard_cookie(server.port).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // Wait for background probes to finish: both workers should settle on a
+    // definite vision answer for vis-model (true on vision-w, false on text-w).
+    let mut settled = false;
+    for _ in 0..50 {
+        let status: serde_json::Value = client.get(format!("{base}/api/status"))
+            .header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        let workers = status["workers"].as_array().unwrap();
+        let answers: Vec<(String, Option<bool>)> = workers.iter().flat_map(|w| {
+            w["vision"].as_array().unwrap().iter().map(|v| {
+                (w["name"].as_str().unwrap_or("").to_string(),
+                 v["vision"].as_bool())
+            })
+        }).collect();
+        if answers.iter().filter(|(_, v)| v.is_some()).count() == 2 {
+            let text_answer = answers.iter().find(|(n, _)| n == "text-w").unwrap().1;
+            let vision_answer = answers.iter().find(|(n, _)| n == "vision-w").unwrap().1;
+            assert_eq!(text_answer, Some(false), "text worker probed as text-only");
+            assert_eq!(vision_answer, Some(true), "vision worker probed as vision");
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(settled, "probes never settled");
+
+    // Image request: must land on the discovered vision worker only.
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("alice-password-1")
+        .json(&serde_json::json!({
+            "model": "vis-model",
+            "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "what is this?" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } },
+            ] }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "vision reply");
+
+    // A vision request for a model no worker supports => 503 no_vision_worker.
+    let (x_tx, mut x_rx) = mpsc::channel::<()>(1);
+    let w_other = tokio::spawn(fake_worker_vision(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "other-w".to_string(),
+        vec!["other-model".to_string()], HashMap::new(), HashMap::new(),
+        "x".to_string(), x_tx));
+    x_rx.recv().await.unwrap();
+    // Let its probe settle as text-only first.
+    for _ in 0..50 {
+        let status: serde_json::Value = client.get(format!("{base}/api/status"))
+            .header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        let found = status["workers"].as_array().unwrap().iter()
+            .any(|w| w["name"].as_str() == Some("other-w")
+                && w["vision"].as_array().unwrap().iter().any(|v| v["vision"].is_boolean()));
+        if found { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("alice-password-1")
+        .json(&serde_json::json!({
+            "model": "other-model",
+            "messages": [{ "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } },
+            ] }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 503);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "no_vision_worker");
+
+    w_text.abort();
+    w_vision.abort();
+    w_other.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn owner_requests_use_own_worker() {
     let server = start_server("priority",
         &[("alice", "alice-password-1"), ("bob", "bob-password-1")]).await;
@@ -181,6 +363,75 @@ async fn chat_completion(port: u16, bearer: &str, model: &str) -> serde_json::Va
         }))
         .send().await.unwrap()
         .json().await.unwrap()
+}
+
+#[tokio::test]
+async fn prefix_routing_keeps_conversations_on_the_warm_worker() {
+    let server = start_server("prefix", &[("alice", "alice-password-1")]).await;
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    // Two workers, same model. "echo:" makes each reply with the last user
+    // message so the test can see which worker served each turn.
+    let w_a = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "worker-a".to_string(),
+        vec!["prefix-model".to_string()], HashMap::new(), "echo:A".to_string(), a_tx));
+    let w_b = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "worker-b".to_string(),
+        vec!["prefix-model".to_string()], HashMap::new(), "echo:B".to_string(), b_tx));
+    a_rx.recv().await.unwrap();
+    b_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let post = |messages: Vec<serde_json::Value>| {
+        let client = client.clone();
+        let port = server.port;
+        async move {
+            client.post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                .bearer_auth("alice-password-1")
+                .json(&serde_json::json!({"model": "prefix-model", "messages": messages, "stream": false}))
+                .send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    let content = |body: serde_json::Value| {
+        body["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string()
+    };
+
+    // Conversation 1 opens on worker A (first request; tie-break decides).
+    let turn1 = post(vec![serde_json::json!({"role": "user", "content": "conv-one question"})]).await;
+    let first = content(turn1);
+    assert!(first.starts_with("A ") || first.starts_with("B "), "unexpected reply: {first}");
+    let warm = if first.starts_with('A') { "A" } else { "B" };
+
+    // Turn 2 appends the assistant reply + a follow-up: the warm worker's
+    // record now matches 2+ messages, the cold one matches 0 => must stay warm.
+    let reply_text = first.trim_start_matches(&format!("{warm} ")).to_string();
+    let turn2 = post(vec![
+        serde_json::json!({"role": "user", "content": "conv-one question"}),
+        serde_json::json!({"role": "assistant", "content": reply_text}),
+        serde_json::json!({"role": "user", "content": "conv-one follow-up"}),
+    ]).await;
+    assert_eq!(content(turn2), format!("{warm} conv-one follow-up"),
+        "turn 2 must stay on the warm worker {warm}");
+
+    // A different conversation (different opening) may land anywhere, but a
+    // THIRD turn of it must also stay on whichever worker took it.
+    let other1 = post(vec![serde_json::json!({"role": "user", "content": "conv-two question"})]).await;
+    let other_first = content(other1);
+    let other_warm = if other_first.starts_with('A') { "A" } else { "B" };
+    let other_reply = other_first.trim_start_matches(&format!("{other_warm} ")).to_string();
+    let other2 = post(vec![
+        serde_json::json!({"role": "user", "content": "conv-two question"}),
+        serde_json::json!({"role": "assistant", "content": other_reply}),
+        serde_json::json!({"role": "user", "content": "conv-two follow-up"}),
+    ]).await;
+    assert_eq!(content(other2), format!("{other_warm} conv-two follow-up"),
+        "second conversation must stay on its own worker {other_warm}");
+
+    w_a.abort();
+    w_b.abort();
+    let _ = std::fs::remove_file(&server.path);
 }
 
 #[tokio::test]
@@ -238,5 +489,24 @@ async fn tier_routes_enforce_context_floor() {
     assert_eq!(response.status(), 401);
 
     worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+#[tokio::test]
+async fn docs_endpoints_serve_embedded_readme() {
+    let server = start_server("docs", &[]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    for (path, needle) in [
+        ("/README.md", "model-relay"),
+        ("/docs/HOW-TO-ADD-A-WORKER.md", "How to add a worker"),
+        ("/docs/HOW-TO-SETUP-A-SERVER.md", "How to set up a server"),
+    ] {
+        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert!(response.headers().get(reqwest::header::CONTENT_TYPE).unwrap()
+            .to_str().unwrap().starts_with("text/markdown"));
+        let body = response.text().await.unwrap();
+        assert!(body.contains(needle), "{path} missing {needle:?}");
+    }
     let _ = std::fs::remove_file(&server.path);
 }

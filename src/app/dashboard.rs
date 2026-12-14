@@ -1,11 +1,12 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{keys_response, registry_response, unauthorized, AppState};
+use super::{error_response, keys_response, registry_response, unauthorized, AppState};
+use crate::protocol::RelayError;
 use crate::protocol::constant_time_eq;
 
 fn session_token(password: &str) -> String {
@@ -156,4 +157,54 @@ pub async fn revoke_key(State(state): State<AppState>, headers: HeaderMap,
         }
         Err(err) => keys_response(err),
     }
+}
+pub async fn toggle_worker_pause(State(state): State<AppState>, headers: HeaderMap,
+                                  Path(worker_id): Path<String>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to manage workers.");
+    }
+    match state.core.toggle_pause(&worker_id) {
+        Some(paused) => (StatusCode::OK, Json(json!({"ok": true, "paused": paused}))).into_response(),
+        None => error_response(RelayError::new(404, "not_found", "No such worker.")),
+    }
+}
+
+pub async fn reprobe_worker_vision(State(state): State<AppState>, headers: HeaderMap,
+                                   Path(worker_id): Path<String>,
+                                   Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to manage workers.");
+    }
+    let model = query.get("model").map(String::as_str).unwrap_or("");
+    if model.is_empty() {
+        return error_response(RelayError::new(400, "invalid_value", "A model query parameter is required."));
+    }
+    if state.core.reprobe_vision(&worker_id, model) {
+        (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+    } else {
+        error_response(RelayError::new(404, "not_found", "No such worker or model."))
+    }
+}
+
+pub async fn rediscover_vision(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to manage workers.");
+    }
+    state.core.rediscover_all_vision();
+    (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+}
+
+pub async fn set_cooldown(State(state): State<AppState>, headers: HeaderMap,
+                          Json(body): Json<Value>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to change relay settings.");
+    }
+    let minutes = match body.get("minutes").and_then(Value::as_u64) {
+        Some(minutes) if minutes <= 1440 => minutes,
+        _ => return error_response(
+            RelayError::new(400, "invalid_value",
+                "minutes must be a number between 0 and 1440.")),
+    };
+    state.core.cooldown_minutes.store(minutes, std::sync::atomic::Ordering::Relaxed);
+    (StatusCode::OK, Json(json!({"ok": true, "cooldown_minutes": minutes}))).into_response()
 }

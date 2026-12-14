@@ -18,6 +18,11 @@
         <button class="primary" type="submit">Sign in</button>
         <p class="feedback" id="login-error" role="status"></p>
       </form>
+      <p class="signin-docs">
+        <a href="/README.md">Source &amp; docs on GitHub</a> ·
+        <a href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a> ·
+        <a href="/docs/HOW-TO-SETUP-A-SERVER.md">Set up a server</a>
+      </p>
     </div>
   </section>
   <div id="console" class="layout" hidden>
@@ -30,6 +35,7 @@
         <a href="#keys">Keys &amp; usage</a>
         <a href="#playground">Playground</a>
         <a href="#activity">Activity</a>
+        <a href="/README.md" target="_blank" rel="noopener">Docs (GitHub)</a>
       </nav>
       <button id="logout" class="ghost" type="button">Sign out</button>
     </aside>
@@ -45,9 +51,9 @@
         <article><p>Preemptions</p><strong id="preempts">0</strong></article>
       </div>
       <section id="workers" class="panel">
-        <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span></header>
+        <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span><button id="rediscover-vision" type="button" class="secondary" title="Re-probe every worker backend for vision support">Rediscover vision</button></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Benchmark</th><th>Avg tok/s</th><th>Online</th></tr></thead>
+          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th>Benchmark</th><th>Avg tok/s</th><th>Status</th></tr></thead>
           <tbody id="worker-rows"></tbody>
         </table></div>
       </section>
@@ -114,7 +120,7 @@
       <section id="activity" class="panel">
         <header class="section-header"><h2>Recent requests</h2><span>Since relay startup</span></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Time</th><th>Model</th><th>Speed</th><th>Caller</th><th>Worker</th><th>Status</th><th>Duration</th></tr></thead>
+          <thead><tr><th>Time</th><th>Model</th><th>Speed</th><th>Caller</th><th>Client</th><th>Worker</th><th>Status</th><th>Duration</th></tr></thead>
           <tbody id="activity-rows"></tbody>
         </table></div>
       </section>

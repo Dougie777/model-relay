@@ -18,6 +18,10 @@ pub const MAX_KEYS_PER_OWNER: usize = 8;
 pub const MAX_KEY_LABEL: usize = 64;
 pub const OWNER_SAMPLES: usize = 10;
 pub const BENCHMARK_TOKENS: u32 = 32;
+/// Default minutes a worker slot stays held after its last routed request,
+/// so prompt-cache affinity keeps conversations on the same machine.
+/// Override with RELAY_COOLDOWN_MINUTES.
+pub const DEFAULT_COOLDOWN_MINUTES: u64 = 10;
 pub const CACHE_KEYS: usize = 512;
 pub const SPEED_FASTEST: &str = "fastest";
 pub const SPEED_SLOWEST: &str = "slowest";
@@ -107,6 +111,10 @@ pub enum WorkerFrame {
         models: Vec<String>,
         #[serde(default)]
         contexts: HashMap<String, u64>,
+        /// Models this machine can serve with image inputs (model -> vision).
+        /// Workers that don't send this field are assumed text-only.
+        #[serde(default)]
+        vision: HashMap<String, bool>,
     },
     Stats {
         id: String,

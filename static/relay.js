@@ -49,6 +49,22 @@ function speed(value) {
   return value && value > 0 ? Number(value).toFixed(1) : '—';
 }
 
+// Small "Client N" chip; hovering reveals the underlying cache key (explicit
+// header value or derived SHA-256). Keys only ever appear on hover — the
+// table itself stays scannable and screenshot-safe.
+function clientChip(number, cacheKey) {
+  if (!number) return '—';
+  const chip = document.createElement('span');
+  chip.className = 'tag';
+  chip.textContent = `Client ${number}`;
+  if (cacheKey) {
+    chip.title = `Cache key: ${cacheKey}`;
+  } else {
+    chip.title = 'No cache key for this request';
+  }
+  return chip;
+}
+
 function renderOwners(owners) {
   const rows = owners.map(owner => {
     const reset = document.createElement('button');
@@ -109,6 +125,37 @@ function updateModels() {
   byId('send').disabled = !names.length || Boolean(generation);
 }
 
+async function reprobeVision(workerId, model) {
+  try {
+    await api(`/api/workers/${workerId}/vision?model=${encodeURIComponent(model)}`, { method: 'POST' });
+    setTimeout(refresh, 400);
+  } catch (error) {
+    alert(error.message || 'Could not start the vision probe.');
+  }
+}
+
+async function rediscoverVision() {
+  const button = byId('rediscover-vision');
+  button.disabled = true;
+  try {
+    await api('/api/workers/vision/rediscover', { method: 'POST' });
+    setTimeout(refresh, 600);
+  } catch (error) {
+    alert(error.message || 'Could not start rediscovery.');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function toggleWorker(workerId) {
+  try {
+    await api(`/api/workers/${workerId}/toggle`, { method: 'POST' });
+    await refresh();
+  } catch (error) {
+    alert(error.message || 'Could not change the worker status.');
+  }
+}
+
 function render(data) {
   lastStatus = data;
   const workers = data.workers || [];
@@ -116,22 +163,83 @@ function render(data) {
   setText('waiting', data.waiting ?? 0);
   setText('succeeded', data.counts?.succeeded ?? 0);
   setText('preempts', data.counts?.preempts ?? 0);
-  const workerRows = workers.map(worker => row([
-    worker.name, worker.owner, worker.models.join(', '),
-    `${worker.busy} / ${worker.slots}`, speed(worker.benchmark), speed(worker.average),
-    time.format(worker.since * 1000),
-  ]));
-  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 7));
+  const workerRows = workers.map(worker => {
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = 'worker-toggle' + (worker.paused ? ' paused' : '');
+    pill.textContent = worker.paused ? 'Paused' : 'Online';
+    pill.title = worker.paused
+      ? 'Paused — click to bring this worker back online'
+      : 'Online — click to pause routing to this worker';
+    pill.addEventListener('click', () => toggleWorker(worker.id));
+    // Last request: relative "N min ago" while the cache cooldown is still
+    // active (tooltip: cache expiry); absolute timestamp once it expires.
+    let lastReq = '—';
+    let lastReqTitle = '';
+    if (worker.last_request) {
+      const cdLeft = worker.cooldown_remaining_secs || 0;
+      if (cdLeft > 0) {
+        const totalMin = data.cooldown_minutes || 10;
+        const agoMin = Math.max(1, Math.round(totalMin - cdLeft / 60));
+        lastReq = agoMin >= 60
+          ? `${Math.floor(agoMin / 60)}h ${agoMin % 60}m ago`
+          : `${agoMin} min ago`;
+        lastReqTitle = `Cache expires in ${Math.ceil(cdLeft / 60)} min`;
+      } else {
+        lastReq = time.format(worker.last_request * 1000);
+      }
+    }
+    const lastCell = document.createElement('td');
+    lastCell.textContent = lastReq;
+    if (lastReqTitle) lastCell.title = lastReqTitle;
+    // Models cell: each model gets a tri-state vision badge —
+    // vision / no vision / unknown. Unknown or wrong-looking badges are
+    // clickable to re-probe that single model on this worker.
+    const modelsCell = document.createElement('span');
+    const visionMap = new Map((worker.vision || []).map(entry => [entry.model, entry.vision]));
+    worker.models.forEach((name, index) => {
+      if (index) modelsCell.append(document.createTextNode(', '));
+      modelsCell.append(document.createTextNode(name));
+      const state = visionMap.get(name);
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'tag vision-badge ' + (state === true ? 'yes' : state === false ? 'no' : 'unknown');
+      chip.textContent = state === true ? 'vision' : state === false ? 'no vision' : 'unknown';
+      chip.title = state === true
+        ? 'Backend accepted an image probe for ' + name + ' — click to re-check'
+        : state === false
+          ? 'Backend rejected the image probe for ' + name + ' — click to re-check'
+          : 'Not yet probed — click to discover vision support for ' + name;
+      chip.addEventListener('click', () => reprobeVision(worker.id, name));
+      modelsCell.append(document.createTextNode(' '), chip);
+    });
+    const nameCell = document.createElement('span');
+    nameCell.append(document.createTextNode(worker.name));
+    if (worker.last_client) {
+      const known = (data.client_map || []).find(entry => entry.client === worker.last_client);
+      const chip = clientChip(worker.last_client, known ? known.key : null);
+      chip.title = `Last request from Client ${worker.last_client}`
+        + (known && known.key ? `\nCache key: ${known.key}` : '');
+      nameCell.append(document.createTextNode(' '), chip);
+    }
+    return row([
+      nameCell, worker.owner, modelsCell,
+      `${worker.busy} / ${worker.slots}`, lastCell, speed(worker.benchmark), speed(worker.average),
+      pill,
+    ]);
+  });
+  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 8));
   byId('worker-rows').replaceChildren(...workerRows);
   renderOwners(data.owners || []);
   renderKeys(data.keys || [], data.owners || []);
   const activityRows = (data.activity || []).map(item => row([
     time.format(item.timestamp * 1000), item.model, item.preference,
-    item.caller || 'guest', item.worker || '—',
+    item.caller || 'guest', clientChip(item.client, item.cache_key),
+    item.worker || '—',
     tag(String(item.status), item.status >= 300 ? 'warning' : ''),
     `${(item.ms || 0).toLocaleString()} ms`,
   ]));
-  if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 7));
+  if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 8));
   byId('activity-rows').replaceChildren(...activityRows);
   updateModels();
 }
@@ -282,6 +390,8 @@ byId('playground-form').addEventListener('submit', async event => {
     if (epoch === sessionEpoch) refresh();
   }
 });
+
+byId('rediscover-vision').addEventListener('click', rediscoverVision);
 
 for (const [id, path] of [['fast-url', '/fast/v1'], ['slow-url', '/slow/v1']]) {
   setText(id, `${location.origin}${path}`);
