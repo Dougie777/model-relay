@@ -70,9 +70,42 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
+/// Dashboard session cookie value ("relay_session=<token>"), if present.
+fn dashboard_session(headers: &HeaderMap) -> Option<String> {
+    let cookies = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
+    cookies.split(';').find_map(|pair| {
+        let mut parts = pair.splitn(2, '=');
+        match (parts.next(), parts.next()) {
+            (Some(key), Some(value)) if key.trim() == "relay_session" => {
+                Some(value.trim().to_string())
+            }
+            _ => None,
+        }
+    })
+}
+
+/// True when the request carries a valid dashboard session cookie. The chat
+/// popup windows are served behind this cookie, so they may use the OpenAI
+/// endpoints without entering a bearer token (the dashboard owner IS the
+/// authenticated user there). Usage is not attributed to any API key.
+pub fn has_dashboard_session(state: &AppState, headers: &HeaderMap) -> bool {
+    use sha2::{Digest, Sha256};
+    let expected = hex::encode(Sha256::digest(state.config.dashboard_password.as_bytes()));
+    dashboard_session(headers).is_some_and(|token| {
+        constant_time_eq(token.as_bytes(), expected.as_bytes())
+    })
+}
+
 pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, RelayError> {
-    let token = bearer(headers)
-        .ok_or_else(|| RelayError::new(401, "unauthorized", "A bearer token is required."))?;
+    let Some(token) = bearer(headers) else {
+        // No bearer token: fall back to a valid dashboard session cookie
+        // (owner-identity chat windows). Anything else is unauthenticated.
+        if has_dashboard_session(state, headers) {
+            return Ok(Auth::Guest);
+        }
+        return Err(RelayError::new(401, "unauthorized",
+            "A bearer token is required."));
+    };
     if let Some((key_id, owner)) = state.keys.resolve(token) {
         if let Some(owner) = state.registry.get(&owner) {
             return Ok(Auth::ApiKey(owner, key_id));
@@ -165,16 +198,7 @@ async fn index_page() -> Response {
 /// ?worker=<id> is present — so every turn shows up in the relay's regular
 /// routing, cache stats, and activity feed exactly like any other client.
 async fn chat_window(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    use sha2::{Digest, Sha256};
-    let expected = hex::encode(Sha256::digest(state.config.dashboard_password.as_bytes()));
-    let cookies = headers.get(axum::http::header::COOKIE)
-        .and_then(|v| v.to_str().ok()).unwrap_or("");
-    let authorized = cookies.split(';').any(|pair| {
-        let mut parts = pair.splitn(2, '=');
-        parts.next().is_some_and(|k| k.trim() == "relay_session")
-            && parts.next().is_some_and(|v| constant_time_eq(v.trim().as_bytes(), expected.as_bytes()))
-    });
-    if !authorized {
+    if !has_dashboard_session(&state, &headers) {
         return axum::response::Redirect::to("/").into_response();
     }
     asset(CHAT_HTML, "text/html; charset=utf-8")

@@ -598,6 +598,47 @@ async fn cache_stats_track_hits_and_pinned_chat() {
 }
 
 #[tokio::test]
+async fn cookie_authenticates_openai_endpoints_without_bearer() {
+    let server = start_server("cookie-auth", &[("alice", "alice-password-123")]).await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _w = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-123".to_string(), "alice".to_string(), "cookie-worker".to_string(),
+        vec!["cookie-model".to_string()], HashMap::new(), "echo:ok".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+    let cookie = dashboard_cookie(server.port).await;
+    let client = reqwest::Client::new();
+
+    // No credentials at all => 401.
+    let response = client.post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .json(&serde_json::json!({"model": "cookie-model",
+            "messages": [{"role": "user", "content": "hi"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 401);
+
+    // Dashboard session cookie => works, no bearer needed (chat popups).
+    let response = client.post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({"model": "cookie-model",
+            "messages": [{"role": "user", "content": "hi"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "cookie auth must authorize chat completions");
+    let body: Value = response.json().await.unwrap();
+    assert!(body["choices"][0]["message"]["content"].as_str().unwrap().starts_with("ok"));
+
+    // GET /v1/models with the cookie too.
+    let response = client.get(format!("http://127.0.0.1:{}/v1/models", server.port))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    // A bogus cookie is not a session.
+    let response = client.get(format!("http://127.0.0.1:{}/v1/models", server.port))
+        .header("Cookie", "relay_session=deadbeef").send().await.unwrap();
+    assert_eq!(response.status(), 401);
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn chat_window_requires_dashboard_session() {
     let server = start_server("chat-window", &[("alice", "alice-password-123")]).await;
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())

@@ -482,12 +482,20 @@ impl RelayCore {
         self.changed.notify_waiters();
     }
 
-    /// Clear failure strikes on evidence the worker is serving again.
+    /// Clear failure strikes AND any suspension on evidence the worker is
+    /// serving again: one healthy completed job fully recovers it. Without
+    /// clearing suspended_until here, a suspended worker could never earn
+    /// its way back (nothing routes to it, so no success can arrive except
+    /// a pinned probe, and the decay timer alone would leave strikes intact
+    /// for the next failure to re-suspend instantly).
     pub fn note_success(&self, worker: &Arc<WorkerState>) {
-        if worker.failures.swap(0, Ordering::Relaxed) > 0 {
+        let strikes = worker.failures.swap(0, Ordering::Relaxed);
+        let was_suspended = worker.suspended_until.swap(0, Ordering::Relaxed) > epoch() as u64;
+        if strikes > 0 || was_suspended {
             tracing::info!(
-                "worker {} ({}) cleared its failure strikes after a healthy response",
-                worker.name, worker.id);
+                "worker {} ({}) recovered after a healthy response (cleared {} strikes{})",
+                worker.name, worker.id, strikes,
+                if was_suspended { " and its suspension" } else { "" });
         }
     }
 
@@ -1183,6 +1191,9 @@ impl RelayCore {
     }
 
     pub async fn start_benchmark(self: &Arc<Self>, worker: &Arc<WorkerState>) {
+        if Self::suspended_now(worker) {
+            return; // suspended: no synthetic benchmark traffic either
+        }
         let Some(model) = worker.models.first().cloned() else { return };
         let body = serde_json::json!({
             "model": model,
@@ -1220,12 +1231,22 @@ impl RelayCore {
         });
     }
 
+    /// True while a worker is suspended (bad): synthetic traffic (vision
+    /// probes, benchmarks) must not touch it either — a wedged backend would
+    /// just burn another strike cycle.
+    fn suspended_now(worker: &WorkerState) -> bool {
+        worker.suspended_until.load(Ordering::Relaxed) > epoch() as u64
+    }
+
     /// Send a 1x1-image chat completion to a worker's backend through the
     /// standard job channel. The worker forwards it verbatim to its OpenAI-
     /// compatible backend; a 2xx response means the backend accepted image
     /// input => vision-capable, anything else => not. The probe job never
     /// reaches a client, so its session channel is drained here.
     async fn send_probe(self: &Arc<Self>, worker: &Arc<WorkerState>, model: &str) {
+        if Self::suspended_now(worker) {
+            return; // suspended: do not probe a worker that may be wedged
+        }
         // Smallest valid PNG (1x1 transparent pixel), base64.
         const TINY_PNG: &str =
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -1341,6 +1362,7 @@ impl RelayCore {
                 .filter(|model| force || !known.contains_key(*model as &str))
                 .filter(|model| !busy.contains(*model))
                 .cloned()
+                .filter(|_| !Self::suspended_now(worker))
                 .collect()
         };
         if candidates.is_empty() {

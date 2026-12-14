@@ -126,6 +126,9 @@
       } catch { /* transient; the next send refreshes again */ }
     }
 
+    // Preferred model: the small-quant xs variant every worker serves.
+    const PREFERRED = 'qwen4-35b-a3b-ud-iq4_xs';
+
     async function loadModels() {
       try {
         const response = await api('/v1/models');
@@ -146,6 +149,11 @@
             }
           } catch { /* keep the full list */ }
         }
+        // Default to the preferred model when available; otherwise the
+        // first one online. No token entry: the dashboard session cookie
+        // authenticates this window on the OpenAI endpoints too.
+        const preferred = [...select.options].find(o => o.value === PREFERRED);
+        if (preferred) select.value = preferred.value;
         if (!select.options.length) select.append(new Option('No models online', ''));
       } catch {
         byId('model').append(new Option('Models unavailable', ''));
