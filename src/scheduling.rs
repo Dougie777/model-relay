@@ -534,9 +534,17 @@ impl RelayCore {
             if existing.name == worker.name && existing.owner == worker.owner {
                 worker.failures.store(existing.failures.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspended_until.store(existing.suspended_until.load(Ordering::Relaxed), Ordering::Relaxed);
+                // Inherit the connection/pause/last-request identity too:
+                // a flapping worker must not appear "brand new" (blank last
+                // request, forced-online) on every reconnect — the dashboard
+                // should show one continuous machine.
+                worker.connected_at = existing.connected_at;
+                worker.last_request.store(existing.last_request.load(Ordering::Relaxed), Ordering::Relaxed);
+                worker.paused.store(existing.paused.load(Ordering::Relaxed), Ordering::Relaxed);
+                worker.last_client.store(existing.last_client.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.generation.store(existing.generation.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
                 tracing::warn!(
-                    "reconnecting worker {} (owner {}) inherits {} failure strikes / suspension until {}",
+                    "reconnecting worker {} (owner {}) inherits {} failure strikes / suspension until {} (pause + last-request state kept)",
                     worker.name, worker.owner,
                     existing.failures.load(Ordering::Relaxed), existing.suspended_until.load(Ordering::Relaxed));
             }
