@@ -17,6 +17,14 @@ use crate::usage::UsageStore;
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
 pub const JOB: Duration = Duration::from_secs(300);
+/// Bad-worker detection: consecutive failures that trigger suspension.
+pub const BAD_STRIKES: u32 = 3;
+/// How long a bad worker is suspended (out of routing) after BAD_STRIKES
+/// consecutive failures. Decays automatically; one healthy job clears strikes.
+pub const SUSPEND_SECS: u64 = 300;
+/// Reap leases whose worker has not reported anything for this long, so a
+/// wedged job cannot pin a worker's slot forever.
+pub const LEASE_REAP: Duration = Duration::from_secs(315);
 pub const BENCHMARK: Duration = Duration::from_secs(90);
 /// Vision probes are tiny; a backend that cannot take them answers fast.
 pub const PROBE: Duration = Duration::from_secs(60);
@@ -184,6 +192,17 @@ pub struct WorkerState {
     pub closing: AtomicBool,
     pub paused: AtomicBool,
     pub job_count: AtomicUsize,
+    /// Consecutive backend failures (worker Error frames, relay-side job
+    /// timeouts, backend errors). Reset to zero on the first success.
+    /// SUSPEND after BAD_STRIKES.
+    pub failures: AtomicU32,
+    /// Epoch-seconds suspension marker. A worker is bad while this is in the
+    /// future; decays to eligible once SUSPEND_SECS pass, then one probe
+    /// request either resets the failures or re-suspends it.
+    pub suspended_until: AtomicU64,
+    /// Generation counter: bumps on reconnect so a frame from a stale
+    /// generation cannot clear the current bad state.
+    pub generation: AtomicU64,
     /// Bounded prefix-match record: the last successful request's messages
     /// plus its assistant reply (see crate::routing). One record per backend.
     record: Mutex<Option<WorkerRecord>>,
@@ -210,6 +229,9 @@ impl WorkerState {
             closing: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             job_count: AtomicUsize::new(0),
+            failures: AtomicU32::new(0),
+            suspended_until: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             record: Mutex::new(None),
             speed: Mutex::new(Speed::default()),
         }
@@ -338,17 +360,69 @@ pub struct RelayCore {
 
 impl RelayCore {
     pub fn new(usage: Arc<UsageStore>) -> Arc<Self> {
-        Arc::new(Self {
+        let core = Arc::new(Self {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
             cooldown_minutes: AtomicU64::new(crate::protocol::DEFAULT_COOLDOWN_MINUTES),
             usage,
             changed: Notify::new(),
-        })
+        });
+        tokio::spawn(core.clone().reap_task());
+        core
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record a backend failure for this worker: one strike. At BAD_STRIKES
+    /// consecutive strikes the worker is suspended (taken out of routing) for
+    /// SUSPEND_SECS. Failures reset to zero on the first success.
+    pub fn note_failure(&self, worker: &Arc<WorkerState>, reason: &str) {
+        let strikes = worker.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if strikes >= BAD_STRIKES {
+            let until = worker.suspended_until
+                .swap(epoch() as u64 + SUSPEND_SECS, Ordering::Relaxed);
+            if until <= epoch() as u64 {
+                worker.generation.fetch_add(1, Ordering::Relaxed);
+            }
+            tracing::warn!(
+                "worker {} ({}) suspended as bad after {strikes} consecutive failures ({reason}); \
+                 out of routing for {SUSPEND_SECS}s",
+                worker.name, worker.id);
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Clear failure strikes on evidence the worker is serving again.
+    pub fn note_success(&self, worker: &Arc<WorkerState>) {
+        if worker.failures.swap(0, Ordering::Relaxed) > 0 {
+            tracing::info!(
+                "worker {} ({}) cleared its failure strikes after a healthy response",
+                worker.name, worker.id);
+        }
+    }
+
+    /// Drop leases whose worker has not reported anything for LEASE_REAP,
+    /// freeing the slot and failing the still-waiting client, so a wedged
+    /// job cannot pin a worker's slot forever.
+    async fn reap_task(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tick.tick().await;
+            let doomed: Vec<Arc<Lease>> = {
+                let core = self.lock();
+                core.jobs.values()
+                    .filter(|lease| lease.started.elapsed() > LEASE_REAP)
+                    .cloned()
+                    .collect()
+            };
+            for lease in doomed {
+                self.abandon(&lease);
+                let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
+                    504, "timeout", "The worker did not respond in time.")));
+            }
+        }
     }
 
     pub fn attach(&self, mut worker: WorkerState) -> Result<Arc<WorkerState>, RelayError> {
@@ -357,6 +431,20 @@ impl RelayCore {
             return Err(RelayError::new(503, "relay_full", "The relay already has the maximum number of workers."));
         }
         worker.id = uuid::Uuid::new_v4().to_string();
+        // Bad workers stay bad across reconnects: if a worker with the same
+        // name + owner was suspended, the replacement inherits its failures
+        // and suspension so flapping reconnects cannot launder bad state.
+        for existing in core.workers.values() {
+            if existing.name == worker.name && existing.owner == worker.owner {
+                worker.failures.store(existing.failures.load(Ordering::Relaxed), Ordering::Relaxed);
+                worker.suspended_until.store(existing.suspended_until.load(Ordering::Relaxed), Ordering::Relaxed);
+                worker.generation.store(existing.generation.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+                tracing::warn!(
+                    "reconnecting worker {} (owner {}) inherits {} failure strikes / suspension until {}",
+                    worker.name, worker.owner,
+                    existing.failures.load(Ordering::Relaxed), existing.suspended_until.load(Ordering::Relaxed));
+            }
+        }
         let worker = Arc::new(worker);
         core.workers.insert(worker.id.clone(), worker.clone());
         self.changed.notify_waiters();
@@ -457,6 +545,13 @@ impl RelayCore {
             core.workers.get(&lease.worker).cloned()
         };
         let Some(worker) = worker else { return };
+        // A lease abandoned with no headers means the worker never produced a
+        // response: count a strike and suspend the worker at BAD_STRIKES.
+        let started_response = lease.session.response_started.load(Ordering::Relaxed)
+            || lease.has_headers.load(Ordering::Relaxed);
+        if !started_response {
+            self.note_failure(&worker, "relay_abandoned_no_headers");
+        }
         let _ = worker.cmd.send(ServerFrame::Cancel { id: lease.id.clone() });
         let core = self.clone();
         let lease = lease.clone();
@@ -487,6 +582,7 @@ impl RelayCore {
             fut.as_mut().enable();
             let choice = {
                 let mut core = self.lock();
+                let now = epoch() as u64;
                 let eligible: Vec<Arc<WorkerState>> = core.workers.values()
                     .filter(|w| !w.closing.load(Ordering::Relaxed)
                         && !w.paused.load(Ordering::Relaxed)
@@ -499,6 +595,13 @@ impl RelayCore {
                             || w.contexts.get(&session.model).copied().unwrap_or(0)
                                 >= session.min_context)
                         && exclude.as_deref().map(|e| e != w.id.as_str()).unwrap_or(true))
+                    .filter(|w| {
+                        // Bad workers are out of circulation while suspended.
+                        // Once the suspension decays they stay eligible, but
+                        // the next failure re-suspends instantly (failures>0).
+                        let until = w.suspended_until.load(Ordering::Relaxed);
+                        until <= now
+                    })
                     .cloned()
                     .collect();
                 if eligible.is_empty() {
@@ -818,6 +921,22 @@ impl RelayCore {
             return;
         }
         let succeeded = !abandoned && kind == TerminalKind::End && has_headers;
+        // Any terminal frame is proof of worker liveness at the relay
+        // protocol level; the worker process is responsive. But an explicit
+        // worker Error frame (backend request failed / timed out) is a
+        // backend failure: count a strike toward suspension. Success clears
+        // the strike counter.
+        {
+            let core = self.lock();
+            if let Some(worker) = core.workers.get(worker_id) {
+                let worker = worker.clone();
+                drop(core);
+                match kind {
+                    TerminalKind::Error => self.note_failure(&worker, "worker_error"),
+                    TerminalKind::End | TerminalKind::Cancelled => self.note_success(&worker),
+                }
+            }
+        }
         if !abandoned && kind != TerminalKind::Error {
             let item = if kind == TerminalKind::End && has_headers {
                 Downstream::End
@@ -1173,6 +1292,14 @@ impl RelayCore {
                 })
             }).collect();
             drop(known);
+            let now_epoch = epoch() as u64;
+            let failures = worker.failures.load(Ordering::Relaxed);
+            let suspended_until = worker.suspended_until.load(Ordering::Relaxed);
+            let suspended_remaining_secs = if suspended_until > now_epoch {
+                suspended_until - now_epoch
+            } else {
+                0
+            };
             serde_json::json!({
                 "id": worker.id, "name": worker.name, "owner": worker.owner,
                 "models": worker.models,
@@ -1184,6 +1311,9 @@ impl RelayCore {
                 "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
+                "failures": failures,
+                "suspended_until": suspended_until,
+                "suspended_remaining_secs": suspended_remaining_secs,
             })
         }).collect();
         let activity: Vec<serde_json::Value> = core.activity.iter().map(|entry| serde_json::json!({

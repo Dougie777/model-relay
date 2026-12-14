@@ -22,7 +22,7 @@ dashboard/API at `https://frogger.collinspainting.ca`.
 ## 2. Get the worker binary
 
 Download from the GitHub releases
-(`github.com/aaron777collins/model-relay/releases`) and verify the checksum:
+(`github.com/Dougie777/model-relay/releases`) and verify the checksum:
 
 | File | Use |
 |---|---|

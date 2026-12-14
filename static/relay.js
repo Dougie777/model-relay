@@ -164,13 +164,31 @@ function render(data) {
   setText('succeeded', data.counts?.succeeded ?? 0);
   setText('preempts', data.counts?.preempts ?? 0);
   const workerRows = workers.map(worker => {
+    const suspendedLeft = worker.suspended_remaining_secs || 0;
+    const failed = worker.failures || 0;
     const pill = document.createElement('button');
     pill.type = 'button';
-    pill.className = 'worker-toggle' + (worker.paused ? ' paused' : '');
-    pill.textContent = worker.paused ? 'Paused' : 'Online';
-    pill.title = worker.paused
-      ? 'Paused — click to bring this worker back online'
-      : 'Online — click to pause routing to this worker';
+    let pillClass = 'worker-toggle';
+    let pillText = 'Online';
+    let pillTitle = 'Online — click to pause routing to this worker';
+    if (worker.paused) {
+      pillClass += ' paused';
+      pillText = 'Paused';
+      pillTitle = 'Paused — click to bring this worker back online';
+    } else if (suspendedLeft > 0) {
+      pillClass += ' bad';
+      pillText = 'Bad';
+      pillTitle = `Bad — auto-suspended after ${failed} consecutive failed jobs; ` +
+        `out of routing for ${Math.ceil(suspendedLeft / 60)} more min (recovers automatically). ` +
+        'Click to bring it back online now.';
+    } else if (failed > 0) {
+      pillClass += ' bad';
+      pillText = `Bad (${failed})`;
+      pillTitle = `${failed} consecutive failed job(s) — suspends after 3. One healthy job clears it.`;
+    }
+    pill.className = pillClass;
+    pill.textContent = pillText;
+    pill.title = pillTitle;
     pill.addEventListener('click', () => toggleWorker(worker.id));
     // Last request: relative "N min ago" while the cache cooldown is still
     // active (tooltip: cache expiry); absolute timestamp once it expires.

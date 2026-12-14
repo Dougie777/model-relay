@@ -95,6 +95,9 @@ textarea{resize:vertical}
 .worker-toggle::before{content:"";width:7px;height:7px;background:currentColor;border-radius:50%}
 .worker-toggle:hover{filter:brightness(.96)}
 .worker-toggle.paused{background:var(--peach);color:var(--rust);border-color:#e7c9bb}
+.worker-toggle.bad{background:#fde8e8;color:#b3261e;border-color:#f0b6b1}
+.worker-toggle.bad::before{animation:pulse 2s infinite}
+@keyframes pulse{0%{opacity:1}50%{opacity:.35}100%{opacity:1}}
 
 /* Vision badges: tri-state, clickable to re-probe */
 .vision-badge {

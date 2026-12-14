@@ -7,7 +7,7 @@ Run a small API on a server; attach GPUs around the world as workers; let
 each owner get their own machines back first — with transparent preemption,
 fast/slow pools, prefix-match prompt-cache routing, and a live dashboard.
 
-> **Source repo:** [`github.com/aaron777collins/model-relay`](https://github.com/aaron777collins/model-relay)
+> **Source repo:** [`github.com/Dougie777/model-relay`](https://github.com/Dougie777/model-relay) (fork of [aaron777collins/model-relay](https://github.com/aaron777collins/model-relay))
 > — this README is the single source of truth. The live server embeds it:
 > `GET /README.md` (and `/docs/HOW-TO-ADD-A-WORKER.md`,
 > `/docs/HOW-TO-SETUP-A-SERVER.md`) serve the same files, so the dashboard

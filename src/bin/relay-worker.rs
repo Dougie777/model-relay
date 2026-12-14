@@ -164,7 +164,16 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
         .init();
 
-    let client = reqwest::Client::builder().build().context("cannot build the HTTP client")?;
+    let client = reqwest::Client::builder()
+        // Hard limits so a wedged local backend cannot hold a job forever:
+        // - 10s to connect and receive response headers (llama-swap/llama.cpp
+        //   model swaps can take a while to load, but headers should arrive
+        //   promptly even while loading; the relay's own JOB budget is 300s)
+        // - 60s max gap between body chunks while streaming
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .context("cannot build the HTTP client")?;
     let mut models = cli.models.clone();
     if models.is_empty() {
         models = detect_models(&client, &cli.backend).await?;

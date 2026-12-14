@@ -119,6 +119,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/README.md", get(readme_doc))
         .route("/docs/HOW-TO-ADD-A-WORKER.md", get(worker_guide_doc))
         .route("/docs/HOW-TO-SETUP-A-SERVER.md", get(server_guide_doc))
+        .route("/docs/STRATA-NODE-SETUP-GUIDE.md", get(strata_guide_doc))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
         .route("/slow/v1/chat/completions", post(chat_completions))
@@ -167,6 +168,7 @@ async fn relay_js() -> Response {
 const README_MD: &str = include_str!("../README.md");
 const WORKER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-ADD-A-WORKER.md");
 const SERVER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-SETUP-A-SERVER.md");
+const STRATA_GUIDE_MD: &str = include_str!("../docs/STRATA-NODE-SETUP-GUIDE.md");
 
 async fn readme_doc() -> Response {
     asset(README_MD, "text/markdown; charset=utf-8")
@@ -178,4 +180,8 @@ async fn worker_guide_doc() -> Response {
 
 async fn server_guide_doc() -> Response {
     asset(SERVER_GUIDE_MD, "text/markdown; charset=utf-8")
+}
+
+async fn strata_guide_doc() -> Response {
+    asset(STRATA_GUIDE_MD, "text/markdown; charset=utf-8")
 }
