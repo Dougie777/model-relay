@@ -81,11 +81,33 @@ pub struct Session {
     pub kind: JobKind,
     pub tx: mpsc::Sender<Downstream>,
     pub response_started: AtomicBool,
+    /// When set, routing targets this exact worker and no other (dashboard
+    /// "Chat" popup). A disconnected or non-serving worker fails the request
+    /// rather than silently spilling to another backend.
+    pub pinned: Option<String>,
 }
 
 impl Session {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        caller: Option<String>,
+        key_id: Option<String>,
+        min_context: u64,
+        preference: String,
+        cache_key: Option<String>,
+        vision: bool,
+        model: String,
+        body: serde_json::Value,
+        kind: JobKind,
+    ) -> (Arc<Self>, mpsc::Receiver<Downstream>) {
+        let (session, rx) = Self::with_pin(None, caller, key_id, min_context, preference,
+                                             cache_key, vision, model, body, kind);
+        (session, rx)
+    }
+
+    /// Like `new`, but with an explicit worker pin (dashboard chat popup).
+    pub fn with_pin(
+        pinned: Option<String>,
         caller: Option<String>,
         key_id: Option<String>,
         min_context: u64,
@@ -109,6 +131,7 @@ impl Session {
             kind,
             tx,
             response_started: AtomicBool::new(false),
+            pinned,
         });
         (session, rx)
     }
@@ -128,6 +151,10 @@ pub struct Lease {
     /// Cleared on any incomplete/oversized/ambiguous outcome.
     pub accumulated: Mutex<Vec<u8>>,
     pub accumulated_too_big: AtomicBool,
+    /// Prefix-match score (shared conversation messages from index zero)
+    /// the router computed for this request against this worker's record.
+    /// >= 1 means the request arrived warm for this backend's KV cache.
+    pub warm_score: AtomicUsize,
 }
 
 impl Lease {
@@ -143,6 +170,7 @@ impl Lease {
             has_headers: AtomicBool::new(false),
             accumulated: Mutex::new(Vec::new()),
             accumulated_too_big: AtomicBool::new(false),
+            warm_score: AtomicUsize::new(0),
         }
     }
 }
@@ -207,6 +235,8 @@ pub struct WorkerState {
     /// plus its assistant reply (see crate::routing). One record per backend.
     record: Mutex<Option<WorkerRecord>>,
     speed: Mutex<Speed>,
+    /// Prompt-cache statistics for the dashboard (see CacheStats).
+    cache_stats: Mutex<CacheStats>,
 }
 
 impl WorkerState {
@@ -234,6 +264,7 @@ impl WorkerState {
             generation: AtomicU64::new(0),
             record: Mutex::new(None),
             speed: Mutex::new(Speed::default()),
+            cache_stats: Mutex::new(CacheStats::default()),
         }
     }
 
@@ -289,6 +320,63 @@ impl WorkerState {
     fn record(&self, kind: JobKind, value: f64) {
         let mut guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
         guard.record(kind, value);
+    }
+}
+
+/// Per-worker prompt-cache statistics, fed by the usage the backend reports
+/// (cached vs prompt tokens) and by the prefix-match router's hit tracking.
+/// Powers the dashboard's "Prompt cache" table so Doug can see the caching
+/// actually working: hit rate, consecutive warm calls, and tokens saved.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CacheStats {
+    /// Chat jobs routed to this worker since connect.
+    pub jobs: u64,
+    /// Jobs where the router's prefix-match score was >= 1 (warm routing).
+    pub routed_warm: u64,
+    /// Jobs where the backend itself reported cached prefill tokens > 0.
+    pub backend_hits: u64,
+    /// Consecutive jobs where the backend reported cached tokens > 0.
+    pub consecutive_hits: u64,
+    /// Longest run of consecutive backend hits ever seen on this worker.
+    pub best_streak: u64,
+    /// Sum of prompt tokens across jobs that reported usage.
+    pub prompt_tokens: u64,
+    /// Sum of cached (prefix-reused) prefill tokens reported by the backend.
+    pub cached_tokens: u64,
+    /// Sum of completion tokens generated.
+    pub completion_tokens: u64,
+    /// How many jobs reported no usage info at all (backend silent).
+    pub jobs_no_usage: u64,
+}
+
+impl CacheStats {
+    fn note(&mut self, prompt: Option<u64>, cached: Option<u64>, completion: u64) {
+        self.jobs += 1;
+        match (prompt, cached) {
+            (Some(prompt), Some(cached)) => {
+                self.prompt_tokens += prompt;
+                self.cached_tokens += cached;
+                self.completion_tokens += completion;
+                if cached > 0 {
+                    self.backend_hits += 1;
+                    self.consecutive_hits += 1;
+                    self.best_streak = self.best_streak.max(self.consecutive_hits);
+                } else {
+                    self.consecutive_hits = 0;
+                }
+            }
+            (Some(prompt), None) => {
+                self.prompt_tokens += prompt;
+                self.completion_tokens += completion;
+                // Backend reported prompt usage but not the cached breakdown:
+                // count it as a cold job (conservative, breaks the streak).
+                self.consecutive_hits = 0;
+            }
+            _ => {
+                self.jobs_no_usage += 1;
+                self.consecutive_hits = 0;
+            }
+        }
     }
 }
 
@@ -531,6 +619,21 @@ impl RelayCore {
                 self.usage.record(key_id, prompt, tokens, cached);
             }
         }
+        // Per-worker prompt-cache stats for the dashboard. Only chat jobs
+        // count (probes/benchmarks are synthetic traffic).
+        if lease.kind == JobKind::Chat {
+            if let Some(worker) = {
+                let core = self.lock();
+                core.workers.get(&lease.worker).cloned()
+            } {
+                let warm = lease.warm_score.load(Ordering::Relaxed) >= 1;
+                let mut stats = worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.note(prompt, cached, tokens);
+                if warm {
+                    stats.routed_warm += 1;
+                }
+            }
+        }
     }
 
     pub fn abandon(self: &Arc<Self>, lease: &Arc<Lease>) {
@@ -580,6 +683,7 @@ impl RelayCore {
             let fut = self.changed.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
+            let mut pinned_wait = false;
             let choice = {
                 let mut core = self.lock();
                 let now = epoch() as u64;
@@ -604,6 +708,39 @@ impl RelayCore {
                     })
                     .cloned()
                     .collect();
+                // Pinned sessions (dashboard chat popup) bypass ranking
+                // entirely: only the pinned worker is eligible. If it is
+                // gone, paused, or does not serve the model, fail fast with
+                // a clear error instead of silently routing elsewhere.
+                let pinned_choice: Option<Option<Choice>> = session.pinned.as_deref().map(|pin| {
+                    let eligible_for_pin = core.workers.values()
+                        .any(|w| w.id == pin
+                            && !w.closing.load(Ordering::Relaxed)
+                            && w.models.iter().any(|m| m == &session.model)
+                            && eligible.iter().any(|e| e.id == pin));
+                    if !eligible_for_pin {
+                        return None; // handled as an error below
+                    }
+                    let free = core.workers.values()
+                        .filter(|w| w.id == pin && !w.paused.load(Ordering::Relaxed))
+                        .find(|w| w.free())
+                        .cloned();
+                    match free {
+                        Some(worker) => Some(Choice::Lease(
+                            self.lease_locked(session.clone(), &worker, &mut core))),
+                        None => Some(Choice::Wait),
+                    }
+                });
+                if session.pinned.is_some() {
+                    match pinned_choice.flatten() {
+                        Some(Choice::Lease(lease)) => return Ok(lease),
+                        Some(Choice::Wait) | Some(Choice::Preempt(_)) => pinned_wait = true,
+                        None => {
+                            return Err(RelayError::new(503, "worker_unavailable",
+                                "The pinned worker is offline, paused, or does not serve this model."));
+                        }
+                    }
+                }
                 if eligible.is_empty() {
                     return Err(if session.vision {
                         RelayError::new(503, "no_vision_worker",
@@ -665,6 +802,19 @@ impl RelayCore {
                     let (ka, kb) = (rank(a), rank(b));
                     ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
                 });
+                if pinned_wait {
+                    // Pinned sessions re-enter this loop on every wake-up;
+                    // only the pinned worker's slot matters here.
+                    let pin = session.pinned.as_deref().unwrap_or("");
+                    let free = core.workers.values()
+                        .filter(|w| w.id == pin && !w.paused.load(Ordering::Relaxed)
+                            && !w.closing.load(Ordering::Relaxed))
+                        .find(|w| w.free())
+                        .cloned();
+                    if let Some(worker) = free {
+                        return Ok(self.lease_locked(session.clone(), &worker, &mut core));
+                    }
+                }
                 if let Some(worker) = own.iter().find(|w| w.free()) {
                     return Ok(self.lease_locked(session.clone(), worker, &mut core));
                 }
@@ -826,6 +976,26 @@ impl RelayCore {
                 // uses least-recently-dispatched, and the record itself is
                 // only replaced on success (failures clear it instead).
                 let now = epoch();
+                // Cache stats: the record is still the PREVIOUS request's, so
+                // scoring now measures how warm this request arrived for this
+                // backend — exactly what the router's prefix-match picked.
+                if lease.kind == JobKind::Chat {
+                    let incoming = lease.session.body.get("messages")
+                        .and_then(serde_json::Value::as_array);
+                    let score = {
+                        let record = worker.record.lock().unwrap_or_else(|e| e.into_inner());
+                        let record = record.as_ref();
+                        if same_scope(record, lease.session.caller.as_deref(), &lease.session.model) {
+                            match incoming {
+                                Some(messages) => matching_prefix(record, messages),
+                                None => 0,
+                            }
+                        } else {
+                            0
+                        }
+                    };
+                    lease.warm_score.store(score, Ordering::Relaxed);
+                }
                 if let Some(record) = worker.record.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     record.dispatched = now;
                 }
@@ -1300,10 +1470,39 @@ impl RelayCore {
             } else {
                 0
             };
+            let cache = {
+                let stats = worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner());
+                serde_json::json!({
+                    "jobs": stats.jobs,
+                    "routed_warm": stats.routed_warm,
+                    "backend_hits": stats.backend_hits,
+                    "consecutive_hits": stats.consecutive_hits,
+                    "best_streak": stats.best_streak,
+                    "prompt_tokens": stats.prompt_tokens,
+                    "cached_tokens": stats.cached_tokens,
+                    "completion_tokens": stats.completion_tokens,
+                    "jobs_no_usage": stats.jobs_no_usage,
+                    // Token-weighted hit rate: cached prefill / total prefill.
+                    // This is the number that shows real compute saved.
+                    "hit_rate": if stats.prompt_tokens > 0 {
+                        serde_json::json!(stats.cached_tokens as f64 / stats.prompt_tokens as f64)
+                    } else {
+                        serde_json::Value::Null
+                    },
+                    // Job-weighted hit rate: fraction of jobs that hit.
+                    "job_hit_rate": if stats.jobs > stats.jobs_no_usage {
+                        serde_json::json!(stats.backend_hits as f64
+                            / (stats.jobs - stats.jobs_no_usage) as f64)
+                    } else {
+                        serde_json::Value::Null
+                    },
+                })
+            };
             serde_json::json!({
                 "id": worker.id, "name": worker.name, "owner": worker.owner,
                 "models": worker.models,
                 "vision": vision,
+                "cache": cache,
                 "slots": worker.slots, "busy": worker.busy(),
                 "effective_busy": worker.slots.saturating_sub(worker.cooldown_free(cooldown_minutes) as u32),
                 "since": worker.connected_at, "paused": worker.paused.load(Ordering::Relaxed), "benchmark": benchmark,

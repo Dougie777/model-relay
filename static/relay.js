@@ -156,8 +156,65 @@ async function toggleWorker(workerId) {
   }
 }
 
+// Prompt-cache table: one row per worker with hit streak, token-weighted
+// hit rate, tokens reused, and a Chat button that opens a standalone window
+// pinned to that backend. Numbers update on every dashboard refresh (2s).
+function fmtTokens(value) {
+  const n = Number(value || 0);
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : n.toLocaleString();
+}
+
+function renderCacheTable(workers) {
+  const rows = workers.map(worker => {
+    const cache = worker.cache || {};
+    const streak = cache.consecutive_hits || 0;
+    const rate = cache.hit_rate;
+    const rateText = rate == null ? '—' : `${Math.round(rate * 100)}%`;
+    const streakCell = document.createElement('span');
+    streakCell.className = 'tag ' + (streak > 0 ? 'yes' : '');
+    if (streak > 0) streakCell.style.cssText = 'background:#14532d;color:#bbf7d0';
+    streakCell.textContent = String(streak);
+    streakCell.title = streak > 0
+      ? `${streak} consecutive job(s) reused cached prefill on this backend (best streak: ${cache.best_streak || 0})`
+      : 'No consecutive cache hits right now';
+    const chat = document.createElement('button');
+    chat.type = 'button';
+    chat.className = 'secondary';
+    chat.textContent = 'Chat';
+    chat.title = `Open a chat window pinned to ${worker.name}`;
+    chat.addEventListener('click', () => openChatWindow(worker.id, worker.name));
+    return row([
+      worker.name,
+      (worker.models || []).join(', ') || '—',
+      streakCell,
+      rateText,
+      fmtTokens(cache.cached_tokens),
+      fmtTokens(cache.prompt_tokens),
+      String(cache.jobs ?? 0),
+      `${cache.routed_warm ?? 0} / ${cache.jobs ?? 0}`,
+      String(cache.best_streak ?? 0),
+      chat,
+    ]);
+  });
+  if (!rows.length) rows.push(emptyRow('No workers connected yet.', 10));
+  byId('cache-rows').replaceChildren(...rows);
+}
+
+// Each press opens ANOTHER standalone browser window. Pinned windows send
+// X-Relay-Worker so every turn lands on that backend; the general "Start new
+// chat" button opens an unpinned window that goes through plain routing,
+// simulating any other requester.
+function openChatWindow(workerId, workerName) {
+  const query = workerId
+    ? `?worker=${encodeURIComponent(workerId)}&name=${encodeURIComponent(workerName || '')}`
+    : '';
+  window.open(`/chat.html${query}`, `relay-chat-${workerId || 'general'}-${Date.now()}`,
+    'width=560,height=760,menubar=no,toolbar=no');
+}
+
 function render(data) {
   lastStatus = data;
+  renderCacheTable(data.workers || []);
   const workers = data.workers || [];
   setText('worker-count', workers.length);
   setText('waiting', data.waiting ?? 0);
@@ -410,6 +467,7 @@ byId('playground-form').addEventListener('submit', async event => {
 });
 
 byId('rediscover-vision').addEventListener('click', rediscoverVision);
+byId('new-chat').addEventListener('click', () => openChatWindow('', ''));
 
 for (const [id, path] of [['fast-url', '/fast/v1'], ['slow-url', '/slow/v1']]) {
   setText(id, `${location.origin}${path}`);

@@ -31,6 +31,7 @@
       <a class="brand" href="#overview"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>Model Relay</a>
       <nav aria-label="Dashboard">
         <a href="#overview">Overview</a>
+        <a href="#cache">Prompt cache</a>
         <a href="#workers">Workers</a>
         <a href="#owners">Owners</a>
         <a href="#keys">Keys &amp; usage</a>
@@ -51,6 +52,13 @@
         <article><p>Requests served</p><strong id="succeeded">0</strong></article>
         <article><p>Preemptions</p><strong id="preempts">0</strong></article>
       </div>
+      <section id="cache" class="panel">
+        <header class="section-header"><h2>Prompt cache</h2><span>Prefix-match routing: consecutive backend cache hits, tokens reused, hit rate</span><button id="new-chat" type="button" class="secondary" title="Open a new standalone chat window that routes through the normal endpoint (simulates another requester)">Start new chat</button></header>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Worker</th><th>Models</th><th>Hit streak</th><th>Hit rate</th><th>Tokens reused</th><th>Prefill total</th><th>Jobs</th><th>Warm routed</th><th>Best streak</th><th>Chat</th></tr></thead>
+          <tbody id="cache-rows"></tbody>
+        </table></div>
+      </section>
       <section id="workers" class="panel">
         <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span><button id="rediscover-vision" type="button" class="secondary" title="Re-probe every worker backend for vision support">Rediscover vision</button></header>
         <div class="table-wrap"><table>

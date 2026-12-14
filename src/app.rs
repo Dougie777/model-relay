@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::extract::State;
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -120,6 +121,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/docs/HOW-TO-ADD-A-WORKER.md", get(worker_guide_doc))
         .route("/docs/HOW-TO-SETUP-A-SERVER.md", get(server_guide_doc))
         .route("/docs/STRATA-NODE-SETUP-GUIDE.md", get(strata_guide_doc))
+        .route("/chat.html", get(chat_window))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
         .route("/slow/v1/chat/completions", post(chat_completions))
@@ -144,6 +146,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
+const CHAT_HTML: &str = include_str!("../static/chat.html");
 const RELAY_CSS: &str = include_str!("../static/relay.css");
 const RELAY_JS: &str = include_str!("../static/relay.js");
 
@@ -153,6 +156,28 @@ fn asset(body: &'static str, content_type: &'static str) -> Response {
 
 async fn index_page() -> Response {
     asset(INDEX_HTML, "text/html; charset=utf-8")
+}
+
+/// Standalone chat window (one per worker, opened from the dashboard via
+/// window.open). Protected by the dashboard session cookie: without a valid
+/// session it bounces to the sign-in page. All model traffic goes through
+/// the normal /v1/chat/completions endpoint — pinned to the worker when
+/// ?worker=<id> is present — so every turn shows up in the relay's regular
+/// routing, cache stats, and activity feed exactly like any other client.
+async fn chat_window(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    use sha2::{Digest, Sha256};
+    let expected = hex::encode(Sha256::digest(state.config.dashboard_password.as_bytes()));
+    let cookies = headers.get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok()).unwrap_or("");
+    let authorized = cookies.split(';').any(|pair| {
+        let mut parts = pair.splitn(2, '=');
+        parts.next().is_some_and(|k| k.trim() == "relay_session")
+            && parts.next().is_some_and(|v| constant_time_eq(v.trim().as_bytes(), expected.as_bytes()))
+    });
+    if !authorized {
+        return axum::response::Redirect::to("/").into_response();
+    }
+    asset(CHAT_HTML, "text/html; charset=utf-8")
 }
 
 async fn relay_css() -> Response {

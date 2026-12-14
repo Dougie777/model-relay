@@ -254,8 +254,29 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
             if derived.is_empty() { None } else { Some(derived) }
         });
     let vision = request_needs_vision(&parsed);
-    let (session, rx) = Session::new(
-        caller, key_id, options.min_context, preference.clone(), cache_key, vision,
+    // Pinned chat (dashboard "Chat" button): the popup sends
+    // X-Relay-Worker: <id> so every turn of the conversation lands on that
+    // exact backend — its prefix cache warms up turn over turn and the
+    // dashboard's cache table shows the hit rate climb live.
+    let pinned = headers.get("x-relay-worker")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    if let Some(pin) = pinned.as_deref() {
+        let known = {
+            let status = state.core.status();
+            status.get("workers").and_then(Value::as_array).is_some_and(|workers| {
+                workers.iter().any(|w| w.get("id").and_then(Value::as_str) == Some(pin))
+            })
+        };
+        if !known {
+            return error_response(RelayError::new(404, "no_such_worker",
+                "No such worker is connected to the relay."));
+        }
+    }
+    let (session, rx) = Session::with_pin(
+        pinned, caller, key_id, options.min_context, preference.clone(), cache_key, vision,
         model.clone(), parsed, JobKind::Chat);
     let started = Instant::now();
     let lease = match state.core.reserve(session.clone(), allow_preempt,

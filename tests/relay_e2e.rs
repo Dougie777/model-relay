@@ -153,9 +153,15 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                     .unwrap_or("");
                 let reply = if content.starts_with("echo:") {
                     format!("{} {}", content.trim_start_matches("echo:"), last_user)
+                } else if let Some(rest) = content.strip_prefix("cache:") {
+                    // "cache:N" => report N cached prefill tokens per job so
+                    // tests can exercise the dashboard's cache statistics.
+                    rest.to_string()
                 } else {
                     content.clone()
                 };
+                let cached_report: Option<u64> = content.strip_prefix("cache:")
+                    .and_then(|rest| rest.parse().ok());
                 let completion = serde_json::json!({
                     "id": format!("chatcmpl-{id}"),
                     "model": body.get("model").cloned().unwrap_or(serde_json::Value::Null),
@@ -169,7 +175,7 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                         content_type: "application/json".to_string() },
                     WorkerFrame::Chunk { id: id.clone(), data: STANDARD.encode(payload.as_bytes()) },
                     WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: 1.0,
-                                         prompt_tokens: Some(5), cached_tokens: None },
+                                         prompt_tokens: Some(5), cached_tokens: cached_report },
                     WorkerFrame::End { id: id.clone() },
                 ];
                 for frame in frames {
@@ -508,5 +514,104 @@ async fn docs_endpoints_serve_embedded_readme() {
         let body = response.text().await.unwrap();
         assert!(body.contains(needle), "{path} missing {needle:?}");
     }
+    let _ = std::fs::remove_file(&server.path);
+}
+
+
+#[tokio::test]
+async fn cache_stats_track_hits_and_pinned_chat() {
+    let server = start_server("cache-stats", &[("alice", "alice-password-123")]).await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    // Worker reports 4 cached tokens per 5-token prompt (80% hit rate).
+    let _w = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-123".to_string(), "alice".to_string(), "cache-worker".to_string(),
+        vec!["cached-model".to_string()], HashMap::new(), "cache:4".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let post = |messages: Vec<Value>, worker_header: Option<String>| {
+        let client = client.clone();
+        let port = server.port;
+        async move {
+            let mut request = client
+                .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                .bearer_auth("alice-password-123")
+                .json(&serde_json::json!({"model": "cached-model", "messages": messages, "stream": false}));
+            if let Some(worker) = worker_header {
+                request = request.header("X-Relay-Worker", worker);
+            }
+            request.send().await.unwrap()
+        }
+    };
+
+    // Two plain turns: both hit the single worker.
+    let turn1 = post(vec![serde_json::json!({"role": "user", "content": "q1"})], None::<String>).await;
+    assert_eq!(turn1.status(), 200);
+    let turn2 = post(vec![serde_json::json!({"role": "user", "content": "q2"})], None::<String>).await;
+    assert_eq!(turn2.status(), 200);
+
+    // Dashboard status must carry cache stats.
+    let cookie = dashboard_cookie(server.port).await;
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let worker = status["workers"][0].clone();
+    let worker_id = worker["id"].as_str().unwrap().to_string();
+    let cache = &worker["cache"];
+    assert_eq!(cache["jobs"], 2, "two chat jobs recorded");
+    assert_eq!(cache["backend_hits"], 2, "both jobs reported cached tokens");
+    assert_eq!(cache["consecutive_hits"], 2, "streak of 2");
+    assert_eq!(cache["best_streak"], 2);
+    assert_eq!(cache["prompt_tokens"], 10);
+    assert_eq!(cache["cached_tokens"], 8);
+    let rate = cache["hit_rate"].as_f64().unwrap();
+    assert!((rate - 0.8).abs() < 0.001, "token-weighted hit rate 80%, got {rate}");
+    assert_eq!(cache["routed_warm"], 0, "first-turn requests were cold");
+
+    // Pinned chat: X-Relay-Worker routes to that exact worker and the
+    // prefix-match router then counts warm routing on turn 2.
+    let pinned1 = post(vec![serde_json::json!({"role": "user", "content": "pinned q"})],
+                       Some(worker_id.clone())).await;
+    assert_eq!(pinned1.status(), 200);
+    let reply = pinned1.json::<Value>().await.unwrap();
+    let reply_text = reply["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    let pinned2 = post(vec![
+        serde_json::json!({"role": "user", "content": "pinned q"}),
+        serde_json::json!({"role": "assistant", "content": reply_text}),
+        serde_json::json!({"role": "user", "content": "pinned follow-up"}),
+    ], Some(worker_id.clone())).await;
+    assert_eq!(pinned2.status(), 200);
+
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let cache = &status["workers"][0]["cache"];
+    assert_eq!(cache["jobs"], 4, "pinned turns counted too");
+    assert_eq!(cache["routed_warm"], 1, "the appended follow-up arrived warm");
+    assert_eq!(cache["consecutive_hits"], 4);
+
+    // Pinning to a worker that does not exist fails cleanly (no silent spill).
+    let bogus = post(vec![serde_json::json!({"role": "user", "content": "x"})],
+                     Some("no-such-worker".to_string())).await;
+    assert_eq!(bogus.status(), 404);
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn chat_window_requires_dashboard_session() {
+    let server = start_server("chat-window", &[("alice", "alice-password-123")]).await;
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .build().unwrap();
+    // No cookie => redirect to sign-in.
+    let response = client.get(format!("http://127.0.0.1:{}/chat.html", server.port))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 303); // axum Redirect::to => See Other
+    // With the dashboard cookie => the chat page.
+    let cookie = dashboard_cookie(server.port).await;
+    let response = client.get(format!("http://127.0.0.1:{}/chat.html", server.port))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("Relay chat"), "chat window page served");
     let _ = std::fs::remove_file(&server.path);
 }

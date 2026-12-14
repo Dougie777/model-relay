@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Relay chat</title>
+  <link rel="stylesheet" href="/static/relay.css">
+  <style>
+    body{display:flex;flex-direction:column;height:100vh;overflow:hidden}
+    .chat-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--surface)}
+    .chat-head h1{font-size:16px;letter-spacing:-.02em;font-weight:650}
+    .chat-head select{width:auto;min-width:150px;padding:6px 8px;font-size:13px}
+    .chat-head .spacer{flex:1}
+    .cache-strip{display:flex;gap:8px;flex-wrap:wrap;padding:8px 16px;background:#f8faf7;border-bottom:1px solid var(--line);font-size:12px}
+    .cache-strip .stat{display:inline-flex;align-items:center;gap:5px;background:var(--pale);color:var(--green);border-radius:7px;padding:4px 9px;font-weight:620;white-space:nowrap}
+    .cache-strip .stat.cold{background:#eef1ee;color:var(--muted)}
+    .cache-strip .stat.warm{background:#14532d;color:#bbf7d0}
+    .chat-log{flex:1;overflow-y:auto;padding:18px 16px;display:flex;flex-direction:column;gap:12px}
+    .msg{max-width:82%;padding:10px 13px;border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.5}
+    .msg.user{align-self:flex-end;background:var(--green);color:#fff;border-bottom-right-radius:4px}
+    .msg.assistant{align-self:flex-start;background:var(--surface);border:1px solid var(--line);border-bottom-left-radius:4px}
+    .msg.error{align-self:flex-start;background:var(--peach);color:var(--rust);border:1px solid #e7c9bb}
+    .msg .meta{display:block;margin-top:6px;font-size:11px;opacity:.75}
+    .chat-form{display:flex;gap:9px;padding:12px 16px;border-top:1px solid var(--line);background:var(--surface)}
+    .chat-form textarea{flex:1;min-height:44px;max-height:140px;resize:vertical}
+    .chat-form button{align-self:flex-end}
+    .empty-hint{color:var(--muted);text-align:center;margin-top:30vh;font-size:14px}
+  </style>
+</head>
+<body>
+  <header class="chat-head">
+    <h1 id="title">Relay chat</h1>
+    <span class="tag" id="mode-tag">normal routing</span>
+    <span class="spacer"></span>
+    <label for="model" style="display:block;gap:0">Model</label>
+    <select id="model"></select>
+  </header>
+  <div class="cache-strip" id="cache-strip" hidden>
+    <span class="stat cold" id="st-streak" title="Consecutive calls where this backend reused cached prefill">— streak</span>
+    <span class="stat" id="st-rate" title="Cached prefill tokens ÷ total prefill tokens on this backend">—% hit rate</span>
+    <span class="stat" id="st-saved" title="Total prefill tokens the backend reused from its KV cache">— tok reused</span>
+    <span class="stat" id="st-jobs" title="Chat jobs served by this backend since it connected">— jobs</span>
+    <span class="stat" id="st-last" title="This conversation's last request: worker + prefix match">waiting…</span>
+  </div>
+  <main class="chat-log" id="log">
+    <p class="empty-hint" id="hint">Send a message to start the conversation.</p>
+  </main>
+  <form class="chat-form" id="form">
+    <textarea id="prompt" rows="1" placeholder="Type a message… (Enter to send, Shift+Enter for a new line)" required></textarea>
+    <button class="primary" id="send" type="submit">Send</button>
+    <button class="secondary" id="stop" type="button" hidden>Stop</button>
+  </form>
+  <script>
+    const byId = id => document.getElementById(id);
+    const params = new URLSearchParams(location.search);
+    const workerId = params.get('worker') || '';
+    const workerName = params.get('name') || '';
+    const pinned = Boolean(workerId);
+
+    // Conversation state: full message history, sent verbatim every turn so
+    // the backend prefix cache (and the relay's prefix-match router) sees an
+    // append-only conversation — exactly what a real client does.
+    const history = [];
+    let generation;
+    let lastTurn = null; // {worker, ms, status}
+
+    byId('title').textContent = pinned ? `Chat — ${workerName}` : 'Relay chat';
+    if (pinned) {
+      byId('mode-tag').textContent = `pinned: ${workerName}`;
+      byId('mode-tag').className = 'tag warm';
+      byId('cache-strip').hidden = false;
+    }
+
+    async function api(path, options) {
+      const response = await fetch(path, options);
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        const error = new Error(body?.error?.message || `Request failed (${response.status}).`);
+        error.status = response.status;
+        throw error;
+      }
+      return response;
+    }
+
+    function addMessage(role, text) {
+      byId('hint')?.remove();
+      const element = document.createElement('div');
+      element.className = `msg ${role}`;
+      element.textContent = text;
+      byId('log').append(element);
+      byId('log').scrollTop = byId('log').scrollHeight;
+      return element;
+    }
+
+    function fmtTokens(n) {
+      n = Number(n || 0);
+      return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+    }
+
+    // Live cache stats for the pinned worker, straight from /api/status.
+    async function refreshCacheStrip() {
+      if (!pinned) return;
+      try {
+        const response = await api('/api/status', { signal: AbortSignal.timeout(4000) });
+        const data = await response.json();
+        const worker = (data.workers || []).find(w => w.id === workerId);
+        if (!worker) {
+          byId('st-last').textContent = 'worker offline';
+          return;
+        }
+        const cache = worker.cache || {};
+        const streak = cache.consecutive_hits || 0;
+        const rate = cache.hit_rate;
+        const rateText = rate == null ? '—' : `${Math.round(rate * 100)}%`;
+        const streakEl = byId('st-streak');
+        streakEl.textContent = `${streak} hit streak`;
+        streakEl.className = 'stat ' + (streak > 0 ? 'warm' : 'cold');
+        byId('st-rate').textContent = `${rateText} hit rate`;
+        byId('st-saved').textContent = `${fmtTokens(cache.cached_tokens)} tok reused`;
+        byId('st-jobs').textContent = `${cache.jobs ?? 0} jobs`;
+        if (lastTurn) {
+          byId('st-last').textContent =
+            `last: ${lastTurn.status} in ${lastTurn.ms} ms` +
+            (lastTurn.cached != null ? ` · ${fmtTokens(lastTurn.cached)} tok cached` : '');
+        }
+      } catch { /* transient; the next send refreshes again */ }
+    }
+
+    async function loadModels() {
+      try {
+        const response = await api('/v1/models');
+        const data = await response.json();
+        const names = (data.data || []).map(m => m.id).sort();
+        const select = byId('model');
+        select.replaceChildren(...names.map(name => new Option(name, name)));
+        if (pinned) {
+          // Restrict to models the pinned worker actually serves.
+          try {
+            const status = await api('/api/status');
+            const worker = (status.workers || []).find(w => w.id === workerId);
+            if (worker) {
+              const served = new Set(worker.models || []);
+              for (const option of [...select.options]) {
+                if (!served.has(option.value)) option.remove();
+              }
+            }
+          } catch { /* keep the full list */ }
+        }
+        if (!select.options.length) select.append(new Option('No models online', ''));
+      } catch {
+        byId('model').append(new Option('Models unavailable', ''));
+      }
+    }
+
+    async function send() {
+      const text = byId('prompt').value.trim();
+      if (!text || generation) return;
+      byId('prompt').value = '';
+      addMessage('user', text);
+      history.push({ role: 'user', content: text });
+      const bubble = addMessage('assistant', '…');
+      generation = new AbortController();
+      byId('send').disabled = true;
+      byId('stop').hidden = false;
+      const headers = { 'Content-Type': 'application/json' };
+      if (pinned) headers['X-Relay-Worker'] = workerId;
+      const started = performance.now();
+      let reply = '';
+      let usage = null;
+      try {
+        const response = await fetch('/v1/chat/completions', {
+          method: 'POST', signal: generation.signal, headers,
+          body: JSON.stringify({
+            model: byId('model').value,
+            messages: history,
+            stream: true,
+            stream_options: { include_usage: true },
+            max_tokens: 2048,
+          }),
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => null);
+          throw new Error(body?.error?.message || `Request failed (${response.status}).`);
+        }
+        lastTurn = { status: response.status, ms: 0 };
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let index;
+          while ((index = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, index).trim();
+            buffer = buffer.slice(index + 1);
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (payload === '[DONE]') continue;
+            let event;
+            try { event = JSON.parse(payload); } catch { continue; }
+            if (event.usage) usage = event.usage;
+            const delta = event.choices?.[0]?.delta?.content;
+            if (delta) {
+              reply += delta;
+              bubble.textContent = reply;
+              byId('log').scrollTop = byId('log').scrollHeight;
+            }
+          }
+        }
+        lastTurn.ms = Math.round(performance.now() - started);
+        if (!reply) bubble.textContent = '(Empty response)';
+        history.push({ role: 'assistant', content: reply });
+        const meta = document.createElement('span');
+        meta.className = 'meta';
+        const promptTokens = usage?.prompt_tokens;
+        const cached = usage?.prompt_tokens_details?.cached_tokens;
+        meta.textContent = `${lastTurn.ms} ms`
+          + (promptTokens ? ` · ${promptTokens} prompt tok` : '')
+          + (cached ? ` · ${cached} cached` : '');
+        bubble.append(meta);
+      } catch (error) {
+        bubble.remove();
+        addMessage('error', error.name === 'AbortError' ? 'Stopped.' : error.message);
+        history.pop(); // the user turn never completed
+      } finally {
+        generation = undefined;
+        byId('send').disabled = false;
+        byId('stop').hidden = true;
+        refreshCacheStrip();
+      }
+    }
+
+    byId('form').addEventListener('submit', event => {
+      event.preventDefault();
+      send();
+    });
+    byId('prompt').addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        send();
+      }
+    });
+    byId('stop').addEventListener('click', () => generation?.abort());
+    // Keep the stats live while the window sits idle, too.
+    setInterval(refreshCacheStrip, 3000);
+
+    loadModels().then(refreshCacheStrip);
+  </script>
+</body>
+</html>
