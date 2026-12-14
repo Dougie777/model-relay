@@ -22,6 +22,12 @@ pub const BAD_STRIKES: u32 = 3;
 /// How long a bad worker is suspended (out of routing) after BAD_STRIKES
 /// consecutive failures. Decays automatically; one healthy job clears strikes.
 pub const SUSPEND_SECS: u64 = 300;
+/// Exponential backoff ceiling: repeated suspensions grow 300s -> 900s ->
+/// 2700s -> ... capped here (1 hour). A healthy job or an explicit
+/// un-pause resets the ladder to the base 300s.
+pub const SUSPEND_MAX_SECS: u64 = 3600;
+/// Successive suspensions multiply by this.
+pub const SUSPEND_FACTOR: u64 = 3;
 /// Reap leases whose worker has not reported anything for this long, so a
 /// wedged job cannot pin a worker's slot forever.
 pub const LEASE_REAP: Duration = Duration::from_secs(315);
@@ -225,9 +231,14 @@ pub struct WorkerState {
     /// SUSPEND after BAD_STRIKES.
     pub failures: AtomicU32,
     /// Epoch-seconds suspension marker. A worker is bad while this is in the
-    /// future; decays to eligible once SUSPEND_SECS pass, then one probe
+    /// future; decays to eligible once the suspension passes, then one probe
     /// request either resets the failures or re-suspends it.
     pub suspended_until: AtomicU64,
+    /// How many times this worker has been suspended without an intervening
+    /// recovery. Drives the exponential backoff ladder (see SUSPEND_SECS /
+    /// SUSPEND_FACTOR / SUSPEND_MAX_SECS). Reset on a healthy job and on an
+    /// explicit un-pause from the dashboard.
+    pub suspensions: AtomicU32,
     /// Generation counter: bumps on reconnect so a frame from a stale
     /// generation cannot clear the current bad state.
     pub generation: AtomicU64,
@@ -261,6 +272,7 @@ impl WorkerState {
             job_count: AtomicUsize::new(0),
             failures: AtomicU32::new(0),
             suspended_until: AtomicU64::new(0),
+            suspensions: AtomicU32::new(0),
             generation: AtomicU64::new(0),
             record: Mutex::new(None),
             speed: Mutex::new(Speed::default()),
@@ -464,19 +476,36 @@ impl RelayCore {
     }
 
     /// Record a backend failure for this worker: one strike. At BAD_STRIKES
-    /// consecutive strikes the worker is suspended (taken out of routing) for
-    /// SUSPEND_SECS. Failures reset to zero on the first success.
+    /// consecutive strikes the worker is suspended (taken out of routing).
+    /// Repeated suspensions back off exponentially — 300s, then 900s, 2700s,
+    /// capped at SUSPEND_MAX_SECS — so a deterministically broken backend
+    /// stops consuming client requests every five minutes. The ladder resets
+    /// on a healthy job or an explicit dashboard un-pause. Failures reset to
+    /// zero on the first success.
     pub fn note_failure(&self, worker: &Arc<WorkerState>, reason: &str) {
         let strikes = worker.failures.fetch_add(1, Ordering::Relaxed) + 1;
         if strikes >= BAD_STRIKES {
-            let until = worker.suspended_until
-                .swap(epoch() as u64 + SUSPEND_SECS, Ordering::Relaxed);
-            if until <= epoch() as u64 {
+            // Ladder: first suspension SUSPEND_SECS, each subsequent one
+            // multiplies by SUSPEND_FACTOR up to SUSPEND_MAX_SECS. The count
+            // is bumped only when the previous suspension has already ended
+            // (a re-suspend while still suspended extends, not escalates).
+            let now = epoch() as u64;
+            let still_suspended = worker.suspended_until.load(Ordering::Relaxed) > now;
+            let rung = if still_suspended {
+                worker.suspensions.load(Ordering::Relaxed)
+            } else {
+                worker.suspensions.fetch_add(1, Ordering::Relaxed) + 1
+            };
+            let span = SUSPEND_SECS
+                .saturating_mul(SUSPEND_FACTOR.saturating_pow(rung.saturating_sub(1)))
+                .min(SUSPEND_MAX_SECS);
+            let until = worker.suspended_until.swap(now + span, Ordering::Relaxed);
+            if until <= now {
                 worker.generation.fetch_add(1, Ordering::Relaxed);
             }
             tracing::warn!(
                 "worker {} ({}) suspended as bad after {strikes} consecutive failures ({reason}); \
-                 out of routing for {SUSPEND_SECS}s",
+                 out of routing for {span}s (suspension #{rung}, backoff ladder resets on recovery)",
                 worker.name, worker.id);
         }
         self.changed.notify_waiters();
@@ -491,11 +520,13 @@ impl RelayCore {
     pub fn note_success(&self, worker: &Arc<WorkerState>) {
         let strikes = worker.failures.swap(0, Ordering::Relaxed);
         let was_suspended = worker.suspended_until.swap(0, Ordering::Relaxed) > epoch() as u64;
-        if strikes > 0 || was_suspended {
+        let ladder = worker.suspensions.swap(0, Ordering::Relaxed);
+        if strikes > 0 || was_suspended || ladder > 0 {
             tracing::info!(
-                "worker {} ({}) recovered after a healthy response (cleared {} strikes{})",
+                "worker {} ({}) recovered after a healthy response (cleared {} strikes{}, \
+                 backoff ladder reset from {})",
                 worker.name, worker.id, strikes,
-                if was_suspended { " and its suspension" } else { "" });
+                if was_suspended { " and its suspension" } else { "" }, ladder);
         }
     }
 
@@ -534,6 +565,7 @@ impl RelayCore {
             if existing.name == worker.name && existing.owner == worker.owner {
                 worker.failures.store(existing.failures.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspended_until.store(existing.suspended_until.load(Ordering::Relaxed), Ordering::Relaxed);
+                worker.suspensions.store(existing.suspensions.load(Ordering::Relaxed), Ordering::Relaxed);
                 // Inherit the connection/pause/last-request identity too:
                 // a flapping worker must not appear "brand new" (blank last
                 // request, forced-online) on every reconnect — the dashboard
@@ -1470,6 +1502,18 @@ impl RelayCore {
         let worker = core.workers.get(worker_id)?;
         let new_state = !worker.paused.load(Ordering::Relaxed);
         worker.paused.store(new_state, Ordering::Relaxed);
+        if !new_state {
+            // Explicitly bringing a worker back online is a human decision:
+            // clear its strikes, suspension, and the backoff ladder so it
+            // starts from a clean 300s base, exactly like a fresh recovery.
+            worker.failures.store(0, Ordering::Relaxed);
+            worker.suspended_until.store(0, Ordering::Relaxed);
+            worker.suspensions.store(0, Ordering::Relaxed);
+            worker.generation.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                "worker {} ({}) un-paused by the dashboard: strikes, suspension, and \
+                 backoff ladder reset", worker.name, worker.id);
+        }
         drop(core);
         self.changed.notify_waiters();
         Some(new_state)
@@ -1542,6 +1586,7 @@ impl RelayCore {
                 "last_client": worker.last_client.load(Ordering::Relaxed),
                 "failures": failures,
                 "suspended_until": suspended_until,
+                "suspensions": worker.suspensions.load(Ordering::Relaxed),
                 "suspended_remaining_secs": suspended_remaining_secs,
             })
         }).collect();

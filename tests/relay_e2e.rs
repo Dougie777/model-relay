@@ -519,6 +519,69 @@ async fn docs_endpoints_serve_embedded_readme() {
 
 
 #[tokio::test]
+async fn suspension_backoff_ladder_and_reset() {
+    use relay::protocol::{ServerFrame, WorkerFrame};
+    use relay::scheduling::{WorkerState, BAD_STRIKES, SUSPEND_MAX_SECS, SUSPEND_SECS};
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel::<ServerFrame>();
+    let worker = Arc::new(WorkerState::new(
+        "flaky".to_string(), "alice".to_string(), 1,
+        vec!["m".to_string()], HashMap::new(), HashMap::new(), cmd_tx));
+    let core = RelayCore::new(Arc::new(relay::usage::UsageStore::open(
+        temp_path("backoff")).unwrap()));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    // First suspension: base SUSPEND_SECS, rung 1.
+    for _ in 0..BAD_STRIKES {
+        core.note_failure(&worker, "test");
+    }
+    let until = worker.suspended_until.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(until >= now + SUSPEND_SECS && until <= now + SUSPEND_SECS + 2,
+        "first suspension is {SUSPEND_SECS}s");
+    assert_eq!(worker.suspensions.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // Decay, then fail again: ladder grows (x3).
+    worker.suspended_until.store(0, std::sync::atomic::Ordering::Relaxed);
+    worker.failures.store(BAD_STRIKES - 1, std::sync::atomic::Ordering::Relaxed);
+    core.note_failure(&worker, "test");
+    let until = worker.suspended_until.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(until >= now + SUSPEND_SECS * 3 && until <= now + SUSPEND_SECS * 3 + 2,
+        "second suspension backs off x3");
+    assert_eq!(worker.suspensions.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+    // Cap: even after many rungs the span never exceeds SUSPEND_MAX_SECS.
+    worker.suspensions.store(20, std::sync::atomic::Ordering::Relaxed);
+    worker.suspended_until.store(0, std::sync::atomic::Ordering::Relaxed);
+    worker.failures.store(BAD_STRIKES - 1, std::sync::atomic::Ordering::Relaxed);
+    core.note_failure(&worker, "test");
+    let until = worker.suspended_until.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(until <= now + SUSPEND_MAX_SECS + 2, "backoff caps at {SUSPEND_MAX_SECS}s");
+
+    // A healthy job resets the whole ladder.
+    core.note_success(&worker);
+    assert_eq!(worker.suspensions.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(worker.failures.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(worker.suspended_until.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // Dashboard un-pause resets strikes + suspension + ladder too.
+    // toggle_pause works off the core's worker registry, so attach first.
+    let attached = core.attach(WorkerState::new(
+        "steady".to_string(), "alice".to_string(), 1,
+        vec!["m".to_string()], HashMap::new(), HashMap::new(),
+        tokio::sync::mpsc::unbounded_channel::<ServerFrame>().0)).unwrap();
+    attached.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    attached.failures.store(2, std::sync::atomic::Ordering::Relaxed);
+    attached.suspended_until.store(now + 100, std::sync::atomic::Ordering::Relaxed);
+    attached.suspensions.store(4, std::sync::atomic::Ordering::Relaxed);
+    core.toggle_pause(&attached.id).unwrap();
+    assert!(!attached.paused.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(attached.failures.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(attached.suspended_until.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(attached.suspensions.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let _ = std::fs::remove_file(temp_path("backoff"));
+}
+
+#[tokio::test]
 async fn cache_stats_track_hits_and_pinned_chat() {
     let server = start_server("cache-stats", &[("alice", "alice-password-123")]).await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
