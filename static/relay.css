@@ -111,3 +111,8 @@ textarea{resize:vertical}
 .vision-badge.no { background: #3f1d1d; color: #fecaca; border-color: #7f1d1d; }
 .vision-badge.unknown { background: #27272a; color: #a1a1aa; border-color: #3f3f46; }
 .vision-badge:hover { filter: brightness(1.25); }
+
+/* OpenMyToken mission panel */
+.mission-copy{padding:19px;display:grid;gap:12px}
+.mission-copy p{margin:0;font-size:14px;line-height:1.55;color:var(--ink)}
+.mission-copy em{color:var(--muted);font-size:13px}

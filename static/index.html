@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Model Relay</title>
+  <title>OpenMyToken</title>
   <link rel="stylesheet" href="/static/relay.css">
   <script defer src="/static/relay.js"></script>
 </head>
@@ -11,7 +11,7 @@
   <section id="signin" class="signin" hidden>
     <div class="signin-card">
       <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
-      <h1>Model Relay</h1>
+      <h1>OpenMyToken</h1>
       <form id="login">
         <label for="password">Dashboard password</label>
         <input id="password" type="password" autocomplete="current-password" required>
@@ -28,7 +28,7 @@
   </section>
   <div id="console" class="layout" hidden>
     <aside class="sidebar">
-      <a class="brand" href="#overview"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>Model Relay</a>
+      <a class="brand" href="#overview"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
       <nav aria-label="Dashboard">
         <a href="#overview">Overview</a>
         <a href="#cache">Prompt cache</a>
@@ -52,6 +52,14 @@
         <article><p>Requests served</p><strong id="succeeded">0</strong></article>
         <article><p>Preemptions</p><strong id="preempts">0</strong></article>
       </div>
+      <section id="mission" class="panel">
+        <header class="section-header"><h2>What is OpenMyToken?</h2><span>Democratizing access to AI compute</span></header>
+        <div class="mission-copy">
+          <p>OpenMyToken is an open network for sharing AI compute. Machine owners donate capacity to the pool; everyone gets access to faster, more capable models than they could run alone. The more you contribute, the more you receive.</p>
+          <p><strong>Bank your tokens.</strong> Contribute compute and earn tokens in your bank. Withdraw them later &mdash; at the same speed you contributed, or trade down for more tokens at a higher speed. Premium, high-speed tokens come from premium contributions; donating at lower speeds earns tokens at a lower cost per token.</p>
+          <p><em>Note to self: design the token-value equation &mdash; token value scales with withdrawal speed tier. Contribute slow = cheap tokens; withdraw fast = fewer, premium tokens.</em></p>
+        </div>
+      </section>
       <section id="cache" class="panel">
         <header class="section-header"><h2>Prompt cache</h2><span>Prefix-match routing: consecutive backend cache hits, tokens reused, hit rate</span><button id="new-chat" type="button" class="secondary" title="Open a new standalone chat window that routes through the normal endpoint (simulates another requester)">Start new chat</button></header>
         <div class="table-wrap"><table>
@@ -135,6 +143,6 @@
       </section>
     </main>
   </div>
-  <noscript>Enable JavaScript to sign in to Model Relay.</noscript>
+  <noscript>Enable JavaScript to sign in to OpenMyToken.</noscript>
 </body>
 </html>
