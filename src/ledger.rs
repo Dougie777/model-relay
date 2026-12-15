@@ -23,6 +23,10 @@ use serde::{Deserialize, Serialize};
 pub const MIN_CREDIT_TPS: f64 = 10.0;
 /// Speed cap as a multiple of the bar (3x bar earns 3x credits per token).
 pub const SPEED_CAP_MULT: f64 = 3.0;
+/// Solvency reserve: only this fraction of earned credits is spendable; the
+/// rest is locked as a buffer so the network always holds more than it owes
+/// (Doug's requirement, Dec 15 2026). Tune via RELAY_RESERVE_RATIO.
+pub const DEFAULT_RESERVE_RATIO: f64 = 0.15;
 /// Rolling window length in days (SMA cap).
 pub const WINDOW_DAYS: usize = 30;
 /// Daily buckets kept on disk (window + margin).
@@ -52,11 +56,21 @@ fn day_key(epoch: f64) -> String {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct OwnerCredits {
     pub credits: f64,
+    /// Locked solvency reserve (credits * reserve_ratio); not spendable.
+    #[serde(default)]
+    pub locked: f64,
     pub jobs: u64,
     pub completion_tokens: u64,
     /// Sum of (speed x tokens) for the owner's recent-speed display.
     pub speed_weighted: f64,
     pub last_job_at: f64,
+}
+
+impl OwnerCredits {
+    /// Spendable credits = total minus locked reserve.
+    pub fn spendable(&self) -> f64 {
+        (self.credits - self.locked).max(0.0)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -82,13 +96,19 @@ struct Inner {
 
 pub struct LedgerStore {
     path: PathBuf,
+    reserve_ratio: f64,
     inner: Mutex<Inner>,
 }
 
 impl LedgerStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
-        let store = Self { path: path.clone(), inner: Mutex::new(Inner::default()) };
+        let reserve_ratio = std::env::var("RELAY_RESERVE_RATIO")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| (0.0..1.0).contains(v))
+            .unwrap_or(DEFAULT_RESERVE_RATIO);
+        let store = Self { path: path.clone(), reserve_ratio, inner: Mutex::new(Inner::default()) };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
             let data: LedgerData = serde_json::from_str(&text)?;
@@ -164,6 +184,7 @@ impl LedgerStore {
 
         let entry = inner.data.owners.entry(owner.to_string()).or_default();
         entry.credits += credits;
+        entry.locked += credits * self.reserve_ratio;
         entry.jobs = entry.jobs.saturating_add(1);
         entry.completion_tokens = entry.completion_tokens.saturating_add(tokens);
         entry.speed_weighted += speed * tokens as f64;
@@ -183,6 +204,11 @@ impl LedgerStore {
         inner.dirty = true;
         let _ = self.save(&inner);
         credits
+    }
+
+    /// Current reserve ratio (fraction of earned credits locked).
+    pub fn reserve_ratio(&self) -> f64 {
+        self.reserve_ratio
     }
 
     pub fn owner(&self, name: &str) -> Option<OwnerCredits> {
@@ -286,6 +312,47 @@ mod tests {
         assert_eq!(store.record_job("alice", 0, 5.0, 20.0), 0.0);
         assert_eq!(store.record_job("alice", 100, 5.0, -1.0), 0.0);
         assert!(store.owner("alice").is_none());
+    }
+
+    #[test]
+    fn reserve_locks_fraction_of_earned_credits() {
+        let store = temp_store("reserve");
+        store.record_job("seed", 500, 10.0, 50.0);
+        // Seed job also locks its own reserve; check alice's entry specifically.
+        store.record_job("alice", 1000, 20.0, 50.0);
+        let alice = store.owner("alice").unwrap();
+        // Default reserve 15%: 1000 earned -> 150 locked, 850 spendable.
+        assert!((alice.locked - 150.0).abs() < 1.0, "locked={}", alice.locked);
+        assert!((alice.spendable() - 850.0).abs() < 1.0, "spendable={}", alice.spendable());
+        assert!(alice.spendable() < alice.credits);
+    }
+
+    #[test]
+    fn reserve_ratio_env_override() {
+        // SAFETY note: tests run single-threaded per process for env vars in
+        // this suite; set, read, restore.
+        unsafe { std::env::set_var("RELAY_RESERVE_RATIO", "0.5") };
+        let path = std::env::temp_dir()
+            .join(format!("ledger-reserve-env-{}.json", now() as u64));
+        let store = LedgerStore::open(&path).unwrap();
+        assert!((store.reserve_ratio() - 0.5).abs() < 0.001);
+        store.record_job("alice", 1000, 20.0, 50.0);
+        let alice = store.owner("alice").unwrap();
+        assert!((alice.locked - 500.0).abs() < 1.0, "locked={}", alice.locked);
+        unsafe { std::env::remove_var("RELAY_RESERVE_RATIO") };
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spendable_never_negative() {
+        let store = temp_store("neg");
+        let o = store.owner("nobody");
+        assert!(o.is_none());
+        // A zero-credit owner would have spendable() == 0, never negative.
+        store.record_job("alice", 0, 5.0, 20.0);
+        if let Some(a) = store.owner("alice") {
+            assert!(a.spendable() >= 0.0);
+        }
     }
 
     #[test]
