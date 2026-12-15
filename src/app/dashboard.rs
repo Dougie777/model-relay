@@ -72,6 +72,25 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
             })
             .collect();
         object.insert("keys".to_string(), Value::Array(keys));
+        // Token contribution ledger: rolling speed bar + per-owner credits.
+        let owners_ledger = state.ledger.snapshot();
+        let ledger_owners: Vec<Value> = owners_ledger.into_iter()
+            .map(|(name, credits)| json!({
+                "owner": name,
+                "credits": credits.credits,
+                "jobs": credits.jobs,
+                "completion_tokens": credits.completion_tokens,
+                "avg_speed": if credits.jobs > 0 {
+                    credits.speed_weighted / credits.completion_tokens.max(1) as f64
+                } else { 0.0 },
+                "last_job_at": credits.last_job_at,
+            }))
+            .collect();
+        object.insert("ledger".to_string(), json!({
+            "bar_tps": state.ledger.bar(),
+            "total_credits": state.ledger.total_credits(),
+            "owners": ledger_owners,
+        }));
     }
     Json(value).into_response()
 }
