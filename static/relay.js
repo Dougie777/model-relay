@@ -18,11 +18,34 @@ async function api(path, options) {
   return response;
 }
 
+function showSignin() {
+  byId('landing').hidden = true;
+  byId('console').hidden = true;
+  byId('signin').hidden = false;
+}
+
 function loggedOut() {
   sessionEpoch += 1;
   generation?.abort();
+  // Stay on the public landing page; the signin view opens only via the Log in buttons.
   byId('console').hidden = true;
-  byId('signin').hidden = false;
+  byId('signin').hidden = true;
+  byId('landing').hidden = false;
+}
+
+// Landing page: the dashboard front door. Log in buttons reveal the signin
+// view; on success relay.js swaps to the console.
+function showLanding() {
+  byId('landing').hidden = false;
+  byId('console').hidden = true;
+  byId('signin').hidden = true;
+}
+
+for (const id of ['landing-login', 'hero-login', 'footer-login']) {
+  byId(id)?.addEventListener('click', () => {
+    showSignin();
+    byId('password')?.focus();
+  });
 }
 
 function tag(label, style = '') {
@@ -328,6 +351,7 @@ async function refresh() {
     const data = await response.json();
     if (epoch !== sessionEpoch) return;
     render(data);
+    byId('landing').hidden = true;
     byId('console').hidden = false;
     byId('signin').hidden = true;
     byId('connection').classList.remove('stale');
@@ -335,9 +359,10 @@ async function refresh() {
   } catch (error) {
     if (epoch !== sessionEpoch) return;
     if (error.status === 401) loggedOut();
-    else if (byId('console').hidden) {
-      byId('signin').hidden = false;
+    else if (!byId('signin').hidden) {
       setText('login-error', 'Relay temporarily unavailable.');
+    } else if (byId('console').hidden) {
+      showLanding();
     } else {
       byId('connection').classList.add('stale');
       setText('connection', 'Reconnecting');
@@ -388,6 +413,7 @@ byId('login').addEventListener('submit', async event => {
 byId('logout').addEventListener('click', async () => {
   try { await api('/api/logout', { method: 'POST' }); } catch { /* ignore */ }
   loggedOut();
+  showLanding();
 });
 
 byId('owner-form').addEventListener('submit', async event => {

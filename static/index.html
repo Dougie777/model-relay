@@ -3,11 +3,64 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>OpenMyToken</title>
+  <title>OpenMyToken — an open network for sharing AI compute</title>
+  <meta name="description" content="OpenMyToken is an open network for sharing AI compute. Contribute capacity, bank tokens, and get access to faster, more capable models than you could run alone.">
+  <link rel="canonical" href="https://openmytoken.com/">
   <link rel="stylesheet" href="/static/relay.css">
   <script defer src="/static/relay.js"></script>
 </head>
 <body>
+  <div id="landing" class="landing">
+    <header class="landing-nav">
+      <a class="brand" href="#top"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
+      <nav aria-label="Landing">
+        <a href="#how">How it works</a>
+        <a href="#tokens">Token banking</a>
+        <a href="#api">API</a>
+        <button id="landing-login" class="primary" type="button">Log in</button>
+      </nav>
+    </header>
+    <main id="top">
+      <section class="hero">
+        <h1>Open compute.<br>Bank your tokens.</h1>
+        <p class="hero-sub">OpenMyToken is an open network for sharing AI compute. Machine owners donate capacity to the pool; everyone gets access to faster, more capable models than they could run alone. The more you contribute, the more you receive.</p>
+        <div class="hero-actions">
+          <button id="hero-login" class="primary big" type="button">Log in to the dashboard</button>
+          <a class="secondary big" href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a>
+        </div>
+      </section>
+      <section id="how" class="landing-panel">
+        <header class="section-header"><h2>How it works</h2><span>OpenAI-compatible, zero lock-in</span></header>
+        <div class="landing-cols">
+          <article><h3>1 · Contribute</h3><p>Run a small worker on any machine with a local model backend. Idle capacity joins the shared pool automatically.</p></article>
+          <article><h3>2 · Route</h3><p>Send standard OpenAI requests to <code>/v1/chat/completions</code>. Prefix-match routing keeps conversations on warm, cached machines for maximum speed.</p></article>
+          <article><h3>3 · Earn</h3><p>Donated compute earns tokens in your bank. Contribute more, receive more &mdash; faster models, higher rates.</p></article>
+        </div>
+      </section>
+      <section id="tokens" class="landing-panel">
+        <header class="section-header"><h2>Bank your tokens</h2><span>Contribute slow for cheap tokens, withdraw fast for premium</span></header>
+        <div class="landing-copy">
+          <p>Withdraw tokens at the same speed you contributed &mdash; or trade down for more tokens at a higher speed. Premium, high-speed tokens come from premium contributions; donating at lower speeds earns tokens at a lower cost per token.</p>
+        </div>
+      </section>
+      <section id="api" class="landing-panel">
+        <header class="section-header"><h2>Drop-in API</h2><span>Works with any OpenAI client</span></header>
+        <div class="landing-copy">
+          <p>Point any OpenAI-compatible client at <code>https://openmytoken.com/fast/v1</code> with an API key from your dashboard. Route tokens: <code>/fast/</code>, <code>/slow/</code>, or context floors like <code>/256k/v1/chat/completions</code>.</p>
+          <p class="landing-docs">
+            <a href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a> ·
+            <a href="/docs/HOW-TO-SETUP-A-SERVER.md">Set up a server</a> ·
+            <a href="/docs/STRATA-NODE-SETUP-GUIDE.md">Set up a Strata node</a> ·
+            <a href="https://github.com/Dougie777/model-relay" target="_blank" rel="noopener">Source on GitHub</a>
+          </p>
+        </div>
+      </section>
+      <footer class="landing-footer">
+        <span>OpenMyToken &mdash; democratizing access to AI compute.</span>
+        <button id="footer-login" class="ghost" type="button">Log in</button>
+      </footer>
+    </main>
+  </div>
   <section id="signin" class="signin" hidden>
     <div class="signin-card">
       <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
