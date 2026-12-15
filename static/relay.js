@@ -65,6 +65,34 @@ function clientChip(number, cacheKey) {
   return chip;
 }
 
+function renderLedger(ledger) {
+  const bar = ledger?.bar_tps;
+  setText('ledger-bar', bar ? `${bar.toFixed(1)} tok/s` : '—');
+  const owners = ledger?.owners || [];
+  const total = owners.reduce((sum, o) => sum + (o.credits || 0), 0);
+  setText('ledger-total', Math.round(total).toLocaleString());
+  const rows = owners
+    .slice()
+    .sort((a, b) => (b.credits || 0) - (a.credits || 0))
+    .map(o => {
+      const share = total > 0 ? ((o.credits || 0) / total * 100).toFixed(1) + '%' : '—';
+      const vsBar = bar && o.avg_speed ? `${(o.avg_speed / bar).toFixed(2)}×` : '—';
+      const count = value => Math.round(Number(value || 0)).toLocaleString();
+      return row([
+        o.owner,
+        count(o.credits),
+        share,
+        count(o.jobs),
+        count(o.completion_tokens),
+        o.avg_speed ? `${o.avg_speed.toFixed(1)} tok/s` : '—',
+        vsBar,
+        o.last_job_at ? time.format(o.last_job_at * 1000) : '—',
+      ]);
+    });
+  if (!rows.length) rows.push(emptyRow('No contributions recorded yet.', 8));
+  byId('ledger-rows').replaceChildren(...rows);
+}
+
 function renderOwners(owners) {
   const rows = owners.map(owner => {
     const reset = document.createElement('button');
@@ -250,6 +278,7 @@ function render(data) {
   byId('worker-rows').replaceChildren(...workerRows);
   renderOwners(data.owners || []);
   renderKeys(data.keys || [], data.owners || []);
+  renderLedger(data.ledger);
   const activityRows = (data.activity || []).map(item => row([
     time.format(item.timestamp * 1000), item.model, item.preference,
     item.caller || 'guest', clientChip(item.client, item.cache_key),

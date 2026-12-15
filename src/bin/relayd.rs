@@ -47,7 +47,13 @@ async fn main() -> Result<()> {
         Ok(usage) => Arc::new(usage),
         Err(err) => anyhow::bail!("cannot open usage file {usage_file}: {err}"),
     };
-    let core = RelayCore::new(usage.clone());
+    let ledger_file = std::env::var("RELAY_LEDGER_FILE")
+        .unwrap_or_else(|_| "data/ledger.json".to_string());
+    let ledger = match relay::ledger::LedgerStore::open(&ledger_file) {
+        Ok(ledger) => Arc::new(ledger),
+        Err(err) => anyhow::bail!("cannot open ledger file {ledger_file}: {err}"),
+    };
+    let core = RelayCore::new(usage.clone(), ledger.clone());
     if let Ok(raw) = std::env::var("RELAY_COOLDOWN_MINUTES") {
         match raw.trim().parse::<u64>() {
             Ok(minutes) => {
@@ -62,6 +68,7 @@ async fn main() -> Result<()> {
         registry,
         keys,
         usage,
+        ledger,
         Config { dashboard_password, api_token },
     );
 

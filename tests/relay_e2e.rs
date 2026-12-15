@@ -46,11 +46,13 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     }
     let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path(&format!("{tag}-keys"))).unwrap());
     let usage = Arc::new(relay::usage::UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
+    let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap());
     let state = AppState::new(
-        RelayCore::new(usage.clone()),
+        RelayCore::new(usage.clone(), ledger.clone()),
         registry,
         keys,
         usage,
+        ledger,
         Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

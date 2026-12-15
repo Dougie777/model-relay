@@ -1,0 +1,305 @@
+//! Token contribution ledger: per-owner credits earned by serving jobs,
+//! weighted by machine speed against a rolling 30-day network-wide speed
+//! average (SMA-style bar, per Doug's spec Dec 15 2026).
+//!
+//! Formula per completed chat job:
+//!   s        = completion_tokens / seconds        (job speed, tok/s)
+//!   s_eff    = clamp(s, MIN_CREDIT_TPS, 3 * bar)
+//!   bar      = mean of daily network speeds over trailing min(days, 30) window
+//!   credits  = completion_tokens * (s_eff / bar)
+//!
+//! A machine at exactly the bar earns 1 credit per completion token; twice
+//! the bar earns 2x. Below the floor it still earns (at floor/bar at best).
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Minimum accepted speed: jobs slower than this are credited at this floor.
+pub const MIN_CREDIT_TPS: f64 = 10.0;
+/// Speed cap as a multiple of the bar (3x bar earns 3x credits per token).
+pub const SPEED_CAP_MULT: f64 = 3.0;
+/// Rolling window length in days (SMA cap).
+pub const WINDOW_DAYS: usize = 30;
+/// Daily buckets kept on disk (window + margin).
+const KEEP_DAYS: usize = 60;
+
+fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
+}
+
+/// UTC calendar day as "YYYY-MM-DD" from an epoch seconds value.
+fn day_key(epoch: f64) -> String {
+    let days = (epoch / 86400.0).floor() as i64;
+    // Civil-from-days algorithm (Howard Hinnant), avoids chrono dependency.
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct OwnerCredits {
+    pub credits: f64,
+    pub jobs: u64,
+    pub completion_tokens: u64,
+    /// Sum of (speed x tokens) for the owner's recent-speed display.
+    pub speed_weighted: f64,
+    pub last_job_at: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DayBucket {
+    /// Total completion tokens served network-wide that day.
+    tokens: u64,
+    /// Total generation seconds network-wide that day.
+    seconds: f64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LedgerData {
+    owners: HashMap<String, OwnerCredits>,
+    /// Daily network-wide buckets, keyed "YYYY-MM-DD", kept newest-last.
+    days: HashMap<String, DayBucket>,
+}
+
+#[derive(Default)]
+struct Inner {
+    data: LedgerData,
+    dirty: bool,
+}
+
+pub struct LedgerStore {
+    path: PathBuf,
+    inner: Mutex<Inner>,
+}
+
+impl LedgerStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
+        let path = path.as_ref().to_path_buf();
+        let store = Self { path: path.clone(), inner: Mutex::new(Inner::default()) };
+        if path.exists() {
+            let text = fs::read_to_string(&path)?;
+            let data: LedgerData = serde_json::from_str(&text)?;
+            *store.lock() = Inner { data, dirty: false };
+        }
+        Ok(store)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save(&self, inner: &Inner) -> Result<(), std::io::Error> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(&inner.data)?;
+        let temporary = self.path.with_extension("tmp");
+        fs::write(&temporary, text.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::rename(&temporary, &self.path)?;
+        Ok(())
+    }
+
+    /// Current bar: mean network-wide daily speed over the trailing window.
+    /// Day 1 = that day's average; day N = mean of last min(N, 30) days.
+    /// Returns None when no jobs have been recorded yet.
+    pub fn bar(&self) -> Option<f64> {
+        let inner = self.lock();
+        Self::bar_from(&inner.data)
+    }
+
+    fn bar_from(data: &LedgerData) -> Option<f64> {
+        if data.days.is_empty() {
+            return None;
+        }
+        let mut days: Vec<(&String, &DayBucket)> = data.days.iter().collect();
+        days.sort_by(|a, b| a.0.cmp(b.0));
+        let take = days.len().min(WINDOW_DAYS);
+        let window = &days[days.len() - take..];
+        let tokens: u64 = window.iter().map(|(_, b)| b.tokens).sum();
+        let seconds: f64 = window.iter().map(|(_, b)| b.seconds).sum();
+        if seconds <= 0.0 {
+            return None;
+        }
+        Some(tokens as f64 / seconds)
+    }
+
+    /// Record one completed chat job. `speed` is the job's tok/s; the credit
+    /// multiplier is derived from the current bar (floor + cap applied).
+    /// Returns the credits earned (for tests/logging).
+    pub fn record_job(&self, owner: &str, tokens: u64, seconds: f64, speed: f64) -> f64 {
+        if tokens == 0 || !speed.is_finite() || speed <= 0.0 {
+            return 0.0;
+        }
+        let mut inner = self.lock();
+        // Score against the bar BEFORE this job's tokens land in today's
+        // bucket: a job must not move the bar it is credited against
+        // (otherwise the first job of a new day sets its own multiplier).
+        let bar = Self::bar_from(&inner.data).unwrap_or(speed);
+        let cap = bar * SPEED_CAP_MULT;
+        let s_eff = speed.clamp(MIN_CREDIT_TPS, cap.max(MIN_CREDIT_TPS));
+        let credits = tokens as f64 * (s_eff / bar);
+
+        let day = day_key(now());
+        let bucket = inner.data.days.entry(day).or_default();
+        bucket.tokens = bucket.tokens.saturating_add(tokens);
+        bucket.seconds += seconds;
+
+        let entry = inner.data.owners.entry(owner.to_string()).or_default();
+        entry.credits += credits;
+        entry.jobs = entry.jobs.saturating_add(1);
+        entry.completion_tokens = entry.completion_tokens.saturating_add(tokens);
+        entry.speed_weighted += speed * tokens as f64;
+        entry.last_job_at = now();
+
+        // Trim old daily buckets (collect owned keys first: the borrow of
+        // `keys` must not overlap the mutable borrow for removal).
+        if inner.data.days.len() > KEEP_DAYS {
+            let mut keys: Vec<String> = inner.data.days.keys().cloned().collect();
+            keys.sort();
+            let excess = keys.len() - KEEP_DAYS;
+            for key in &keys[..excess] {
+                inner.data.days.remove(key);
+            }
+        }
+
+        inner.dirty = true;
+        let _ = self.save(&inner);
+        credits
+    }
+
+    pub fn owner(&self, name: &str) -> Option<OwnerCredits> {
+        self.lock().data.owners.get(name).copied()
+    }
+
+    pub fn snapshot(&self) -> HashMap<String, OwnerCredits> {
+        self.lock().data.owners.clone()
+    }
+
+    /// Total credits across all owners (dashboard sanity check).
+    pub fn total_credits(&self) -> f64 {
+        self.lock().data.owners.values().map(|o| o.credits).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> LedgerStore {
+        let path = std::env::temp_dir().join(format!("ledger-test-{name}-{}.json", now() as u64));
+        LedgerStore::open(path).unwrap()
+    }
+
+    #[test]
+    fn bar_is_none_before_any_jobs() {
+        let store = temp_store("empty");
+        assert!(store.bar().is_none());
+    }
+
+    #[test]
+    fn day_one_bar_equals_that_days_average() {
+        let store = temp_store("day1");
+        // Two jobs same day: 100 tok in 10s (10 tok/s) + 100 tok in 5s (20 tok/s).
+        store.record_job("alice", 100, 10.0, 10.0);
+        store.record_job("alice", 100, 5.0, 20.0);
+        // Token-weighted day average = 200 tok / 15 s = 13.33 tok/s.
+        let bar = store.bar().unwrap();
+        assert!((bar - 200.0 / 15.0).abs() < 0.01, "bar={bar}");
+    }
+
+    #[test]
+    fn median_speed_earns_one_credit_per_token() {
+        let store = temp_store("median");
+        // Seed the bar at 50 tok/s.
+        store.record_job("seed", 500, 10.0, 50.0);
+        let bar = store.bar().unwrap();
+        assert!((bar - 50.0).abs() < 0.01);
+        // A job at exactly the bar earns 1.0 credit per token.
+        let credits = store.record_job("alice", 1000, 20.0, 50.0);
+        assert!((credits - 1000.0).abs() < 1.0, "credits={credits}");
+    }
+
+    #[test]
+    fn double_speed_earns_double_credits() {
+        let store = temp_store("double");
+        store.record_job("seed", 500, 10.0, 50.0);
+        // 100 tok/s = 2x the 50 tok/s bar -> 2 credits per token.
+        let credits = store.record_job("alice", 1000, 10.0, 100.0);
+        assert!((credits - 2000.0).abs() < 2.0, "credits={credits}");
+    }
+
+    #[test]
+    fn below_floor_earns_floor_multiplier() {
+        let store = temp_store("floor");
+        store.record_job("seed", 500, 10.0, 50.0);
+        // 5 tok/s is below the 10 tok/s floor: credited at floor/bar = 0.2x.
+        let credits = store.record_job("alice", 1000, 200.0, 5.0);
+        assert!((credits - 200.0).abs() < 1.0, "credits={credits}");
+    }
+
+    #[test]
+    fn above_cap_earns_capped_multiplier() {
+        let store = temp_store("cap");
+        store.record_job("seed", 500, 10.0, 50.0);
+        // 200 tok/s = 4x bar, capped at 3x -> 3 credits per token.
+        let credits = store.record_job("alice", 1000, 5.0, 200.0);
+        assert!((credits - 3000.0).abs() < 3.0, "credits={credits}");
+    }
+
+    #[test]
+    fn per_owner_accumulation() {
+        let store = temp_store("owners");
+        store.record_job("seed", 500, 10.0, 50.0);
+        store.record_job("alice", 1000, 20.0, 50.0);
+        store.record_job("bob", 500, 5.0, 100.0);
+        let alice = store.owner("alice").unwrap();
+        let bob = store.owner("bob").unwrap();
+        assert!(alice.credits > 0.0 && bob.credits > 0.0);
+        assert_eq!(alice.jobs, 1);
+        assert_eq!(bob.jobs, 1);
+        // Bob at 2x bar earned twice per token on half the tokens: same credits.
+        assert!((bob.credits - alice.credits).abs() < 1.0,
+                "alice={} bob={}", alice.credits, bob.credits);
+    }
+
+    #[test]
+    fn zero_tokens_or_bad_speed_earns_nothing() {
+        let store = temp_store("zero");
+        assert_eq!(store.record_job("alice", 0, 5.0, 20.0), 0.0);
+        assert_eq!(store.record_job("alice", 100, 5.0, -1.0), 0.0);
+        assert!(store.owner("alice").is_none());
+    }
+
+    #[test]
+    fn persistence_roundtrip() {
+        let path = std::env::temp_dir()
+            .join(format!("ledger-persist-{}.json", now() as u64));
+        {
+            let store = LedgerStore::open(&path).unwrap();
+            store.record_job("alice", 1000, 20.0, 50.0);
+        }
+        let store = LedgerStore::open(&path).unwrap();
+        let alice = store.owner("alice").unwrap();
+        assert!(alice.credits > 0.0, "credits lost across reload");
+        assert!(store.bar().is_some());
+        let _ = fs::remove_file(&path);
+    }
+}

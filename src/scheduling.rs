@@ -12,6 +12,7 @@ use crate::protocol::{
     WorkerFrame,
 };
 use crate::routing::{matching_prefix, same_scope, WorkerRecord};
+use crate::ledger::LedgerStore;
 use crate::usage::UsageStore;
 
 pub const WAIT: Duration = Duration::from_secs(20);
@@ -355,16 +356,18 @@ pub struct RelayCore {
     /// slots "held" so follow-up requests stay on the same machine (KV cache).
     pub cooldown_minutes: AtomicU64,
     usage: Arc<UsageStore>,
+    ledger: Arc<LedgerStore>,
     changed: Notify,
 }
 
 impl RelayCore {
-    pub fn new(usage: Arc<UsageStore>) -> Arc<Self> {
+    pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>) -> Arc<Self> {
         let core = Arc::new(Self {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
             cooldown_minutes: AtomicU64::new(crate::protocol::DEFAULT_COOLDOWN_MINUTES),
             usage,
+            ledger,
             changed: Notify::new(),
         });
         tokio::spawn(core.clone().reap_task());
@@ -529,6 +532,17 @@ impl RelayCore {
         if tokens > 0 || prompt.is_some() {
             if let Some(key_id) = lease.session.key_id.as_deref() {
                 self.usage.record(key_id, prompt, tokens, cached);
+            }
+        }
+        // Contribution ledger: chat jobs earn speed-weighted credits for the
+        // worker's owner ( Doug's exchange-system design, Dec 15 2026).
+        if lease.kind == JobKind::Chat && tokens > 0 && seconds.is_finite() && seconds > 0.0 {
+            if let Some(owner) = {
+                let core = self.lock();
+                core.workers.get(&lease.worker).map(|w| w.owner.clone())
+            } {
+                let speed = tokens as f64 / seconds;
+                self.ledger.record_job(&owner, tokens, seconds, speed);
             }
         }
     }

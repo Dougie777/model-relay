@@ -43,13 +43,15 @@ pub struct AppState {
     pub registry: Arc<Registry>,
     pub keys: Arc<KeyRegistry>,
     pub usage: Arc<UsageStore>,
+    pub ledger: Arc<crate::ledger::LedgerStore>,
     pub config: Arc<Config>,
 }
 
 impl AppState {
     pub fn new(core: Arc<RelayCore>, registry: Arc<Registry>, keys: Arc<KeyRegistry>,
-               usage: Arc<UsageStore>, config: Config) -> Self {
-        Self { core, registry, keys, usage, config: Arc::new(config) }
+               usage: Arc<UsageStore>, ledger: Arc<crate::ledger::LedgerStore>,
+               config: Config) -> Self {
+        Self { core, registry, keys, usage, ledger, config: Arc::new(config) }
     }
 }
 
