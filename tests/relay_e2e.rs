@@ -24,6 +24,7 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
 struct Server {
     port: u16,
     path: std::path::PathBuf,
+    ledger: Arc<relay::ledger::LedgerStore>,
 }
 
 /// Log in to the dashboard and return the session cookie value.
@@ -47,6 +48,7 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path(&format!("{tag}-keys"))).unwrap());
     let usage = Arc::new(relay::usage::UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
     let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap());
+    let server_ledger = ledger.clone();
     let state = AppState::new(
         RelayCore::new(usage.clone(), ledger.clone()),
         registry,
@@ -60,7 +62,7 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
-    Server { port, path }
+    Server { port, path, ledger: server_ledger }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -200,6 +202,7 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
 #[tokio::test]
 async fn routes_chat_to_owner_worker() {
     let server = start_server("chat", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
@@ -229,6 +232,7 @@ async fn routes_chat_to_owner_worker() {
 #[tokio::test]
 async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     let server = start_server("vision", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
     let (t_tx, mut t_rx) = mpsc::channel::<()>(1);
     let (v_tx, mut v_rx) = mpsc::channel::<()>(1);
     // Both workers serve the same model. The text-only worker registers first;
@@ -337,6 +341,8 @@ async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
 async fn owner_requests_use_own_worker() {
     let server = start_server("priority",
         &[("alice", "alice-password-1"), ("bob", "bob-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    server.ledger.credit_owner_for_test("bob", 100_000.0);
     let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
     let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
     let w_alice = tokio::spawn(fake_worker(
@@ -376,6 +382,7 @@ async fn chat_completion(port: u16, bearer: &str, model: &str) -> serde_json::Va
 #[tokio::test]
 async fn prefix_routing_keeps_conversations_on_the_warm_worker() {
     let server = start_server("prefix", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
     let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
     let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
     // Two workers, same model. "echo:" makes each reply with the last user
@@ -445,6 +452,7 @@ async fn prefix_routing_keeps_conversations_on_the_warm_worker() {
 #[tokio::test]
 async fn tier_routes_enforce_context_floor() {
     let server = start_server("tiers", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let mut contexts = HashMap::new();
     contexts.insert("big-model".to_string(), 262144u64);
@@ -587,6 +595,7 @@ async fn suspension_backoff_ladder_and_reset() {
 #[tokio::test]
 async fn cache_stats_track_hits_and_pinned_chat() {
     let server = start_server("cache-stats", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     // Worker reports 4 cached tokens per 5-token prompt (80% hit rate).
     let _w = tokio::spawn(fake_worker(
@@ -666,6 +675,7 @@ async fn cache_stats_track_hits_and_pinned_chat() {
 #[tokio::test]
 async fn cookie_authenticates_openai_endpoints_without_bearer() {
     let server = start_server("cookie-auth", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let _w = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
@@ -707,6 +717,7 @@ async fn cookie_authenticates_openai_endpoints_without_bearer() {
 #[tokio::test]
 async fn chat_window_requires_dashboard_session() {
     let server = start_server("chat-window", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
         .build().unwrap();
     // No cookie => redirect to sign-in.
@@ -721,4 +732,105 @@ async fn chat_window_requires_dashboard_session() {
     let body = response.text().await.unwrap();
     assert!(body.contains("Relay chat"), "chat window page served");
     let _ = std::fs::remove_file(&server.path);
+}
+
+// --- Surplus-access gate (spec v1) ---
+
+async fn chat_status(port: u16, bearer: &str, model: &str) -> (u16, serde_json::Value) {
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .bearer_auth(bearer)
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap();
+    (status, body)
+}
+
+#[tokio::test]
+async fn zero_credit_new_owner_is_rejected_no_credits() {
+    let server = start_server("surplus-new", &[("alice", "alice-password-1")]).await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "w1".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "hello".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+
+    // Fresh owner: no credits, no contribution history. Freshness is checked
+    // first, so the distinct code is surplus_expired ("earn or come back").
+    let (status, body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"]["code"], "surplus_expired");
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn credit_holding_owner_bypasses_surplus_gate() {
+    let server = start_server("surplus-tier1", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 5_000.0);
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "w1".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "hello from w1".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+
+    let (status, body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["choices"][0]["message"]["content"], "hello from w1");
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn credit_earners_never_hit_the_surplus_gate() {
+    // record_job grants credits to the contributor, so an owner with
+    // contribution history is Tier 1: the request proceeds regardless of
+    // utilization. Documents the tier boundary — only ZERO-credit owners
+    // are subject to the surplus gate.
+    let server = start_server("surplus-tier-boundary", &[("alice", "alice-password-1")]).await;
+    server.ledger.record_job("alice", 1000, 20.0, 50.0);
+    server.ledger.record_consumption("alice", 3000);
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-1".to_string(), "alice".to_string(), "w1".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "hello".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+    let (status, _body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    assert_eq!(status, 200, "credit earners never hit the surplus gate");
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn surplus_gate_freshness_expires_before_allowance_matters() {
+    // Freshness is checked before allowance: once the window passes, an
+    // owner with a positive allowance is still surplus_expired. Unit-level
+    // check through the ledger API (e2e server shares one store).
+    let path = std::env::temp_dir().join(format!("surplus-e2e-fresh-{}.json",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_secs()));
+    unsafe { std::env::set_var("RELAY_SURPLUS_FRESHNESS_SECS", "1") };
+    let ledger = relay::ledger::LedgerStore::open(&path).unwrap();
+    ledger.record_job("alice", 1000, 20.0, 50.0);
+    ledger.record_consumption("alice", 3000);
+    assert!(ledger.is_fresh("alice"));
+    assert!(ledger.surplus_allowance("alice") > 0.0);
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let verdict = ledger.surplus_eligibility("alice");
+    assert!(!verdict.fresh, "rights expire after the freshness window");
+    unsafe { std::env::remove_var("RELAY_SURPLUS_FRESHNESS_SECS") };
+    let _ = std::fs::remove_file(&path);
 }

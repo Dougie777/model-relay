@@ -1533,6 +1533,26 @@ impl RelayCore {
         Some(new_state)
     }
 
+    /// Pool utilization snapshot for the surplus gate: fraction of connected
+    /// (non-paused, non-closing) worker slots currently busy, plus the queue
+    /// depth. "Surplus exists" must be measurable, not vibes (spec v1).
+    pub fn utilization(&self) -> (f64, usize) {
+        let mut slots = 0u32;
+        let mut busy = 0u32;
+        {
+            let core = self.lock();
+            for w in core.workers.values() {
+                if w.closing.load(Ordering::Relaxed) || w.paused.load(Ordering::Relaxed) {
+                    continue;
+                }
+                slots += w.slots;
+                busy += w.busy() as u32;
+            }
+        }
+        let fraction = if slots == 0 { 1.0 } else { busy as f64 / slots as f64 };
+        (fraction, self.waiting.load(Ordering::Relaxed))
+    }
+
     pub fn status(&self) -> serde_json::Value {
         let core = self.lock();
         let mut workers: Vec<&Arc<WorkerState>> = core.workers.values().collect();

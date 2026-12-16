@@ -275,6 +275,28 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
                 "No such worker is connected to the relay."));
         }
     }
+    // Surplus-access gate (spec v1, Doug Dec 15): owners with zero credits
+    // may only draw while genuinely-idle capacity exists. Freshness + the
+    // dual-bound allowance are ledger-side; the utilization gate is live.
+    if let Some(caller) = caller.as_deref() {
+        if state.ledger.owner(caller).map(|o| o.spendable() <= 0.0).unwrap_or(true) {
+            let verdict = state.ledger.surplus_eligibility(caller);
+            if !verdict.fresh {
+                return error_response(RelayError::new(403, "surplus_expired",
+                    "Contribution rights expired: no token generation in the last 3 days.                      Serve a job or contribute to refresh."));
+            }
+            if verdict.allowance <= 0.0 {
+                return error_response(RelayError::new(403, "no_credits",
+                    "No credits and no surplus allowance yet: contribute tokens to                      earn credits and unlock surplus access."));
+            }
+            let (busy_fraction, queue) = state.core.utilization();
+            let util_threshold = state.ledger.surplus_util_threshold();
+            if queue > 0 || busy_fraction >= util_threshold {
+                return error_response(RelayError::new(503, "surplus_unavailable",
+                    "The network is busy right now; surplus access is paused until                      idle capacity returns. Try again later."));
+            }
+        }
+    }
     let (session, rx) = Session::with_pin(
         pinned, caller, key_id, options.min_context, preference.clone(), cache_key, vision,
         model.clone(), parsed, JobKind::Chat);

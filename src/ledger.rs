@@ -38,6 +38,9 @@ pub const SURPLUS_DEMAND_PCT_DEFAULT: f64 = 0.25;
 /// Supply cap: surplus allowance may reach this fraction of the owner's
 /// 30-day contribution, spread per day (Doug's dual-bound, spec v1).
 pub const SURPLUS_SUPPLY_PCT_DEFAULT: f64 = 0.50;
+/// Utilization gate: surplus draws only while busy slots stay below this
+/// fraction of connected capacity (and the queue is empty).
+pub const SURPLUS_UTIL_THRESHOLD_DEFAULT: f64 = 0.50;
 /// Daily buckets kept on disk (window + margin).
 const KEEP_DAYS: usize = 60;
 
@@ -146,6 +149,7 @@ pub struct LedgerStore {
     freshness_secs: f64,
     demand_pct: f64,
     supply_pct: f64,
+    util_threshold: f64,
     inner: Mutex<Inner>,
 }
 
@@ -172,12 +176,18 @@ impl LedgerStore {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| *v >= 0.0)
             .unwrap_or(SURPLUS_SUPPLY_PCT_DEFAULT);
+        let util_threshold = std::env::var("RELAY_SURPLUS_UTIL_THRESHOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or(SURPLUS_UTIL_THRESHOLD_DEFAULT);
         let store = Self {
             path: path.clone(),
             reserve_ratio,
             freshness_secs,
             demand_pct,
             supply_pct,
+            util_threshold,
             inner: Mutex::new(Inner::default()),
         };
         if path.exists() {
@@ -318,6 +328,12 @@ impl LedgerStore {
         self.freshness_secs
     }
 
+    /// Utilization gate threshold (busy-slot fraction above which surplus
+    /// draws are refused).
+    pub fn surplus_util_threshold(&self) -> f64 {
+        self.util_threshold
+    }
+
     /// Tokens this owner's machines generated over the trailing 30-day
     /// window (supply side of the surplus dual-bound allowance).
     pub fn contribution_30d(&self, owner: &str) -> u64 {
@@ -406,6 +422,19 @@ impl LedgerStore {
         let supply_cap = self.supply_pct
             * self.contribution_30d(owner) as f64 / WINDOW_DAYS as f64;
         demand_cap.min(supply_cap)
+    }
+
+    /// Test/admin helper: credit an owner directly (bypasses the speed math).
+    /// Used by e2e tests to put owners on the Tier-1 path; not called from
+    /// the request path.
+    #[doc(hidden)]
+    pub fn credit_owner_for_test(&self, owner: &str, credits: f64) {
+        let mut inner = self.lock();
+        let entry = inner.data.owners.entry(owner.to_string()).or_default();
+        entry.credits += credits;
+        entry.locked += credits * self.reserve_ratio;
+        inner.dirty = true;
+        let _ = self.save(&inner);
     }
 
     /// Full surplus eligibility verdict for the request path.
