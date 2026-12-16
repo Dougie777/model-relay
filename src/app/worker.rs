@@ -22,7 +22,9 @@ pub async fn worker_upgrade(State(state): State<AppState>, headers: HeaderMap,
     let owner = match authenticate(&state, &headers) {
         Ok(Auth::Owner(owner)) => owner,
         Ok(Auth::ApiKey(owner, _)) => owner,
-        Ok(Auth::Guest) => return unauthorized("Workers must register with an owner password or API key."),
+        Ok(Auth::Guest) | Ok(Auth::Admin(_)) => {
+            return unauthorized("Workers must register with an owner password or API key.");
+        }
         Err(err) => return error_response(err),
     };
     ws.max_message_size(MAX_WS_MESSAGE)

@@ -696,6 +696,26 @@ impl RelayCore {
                 self.ledger.record_job(&owner, tokens, seconds, speed);
             }
         }
+        // Consumption tracking (Doug, Dec 16): record what the CALLER used,
+        // split by whether the job ran on the caller's OWN worker or on
+        // someone else's. The other-server bucket feeds the surplus
+        // dual-bound demand cap; the own-server bucket is display-only and
+        // is never restricted — your own machines are always yours to use.
+        if lease.kind == JobKind::Chat && tokens > 0 {
+            if let Some(caller) = lease.session.caller.as_deref() {
+                let serving_owner = {
+                    let core = self.lock();
+                    core.workers.get(&lease.worker).map(|w| w.owner.clone())
+                };
+                if let Some(serving_owner) = serving_owner {
+                    if serving_owner == caller {
+                        self.ledger.record_own_consumption(caller, tokens);
+                    } else {
+                        self.ledger.record_consumption(caller, tokens);
+                    }
+                }
+            }
+        }
     }
 
     pub fn abandon(self: &Arc<Self>, lease: &Arc<Lease>) {

@@ -63,13 +63,19 @@ async fn main() -> Result<()> {
             Err(err) => tracing::warn!("ignoring invalid RELAY_COOLDOWN_MINUTES {raw:?}: {err}"),
         }
     }
+    let admin_owners: Vec<String> = std::env::var("RELAY_ADMIN_OWNERS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
     let state = AppState::new(
         core,
         registry,
         keys,
         usage,
         ledger,
-        Config { dashboard_password, api_token },
+        Config { dashboard_password, api_token, admin_owners },
     );
 
     let listener = tokio::net::TcpListener::bind(&bind).await

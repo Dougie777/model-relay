@@ -224,7 +224,8 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     let caller = match &auth {
         Auth::Owner(owner) => Some(owner.name.clone()),
         Auth::ApiKey(owner, _) => Some(owner.name.clone()),
-        Auth::Guest => None,
+        // Master dashboard session and guests carry no owner identity.
+        Auth::Admin(_) | Auth::Guest => None,
     };
     let key_id = match &auth {
         Auth::ApiKey(_, id) => Some(id.clone()),
@@ -281,11 +282,26 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
                 "No such worker is connected to the relay."));
         }
     }
+    // Own-server exemption (Doug, Dec 16): an owner's own connected workers
+    // are always theirs to use — no credit, freshness, or utilization gate
+    // applies when the request would be served by their own machine. The
+    // surplus gate only governs drawing on OTHER people's capacity.
+    let own_capacity_online = {
+        let status = state.core.status();
+        status.get("workers").and_then(Value::as_array).is_some_and(|workers| {
+            workers.iter().any(|w| {
+                w.get("owner").and_then(Value::as_str) == caller.as_deref()
+                    && !w.get("paused").and_then(Value::as_bool).unwrap_or(false)
+            })
+        })
+    };
     // Surplus-access gate (spec v1, Doug Dec 15): owners with zero credits
     // may only draw while genuinely-idle capacity exists. Freshness + the
     // dual-bound allowance are ledger-side; the utilization gate is live.
+    // Skipped entirely when the owner has their own worker online.
     if let Some(caller) = caller.as_deref() {
-        if state.ledger.owner(caller).map(|o| o.spendable() <= 0.0).unwrap_or(true) {
+        if !own_capacity_online
+            && state.ledger.owner(caller).map(|o| o.spendable() <= 0.0).unwrap_or(true) {
             let verdict = state.ledger.surplus_eligibility(caller);
             if !verdict.fresh {
                 return error_response(RelayError::new(403, "surplus_expired",

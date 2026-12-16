@@ -147,6 +147,11 @@ struct LedgerData {
     /// consumed (demand side of the dual-bound allowance).
     #[serde(default)]
     consumption_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
+    /// Same as consumption_days but ONLY for requests served by the owner's
+    /// OWN connected workers (Doug, Dec 16: own-server usage is tracked
+    /// separately from other people's servers and is never restricted).
+    #[serde(default)]
+    own_consumption_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
     /// Network solvency counters (spec v1 invariant): surplus tokens drawn
     /// must never exceed surplus tokens actually generated. Both accumulate
     /// over the trailing window; a draw that would breach is refused.
@@ -457,9 +462,11 @@ impl LedgerStore {
         self.since_last_contribution(owner) <= self.freshness_secs
     }
 
-    /// Record one completion's consumption for the demand side of the
-    /// dual-bound allowance. Called from the request path once a chat
-    /// response finishes successfully (completion tokens only).
+    /// Record one completion's consumption on SOMEONE ELSE'S worker for
+    /// the demand side of the dual-bound allowance. Called from the request
+    /// path once a chat response finishes successfully (completion tokens
+    /// only). Own-server completions go to `record_own_consumption`
+    /// instead — the two buckets never overlap.
     pub fn record_consumption(&self, owner: &str, tokens: u64) {
         if tokens == 0 {
             return;
@@ -475,8 +482,9 @@ impl LedgerStore {
         let _ = self.save(&inner);
     }
 
-    /// Completion tokens the owner consumed over the trailing 30-day window
-    /// (demand side of the dual-bound allowance).
+    /// Completion tokens the owner consumed on OTHER people's workers over
+    /// the trailing 30-day window (demand side of the dual-bound allowance).
+    /// Own-server usage lives in `own_consumption_30d` and never counts here.
     pub fn consumption_30d(&self, owner: &str) -> u64 {
         let inner = self.lock();
         let Some(days) = inner.data.consumption_days.get(owner) else {
@@ -487,6 +495,52 @@ impl LedgerStore {
             .filter(|(day, _)| day.as_str() >= cutoff.as_str())
             .map(|(_, b)| b.tokens)
             .sum()
+    }
+
+    /// Record completion tokens the owner consumed on their OWN workers.
+    /// Separate bucket: own-server usage is tracked apart from borrowed
+    /// capacity (Doug, Dec 16) and is excluded from the surplus dual-bound
+    /// demand cap — you may always use your own machines.
+    pub fn record_own_consumption(&self, owner: &str, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        let mut inner = self.lock();
+        let bucket = inner.data.own_consumption_days
+            .entry(entry_key_of(owner))
+            .or_default()
+            .entry(day_key(now()))
+            .or_default();
+        bucket.tokens = bucket.tokens.saturating_add(tokens);
+        inner.dirty = true;
+        let _ = self.save(&inner);
+    }
+
+    /// Completion tokens the owner consumed on their OWN workers over the
+    /// trailing 30-day window (display + separate accounting).
+    pub fn own_consumption_30d(&self, owner: &str) -> u64 {
+        let inner = self.lock();
+        let Some(days) = inner.data.own_consumption_days.get(owner) else {
+            return 0;
+        };
+        let cutoff = Self::cutoff_day();
+        days.iter()
+            .filter(|(day, _)| day.as_str() >= cutoff.as_str())
+            .map(|(_, b)| b.tokens)
+            .sum()
+    }
+
+    /// Completion tokens the owner consumed on OTHER people's workers over
+    /// the trailing 30-day window (borrowed-capacity usage; this is the
+    /// figure the surplus dual-bound demand cap applies to).
+    ///
+    /// Bucket semantics: `consumption_days` records OTHER-server usage only
+    /// (the request path routes own-server completions exclusively to
+    /// `own_consumption_days`), so this is the same figure as
+    /// `consumption_30d`. Kept as a distinct name so call sites state their
+    /// intent and the two buckets can never be conflated.
+    pub fn other_consumption_30d(&self, owner: &str) -> u64 {
+        self.consumption_30d(owner)
     }
 
     /// Surplus allowance for an owner, in completion tokens per request-day:
@@ -503,8 +557,11 @@ impl LedgerStore {
     /// need. Both axes cap it. Returns 0.0 when either axis is empty — a new
     /// owner must earn contribution first (correct per spec).
     pub fn surplus_allowance(&self, owner: &str) -> f64 {
+        // Demand side counts only consumption on OTHER people's workers:
+        // an owner's own servers are always theirs to use (Doug, Dec 16),
+        // so own-server usage must not inflate or gate the surplus cap.
         let demand_cap = self.demand_pct
-            * self.consumption_30d(owner) as f64 / WINDOW_DAYS as f64;
+            * self.other_consumption_30d(owner) as f64 / WINDOW_DAYS as f64;
         let supply_cap = self.supply_pct
             * self.contribution_30d(owner) as f64 / WINDOW_DAYS as f64;
         demand_cap.min(supply_cap)
@@ -866,6 +923,41 @@ mod tests {
         assert_eq!(store.consumption_30d("alice"), 1500);
         assert_eq!(store.consumption_30d("bob"), 200);
         assert_eq!(store.consumption_30d("nobody"), 0);
+    }
+
+    #[test]
+    fn own_and_other_consumption_tracked_separately() {
+        let store = temp_store("ownsplit");
+        // Two buckets, never overlapping: record_consumption = other-server,
+        // record_own_consumption = own-server.
+        store.record_consumption("alice", 1000);
+        store.record_own_consumption("alice", 400);
+        assert_eq!(store.consumption_30d("alice"), 1000);
+        assert_eq!(store.own_consumption_30d("alice"), 400);
+        assert_eq!(store.other_consumption_30d("alice"), 1000);
+        // Unknown owner: all zeros, never panics.
+        assert_eq!(store.own_consumption_30d("nobody"), 0);
+        assert_eq!(store.other_consumption_30d("nobody"), 0);
+    }
+
+    #[test]
+    fn own_consumption_does_not_gate_surplus_allowance() {
+        let store = temp_store("owngate");
+        // Heavy consumption on OWN servers only + contribution: the demand
+        // side of the dual bound counts OTHER-server consumption only, so
+        // own-server usage neither inflates nor restricts the allowance.
+        store.record_own_consumption("alice", 100_000);
+        store.record_job("alice", 600, 12.0, 50.0);
+        let allowance = store.surplus_allowance("alice");
+        assert!(allowance.abs() < 0.01,
+            "own-server consumption must not feed the demand cap, got {allowance}");
+        // Once she consumes on OTHER servers, the demand side activates.
+        // (The request path records own-server usage ONLY in the own
+        // bucket; record_consumption is the other-server bucket.)
+        store.record_consumption("alice", 3600);
+        assert_eq!(store.other_consumption_30d("alice"), 3600);
+        assert_eq!(store.own_consumption_30d("alice"), 100_000);
+        assert!(store.surplus_allowance("alice") > 0.0);
     }
 
     #[test]

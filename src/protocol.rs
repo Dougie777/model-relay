@@ -23,6 +23,13 @@ pub const MAX_PASSWORD: usize = 256;
 pub const MAX_KEYS: usize = 256;
 pub const MAX_KEYS_PER_OWNER: usize = 8;
 pub const MAX_KEY_LABEL: usize = 64;
+/// Distinct dashboard sessions (owner login tokens) kept per owner.
+pub const MAX_SESSIONS_PER_OWNER: usize = 8;
+/// Dashboard session lifetime in seconds (idle timeout). Sessions refresh
+/// on every authenticated request.
+pub const SESSION_TTL_SECS: f64 = 86_400.0;
+/// A session older than this without a request is swept on login.
+pub const SESSION_SWEEP_SECS: f64 = 7.0 * 86_400.0;
 pub const OWNER_SAMPLES: usize = 10;
 pub const BENCHMARK_TOKENS: u32 = 32;
 /// Default minutes a worker slot stays held after its last routed request,

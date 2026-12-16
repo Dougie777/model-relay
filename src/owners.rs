@@ -25,6 +25,11 @@ struct Record {
     salt: String,
     digest: String,
     created_at: f64,
+    /// SHA-256 of the current dashboard session token (set on owner login,
+    /// cleared on logout / password reset / deletion). None = no active
+    /// session. Persisted, so sessions survive server restarts.
+    #[serde(default)]
+    session_hash: Option<String>,
 }
 
 impl Record {
@@ -81,6 +86,10 @@ fn hash(password: &str, salt: &str) -> [u8; DIGEST_LEN] {
 
 fn token_key(password: &str) -> String {
     hex::encode(Sha256::digest(password.as_bytes()))
+}
+
+fn sha256_hex(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
 }
 
 fn now() -> f64 {
@@ -214,7 +223,7 @@ impl Registry {
         let salt = Uuid::new_v4().simple().to_string();
         let digest = hex::encode(hash(password, &salt));
         let created_at = now();
-        inner.records.insert(name.clone(), Record { salt, digest, created_at });
+        inner.records.insert(name.clone(), Record { salt, digest, created_at, session_hash: None });
         self.save(&inner)?;
         Ok(Owner { name, created_at })
     }
@@ -239,9 +248,49 @@ impl Registry {
         let salt = Uuid::new_v4().simple().to_string();
         let digest = hex::encode(hash(password, &salt));
         let created_at = inner.records[name].created_at;
-        inner.records.insert(name.to_string(), Record { salt, digest, created_at });
+        inner.records.insert(name.to_string(), Record { salt, digest, created_at, session_hash: None });
         inner.verified.retain(|_, owner| owner != name);
         self.save(&inner)
+    }
+
+    /// Owner dashboard login: verify the password and issue a session token.
+    /// The token is returned once (only its SHA-256 hash is stored); a new
+    /// login replaces any previous session for this owner. None = bad name
+    /// or password.
+    pub fn login(&self, name: &str, password: &str) -> Option<(Owner, String)> {
+        let name = valid_name(name)?;
+        let mut inner = self.lock();
+        let record = inner.records.get_mut(&name)?;
+        if !record.verify(password) {
+            return None;
+        }
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        record.session_hash = Some(sha256_hex(&token));
+        let created_at = record.created_at;
+        self.save(&inner).ok()?;
+        Some((Owner { name, created_at }, token))
+    }
+
+    /// Clear the owner's active dashboard session (logout).
+    pub fn clear_session(&self, name: &str) {
+        let mut inner = self.lock();
+        if let Some(record) = inner.records.get_mut(name) {
+            if record.session_hash.take().is_some() {
+                let _ = self.save(&inner);
+            }
+        }
+    }
+
+    /// Resolve a dashboard session cookie token to its owner, if valid.
+    pub fn resolve_session(&self, token: &str) -> Option<Owner> {
+        if token.is_empty() {
+            return None;
+        }
+        let hash = sha256_hex(token);
+        let inner = self.lock();
+        inner.records.iter()
+            .find(|(_, record)| record.session_hash.as_deref() == Some(hash.as_str()))
+            .map(|(name, record)| Owner { name: name.clone(), created_at: record.created_at })
     }
 
     pub fn resolve(&self, password: &str) -> Option<Owner> {

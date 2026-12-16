@@ -55,7 +55,8 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
         keys,
         usage,
         ledger,
-        Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None },
+        Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None,
+            admin_owners: vec![] },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -797,8 +798,12 @@ async fn chat_status(port: u16, bearer: &str, model: &str) -> (u16, serde_json::
 }
 
 #[tokio::test]
-async fn zero_credit_new_owner_is_rejected_no_credits() {
-    let server = start_server("surplus-new", &[("alice", "alice-password-1")]).await;
+async fn zero_credit_new_owner_with_own_worker_is_never_gated() {
+    // Doug, Dec 16: "You should always be able to access your own servers."
+    // A fresh owner with zero credits but their OWN worker online is served
+    // immediately — the surplus gate only governs drawing on OTHER people's
+    // capacity, never your own machines.
+    let server = start_server("surplus-own-online", &[("alice", "alice-password-1")]).await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
@@ -807,13 +812,25 @@ async fn zero_credit_new_owner_is_rejected_no_credits() {
     ));
     ready_rx.recv().await.unwrap();
 
-    // Fresh owner: no credits, no contribution history. Freshness is checked
-    // first, so the distinct code is surplus_expired ("earn or come back").
+    let (status, body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    assert_eq!(status, 200, "own-server usage is never gated");
+    assert_eq!(body["choices"][0]["message"]["content"], "hello");
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn zero_credit_new_owner_without_own_worker_is_rejected() {
+    // With NO own worker online, a fresh owner drawing on the network still
+    // hits the surplus gate: freshness is checked first, so the distinct
+    // code is surplus_expired ("earn or come back").
+    let server = start_server("surplus-new", &[("alice", "alice-password-1")]).await;
+    // No worker of alice's is connected; the request has nowhere to go but
+    // the gate (which rejects before routing).
     let (status, body) = chat_status(server.port, "alice-password-1", "test-model").await;
     assert_eq!(status, 403);
     assert_eq!(body["error"]["code"], "surplus_expired");
-
-    worker.abort();
     let _ = std::fs::remove_file(&server.path);
 }
 
@@ -877,5 +894,170 @@ async fn surplus_gate_freshness_expires_before_allowance_matters() {
     let verdict = ledger.surplus_eligibility("alice");
     assert!(!verdict.fresh, "rights expire after the freshness window");
     unsafe { std::env::remove_var("RELAY_SURPLUS_FRESHNESS_SECS") };
+    let _ = std::fs::remove_file(&path);
+}
+
+
+// --- Per-user dashboard isolation (Doug, Dec 16) ---
+
+/// Log in as a specific owner and return their session cookie.
+async fn owner_cookie(port: u16, name: &str, password: &str) -> String {
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/login-owner"))
+        .json(&serde_json::json!({"name": name, "password": password}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "owner login must succeed");
+    response.headers().get("set-cookie").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or("").to_string()
+}
+
+#[tokio::test]
+async fn owner_login_and_scoped_status() {
+    let server = start_server("user-dash", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+    ]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // Bad password rejected.
+    let response = client.post(format!("{base}/api/login-owner"))
+        .json(&serde_json::json!({"name": "alice", "password": "wrong"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 401);
+
+    // Alice logs in: role user, own name.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-1").await;
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "user");
+    assert_eq!(me["owner"], "alice");
+
+    // Alice's status: her keys only, no owners list, no full ledger.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert!(status.get("owners").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(false),
+        "scoped users never see the owner list");
+    assert!(status["ledger"].is_null(), "scoped users never see the full ledger");
+    assert!(status["my_stats"]["owner"].as_str() == Some("alice"));
+    let keys = status["keys"].as_array().cloned().unwrap_or_default();
+    assert!(keys.iter().all(|k| k["owner"] == "alice"),
+        "scoped users only see their own keys");
+
+    // Alice cannot create a key for bob: scoped owners are blocked from
+    // creating keys for anyone but themselves (Doug, Dec 16).
+    let response = client.post(format!("{base}/api/keys"))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({"owner": "bob", "label": "sneaky"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 403, "scoped owner cannot create keys for others");
+
+    // Alice creates her own key (no owner field = self): allowed.
+    let response = client.post(format!("{base}/api/keys"))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({"label": "mys own"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let key: Value = response.json().await.unwrap();
+    assert_eq!(key["owner"], "alice", "scoped owner keys are created for self");
+
+    // Alice cannot create a key for bob via a second attempt with empty owner
+    // (still forced to self) — and bob sees no alice keys.
+    let bob_cookie = owner_cookie(server.port, "bob", "bob-password-1").await;
+    let bob_status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    let bob_keys = bob_status["keys"].as_array().cloned().unwrap_or_default();
+    assert!(bob_keys.iter().all(|k| k["owner"] == "bob"),
+        "bob sees only bob keys");
+
+    // Alice cannot revoke bob's keys (none exist, but the gate must 403 on
+    // any key not hers). Create a bob key as master first.
+    let master = dashboard_cookie(server.port).await;
+    let response = client.post(format!("{base}/api/keys"))
+        .header("Cookie", &master)
+        .json(&serde_json::json!({"owner": "bob", "label": "bobs-key"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bob_key: Value = response.json().await.unwrap();
+    let bob_key_id = bob_key["key_id"].as_str().unwrap();
+    let response = client.delete(format!("{base}/api/keys/{bob_key_id}"))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 403, "alice cannot revoke bob's key");
+    // ...but bob can revoke his own.
+    let response = client.delete(format!("{base}/api/keys/{bob_key_id}"))
+        .header("Cookie", &bob_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200, "bob revokes his own key");
+
+    // Scoped users cannot manage owners or workers.
+    let response = client.post(format!("{base}/api/owners"))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({"name": "mallory", "password": "mallory-password-1"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 401, "scoped users cannot create owners");
+    let response = client.get(format!("{base}/api/status"))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    // Master session still sees everything.
+    let master_status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &master).send().await.unwrap().json().await.unwrap();
+    let owners = master_status["owners"].as_array().cloned().unwrap_or_default();
+    assert_eq!(owners.len(), 2, "master sees all owners");
+    assert!(!master_status["ledger"].is_null(), "master sees the ledger");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn admin_owner_sees_network_but_user_does_not() {
+    // alice is an admin owner (RELAY_ADMIN_OWNERS), bob is a plain user.
+    let path = temp_path("admin-owners");
+    let registry = Arc::new(Registry::open(&path).unwrap());
+    registry.create("alice", "alice-password-1").unwrap();
+    registry.create("bob", "bob-password-1").unwrap();
+    let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path("admin-keys")).unwrap());
+    let usage = Arc::new(relay::usage::UsageStore::open(temp_path("admin-usage")).unwrap());
+    let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path("admin-ledger")).unwrap());
+    let state = AppState::new(
+        RelayCore::new(usage.clone(), ledger.clone()),
+        registry, keys, usage, ledger,
+        Config {
+            dashboard_password: "dashboard-password-123".to_string(),
+            api_token: None,
+            admin_owners: vec!["alice".to_string()],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let alice_cookie = owner_cookie(port, "alice", "alice-password-1").await;
+    let bob_cookie = owner_cookie(port, "bob", "bob-password-1").await;
+
+    // alice: admin role, sees owners + ledger.
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "admin");
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    assert!(!status["ledger"].is_null(), "admin owners see the ledger");
+    assert_eq!(status["owners"].as_array().map(|a| a.len()), Some(2));
+
+    // bob: user role, no owners, no ledger, but has my_stats.
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "user");
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    assert!(status["ledger"].is_null());
+    assert!(status["my_stats"]["owner"].as_str() == Some("bob"));
+
     let _ = std::fs::remove_file(&path);
 }

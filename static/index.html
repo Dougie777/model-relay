@@ -79,7 +79,15 @@
       <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
       <h1>OpenMyToken</h1>
       <form id="login">
-        <label for="password">Dashboard password</label>
+        <div class="login-modes" role="tablist" aria-label="Sign-in mode">
+          <button type="button" id="mode-owner" class="mode active">Owner account</button>
+          <button type="button" id="mode-master" class="mode">Master password</button>
+        </div>
+        <div id="owner-name-row">
+          <label for="owner-login-name">Owner name</label>
+          <input id="owner-login-name" type="text" autocomplete="username" placeholder="your owner name">
+        </div>
+        <label for="password">Password</label>
         <input id="password" type="password" autocomplete="current-password" required>
         <button class="primary" type="submit">Sign in</button>
         <p class="feedback" id="login-error" role="status"></p>
@@ -97,11 +105,12 @@
       <a class="brand" href="#overview"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
       <nav aria-label="Dashboard">
         <a href="#overview">Overview</a>
+        <a href="#mystats" id="nav-mystats" hidden>My stats</a>
         <a href="#cache">Prompt cache</a>
         <a href="#workers">Workers</a>
-        <a href="#owners">Owners</a>
+        <a href="#owners" id="nav-owners">Owners</a>
         <a href="#keys">Keys &amp; usage</a>
-        <a href="#ledger">Contributions</a>
+        <a href="#ledger" id="nav-ledger">Contributions</a>
         <a href="#playground">Playground</a>
         <a href="#activity">Activity</a>
         <a href="/README.md" target="_blank" rel="noopener">Docs (GitHub)</a>
@@ -110,7 +119,7 @@
     </aside>
     <main id="overview">
       <header class="page-header">
-        <div><h1>Overview</h1><p>Owner-prioritized capacity and request activity</p></div>
+        <div><h1>Overview</h1><p id="identity-line">Owner-prioritized capacity and request activity</p></div>
         <span class="connection" id="connection" role="status">Connecting</span>
       </header>
       <div class="metrics">
@@ -119,6 +128,30 @@
         <article><p>Requests served</p><strong id="succeeded">0</strong></article>
         <article><p>Preemptions</p><strong id="preempts">0</strong></article>
       </div>
+      <section id="mystats" class="panel" hidden>
+        <header class="section-header"><h2>My stats</h2><span>Your contribution and usage — only your data</span></header>
+        <div class="stat-row">
+          <article><p>Credits banked</p><strong id="ms-credits">0</strong></article>
+          <article><p>Spendable</p><strong id="ms-spendable">0</strong></article>
+          <article><p>Locked reserve</p><strong id="ms-locked">0</strong></article>
+          <article><p>Jobs served</p><strong id="ms-jobs">0</strong></article>
+        </div>
+        <div class="stat-row">
+          <article><p>Tokens contributed (all-time)</p><strong id="ms-generated">0</strong></article>
+          <article><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
+          <article><p>Network bar (30d)</p><strong id="ms-bar">—</strong></article>
+          <article><p>Contribution rights</p><strong id="ms-fresh">—</strong></article>
+        </div>
+        <div class="stat-row">
+          <article><p>Contributed (30d)</p><strong id="ms-contributed">0</strong></article>
+          <article><p>Used on others&#39; servers (30d)</p><strong id="ms-other">0</strong></article>
+          <article><p>Used on my servers (30d)</p><strong id="ms-own">0</strong></article>
+          <article><p>Surplus allowance</p><strong id="ms-allowance">0</strong></article>
+        </div>
+        <p class="my-stats-note">Your own servers are always available to you — no credits needed.
+        Credits and surplus limits only apply when drawing on other members&#39; capacity.
+        Surplus drawn today: <strong id="ms-drawn-today">0</strong>.</p>
+      </section>
       <section id="mission" class="panel">
         <header class="section-header"><h2>What is OpenMyToken?</h2><span>Democratizing access to AI compute</span></header>
         <div class="mission-copy">

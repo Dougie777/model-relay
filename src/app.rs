@@ -23,7 +23,8 @@ mod worker;
 
 pub use api::{chat_completions, list_models, healthz};
 pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_owner,
-                    reset_owner_password, dashboard_login, create_key, revoke_key,
+                    reset_owner_password, dashboard_login, dashboard_owner_login,
+                    dashboard_me, create_key, revoke_key,
                     toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision};
 pub use worker::worker_upgrade;
 
@@ -36,6 +37,9 @@ pub fn epoch_secs() -> f64 {
 pub struct Config {
     pub dashboard_password: String,
     pub api_token: Option<String>,
+    /// Owner names with full admin visibility (RELAY_ADMIN_OWNERS,
+    /// comma-separated). Everyone else logs into a scoped per-user view.
+    pub admin_owners: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -57,6 +61,10 @@ impl AppState {
 }
 
 pub enum Auth {
+    /// Admin dashboard session (master password). Sees the whole network.
+    Admin(Owner),
+    /// Owner dashboard session (cookie-based). Sees only their own data
+    /// (keys, usage, contribution stats) unless they are an admin owner.
     Owner(Owner),
     ApiKey(Owner, String),
     Guest,
@@ -86,22 +94,39 @@ fn dashboard_session(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-/// True when the request carries a valid dashboard session cookie. The chat
-/// popup windows are served behind this cookie, so they may use the OpenAI
-/// endpoints without entering a bearer token (the dashboard owner IS the
-/// authenticated user there). Usage is not attributed to any API key.
+/// Resolve the dashboard session cookie to its owner, if valid. Owner
+/// sessions are per-user (issued by /api/login-owner); the shared master
+/// password remains the admin fallback (full network visibility).
+fn resolve_dashboard_session(state: &AppState, headers: &HeaderMap) -> Option<Owner> {
+    let token = dashboard_session(headers)?;
+    state.registry.resolve_session(&token)
+}
+
+/// True when the request carries a valid dashboard session cookie (master
+/// password OR any owner session). The chat popup windows are served behind
+/// this cookie, so they may use the OpenAI endpoints without entering a
+/// bearer token (the signed-in user IS the authenticated caller there).
+/// Usage is not attributed to any API key.
 pub fn has_dashboard_session(state: &AppState, headers: &HeaderMap) -> bool {
     use sha2::{Digest, Sha256};
     let expected = hex::encode(Sha256::digest(state.config.dashboard_password.as_bytes()));
-    dashboard_session(headers).is_some_and(|token| {
+    if dashboard_session(headers).is_some_and(|token| {
         constant_time_eq(token.as_bytes(), expected.as_bytes())
-    })
+    }) {
+        return true;
+    }
+    resolve_dashboard_session(state, headers).is_some()
 }
 
 pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, RelayError> {
     let Some(token) = bearer(headers) else {
-        // No bearer token: fall back to a valid dashboard session cookie
-        // (owner-identity chat windows). Anything else is unauthenticated.
+        // No bearer token: fall back to a valid dashboard session cookie.
+        // A signed-in owner's chat window carries their identity (usage is
+        // attributed to them); the master-password session stays guest-
+        // attributed for legacy compatibility.
+        if let Some(owner) = resolve_dashboard_session(state, headers) {
+            return Ok(Auth::Owner(owner));
+        }
         if has_dashboard_session(state, headers) {
             return Ok(Auth::Guest);
         }
@@ -168,7 +193,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{p1}/{p2}/v1/models", get(list_models))
         .route("/api/status", get(dashboard_status))
         .route("/api/login", post(dashboard_login))
+        .route("/api/login-owner", post(dashboard_owner_login))
         .route("/api/logout", post(dashboard_logout))
+        .route("/api/me", get(dashboard_me))
         .route("/api/owners", post(create_owner))
         .route("/api/owners/{name}", delete(delete_owner))
         .route("/api/owners/{name}/password", post(reset_owner_password))

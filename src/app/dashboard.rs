@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{error_response, keys_response, registry_response, unauthorized, AppState};
+use crate::owners::Owner;
 use crate::protocol::RelayError;
 use crate::protocol::constant_time_eq;
 
@@ -26,10 +27,59 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
+/// Who is behind the dashboard session cookie, if anyone.
+///
+/// Two kinds of session exist:
+/// - the shared master password (`RELAY_DASHBOARD_PASSWORD`) — full admin
+///   visibility, legacy path kept for Doug/Aaron-style operators;
+/// - a per-owner session issued by `/api/login-owner` — scoped to that
+///   owner's own data, unless the owner is listed in `RELAY_ADMIN_OWNERS`.
+pub enum Session {
+    /// Shared master password: sees everything, manages everyone.
+    Master,
+    /// Signed-in owner. `admin` when listed in RELAY_ADMIN_OWNERS.
+    Owner(Owner, bool),
+}
+
+fn is_admin_owner(state: &AppState, name: &str) -> bool {
+    state.config.admin_owners.iter().any(|admin| admin == name)
+}
+
+fn session(state: &AppState, headers: &HeaderMap) -> Option<Session> {
+    let token = cookie_value(headers, "relay_session")?;
     let expected = session_token(&state.config.dashboard_password);
-    cookie_value(headers, "relay_session")
-        .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+    if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+        return Some(Session::Master);
+    }
+    state.registry.resolve_session(&token).map(|owner| {
+        let admin = is_admin_owner(state, &owner.name);
+        Session::Owner(owner, admin)
+    })
+}
+
+fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    session(state, headers).is_some()
+}
+
+/// Admin-only gate (owner management, worker controls, settings).
+fn admin_only(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    match session(state, headers) {
+        Some(Session::Master) | Some(Session::Owner(_, true)) => Ok(()),
+        _ => Err(unauthorized("Sign in with an admin account to manage the network.")),
+    }
+}
+
+/// The signed-in owner's name, when the session is an owner session.
+fn session_owner_name(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    match session(state, headers) {
+        Some(Session::Owner(owner, _)) => Some(owner.name),
+        _ => None,
+    }
+}
+
+fn set_cookie(token: &str) -> (header::HeaderName, String) {
+    (header::SET_COOKIE,
+     format!("relay_session={token}; HttpOnly; SameSite=Strict; Path=/"))
 }
 
 pub async fn dashboard_login(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
@@ -37,15 +87,53 @@ pub async fn dashboard_login(State(state): State<AppState>, Json(body): Json<Val
     if !constant_time_eq(password.as_bytes(), state.config.dashboard_password.as_bytes()) {
         return unauthorized("The dashboard password is not correct.");
     }
-    let cookie = format!(
-        "relay_session={}; HttpOnly; SameSite=Strict; Path=/",
-        session_token(&state.config.dashboard_password));
-    (StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
+    (StatusCode::OK, [set_cookie(&session_token(&state.config.dashboard_password))],
+     Json(json!({"ok": true, "role": "admin"}))).into_response()
+}
+
+/// Owner login: name + owner password -> per-owner dashboard session.
+/// The response carries the owner's name and role so the frontend can pick
+/// the right view. Role: "admin" for RELAY_ADMIN_OWNERS, else "user".
+pub async fn dashboard_owner_login(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    match state.registry.login(name, password) {
+        Some((owner, token)) => {
+            let role = if is_admin_owner(&state, &owner.name) { "admin" } else { "user" };
+            (StatusCode::OK, [set_cookie(&token)],
+             Json(json!({"ok": true, "owner": owner.name, "role": role}))).into_response()
+        }
+        None => unauthorized("The owner name or password is not correct."),
+    }
+}
+
+/// Who am I: identity + role for the signed-in session (frontend bootstrap).
+pub async fn dashboard_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match session(&state, &headers) {
+        Some(Session::Master) => Json(json!({
+            "authenticated": true, "role": "admin", "owner": null,
+            "session": "master",
+        })).into_response(),
+        Some(Session::Owner(owner, admin)) => Json(json!({
+            "authenticated": true,
+            "role": if admin { "admin" } else { "user" },
+            "owner": owner.name,
+            "session": "owner",
+        })).into_response(),
+        None => Json(json!({"authenticated": false})).into_response(),
+    }
 }
 
 pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !authorized(&state, &headers) {
+    let Some(sess) = session(&state, &headers) else {
         return unauthorized("Sign in to view the dashboard.");
+    };
+    // Per-owner scoped view: only this owner's keys, ledger row, workers,
+    // and activity. No other owner's data is ever included.
+    if let Session::Owner(owner, admin) = &sess {
+        if !admin {
+            return Json(owner_status(&state, &owner.name)).into_response();
+        }
     }
     let mut value = state.core.status();
     if let Some(object) = value.as_object_mut() {
@@ -120,15 +208,108 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
     Json(value).into_response()
 }
 
-pub async fn dashboard_logout() -> Response {
+pub async fn dashboard_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    // Clear the owner session if this was a per-owner login (master sessions
+    // are stateless; the cookie simply expires client-side).
+    if let Some(name) = session_owner_name(&state, &headers) {
+        state.registry.clear_session(&name);
+    }
     let cookie = "relay_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
     (StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
 }
 
+/// Build the full scoped dashboard payload for one owner: their keys +
+/// usage, their ledger/contribution stats (contributed vs withdrawn,
+/// own-server vs other-server split), their workers, and their activity.
+/// Nothing belonging to another owner is included.
+fn owner_status(state: &AppState, name: &str) -> Value {
+    let mut value = state.core.status();
+    let Some(object) = value.as_object_mut() else { return value };
+
+    // Workers: this owner's own machines (always unrestricted) + the full
+    // list of servers they are using (others' machines) stays visible.
+    let workers = object.get("workers").and_then(Value::as_array).cloned().unwrap_or_default();
+    let own_workers: Vec<Value> = workers.iter()
+        .filter(|w| w.get("owner").and_then(Value::as_str) == Some(name))
+        .cloned().collect();
+    let other_workers: Vec<Value> = workers.iter()
+        .filter(|w| w.get("owner").and_then(Value::as_str) != Some(name))
+        .cloned().collect();
+    object.insert("own_workers".to_string(), Value::Array(own_workers));
+    object.insert("other_workers".to_string(), Value::Array(other_workers));
+    object.insert("workers".to_string(), Value::Array(workers));
+
+    // Activity: only requests this owner made (as caller).
+    let activity = object.get("activity").and_then(Value::as_array).cloned().unwrap_or_default();
+    let my_activity: Vec<Value> = activity.iter()
+        .filter(|a| a.get("caller").and_then(Value::as_str) == Some(name))
+        .cloned().collect();
+    object.insert("activity".to_string(), Value::Array(my_activity));
+
+    // Keys: only this owner's keys, with per-key usage.
+    let usage = state.usage.snapshot();
+    let keys: Vec<Value> = state.keys.list().into_iter()
+        .filter(|key| key.owner == name)
+        .map(|key| {
+            let stats = usage.get(&key.key_id);
+            json!({
+                "key_id": key.key_id,
+                "owner": key.owner,
+                "label": key.label,
+                "created_at": key.created_at,
+                "last_used_at": key.last_used_at,
+                "requests": stats.map(|s| s.requests).unwrap_or(0),
+                "prompt_tokens": stats.map(|s| s.prompt_tokens).unwrap_or(0),
+                "completion_tokens": stats.map(|s| s.completion_tokens).unwrap_or(0),
+                "cached_tokens": stats.map(|s| s.cached_tokens).unwrap_or(0),
+                "total_tokens": stats.map(|s| s.total_tokens()).unwrap_or(0),
+            })
+        })
+        .collect();
+    object.insert("keys".to_string(), Value::Array(keys));
+
+    // No owner list, no full ledger, no other-owner data for scoped users.
+    object.insert("owners".to_string(), Value::Array(vec![]));
+    object.insert("ledger".to_string(), Value::Null);
+
+    // My stats: contributed vs withdrawn, own vs other server split.
+    let credits = state.ledger.owner(name);
+    let allowance = state.ledger.surplus_allowance(name);
+    let contributed_30d = state.ledger.contribution_30d(name);
+    let consumed_30d = state.ledger.consumption_30d(name);
+    let own_consumed_30d = state.ledger.own_consumption_30d(name);
+    let other_consumed_30d = state.ledger.other_consumption_30d(name);
+    object.insert("my_stats".to_string(), json!({
+        "owner": name,
+        "credits": credits.as_ref().map(|c| c.credits).unwrap_or(0.0),
+        "locked": credits.as_ref().map(|c| c.locked).unwrap_or(0.0),
+        "spendable": credits.as_ref().map(|c| c.spendable()).unwrap_or(0.0),
+        "jobs_served": credits.as_ref().map(|c| c.jobs).unwrap_or(0),
+        "tokens_generated": credits.as_ref().map(|c| c.completion_tokens).unwrap_or(0),
+        "avg_speed": match credits {
+            Some(c) if c.jobs > 0 => c.speed_weighted / c.completion_tokens.max(1) as f64,
+            _ => 0.0,
+        },
+        "last_job_at": credits.as_ref().map(|c| c.last_job_at).unwrap_or(0.0),
+        "last_contribution_at": credits.as_ref().map(|c| c.last_contribution_at).unwrap_or(0.0),
+        "fresh": state.ledger.is_fresh(name),
+        "surplus_allowance": allowance,
+        "surplus_drawn_today": state.ledger.surplus_drawn_today(name),
+        "contribution_30d": contributed_30d,
+        "consumption_30d": consumed_30d,
+        "own_consumption_30d": own_consumed_30d,
+        "other_consumption_30d": other_consumed_30d,
+        "trial_claimed": state.ledger.trial_claimed(name),
+        "bar_tps": state.ledger.bar(),
+        "network_total_credits": state.ledger.total_credits(),
+    }));
+    value
+}
+
 pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
                           Json(body): Json<Value>) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized("Sign in to manage owners.");
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
     }
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
@@ -141,8 +322,8 @@ pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
 
 pub async fn delete_owner(State(state): State<AppState>, headers: HeaderMap,
                           Path(name): Path<String>) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized("Sign in to manage owners.");
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
     }
     match state.registry.delete(&name) {
         Ok(()) => {
@@ -156,8 +337,8 @@ pub async fn delete_owner(State(state): State<AppState>, headers: HeaderMap,
 
 pub async fn reset_owner_password(State(state): State<AppState>, headers: HeaderMap,
                                   Path(name): Path<String>, Json(body): Json<Value>) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized("Sign in to manage owners.");
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
     }
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
     match state.registry.reset_password(&name, password) {
@@ -168,16 +349,28 @@ pub async fn reset_owner_password(State(state): State<AppState>, headers: Header
 
 pub async fn create_key(State(state): State<AppState>, headers: HeaderMap,
                         Json(body): Json<Value>) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized("Sign in to manage API keys.");
-    }
-    let name = body.get("owner").and_then(Value::as_str).unwrap_or("");
-    if state.registry.get(name).is_none() {
+    // Who may create keys: any signed-in session, but a scoped owner may
+    // only create keys for THEMSELVES (Doug, Dec 16: "I shouldn't be able
+    // to create tokens for somebody else"). Admins may create for anyone.
+    let requested = body.get("owner").and_then(Value::as_str).unwrap_or("");
+    let name = match session(&state, &headers) {
+        Some(Session::Master) => requested.to_string(),
+        Some(Session::Owner(_, true)) => requested.to_string(),
+        Some(Session::Owner(owner, false)) => {
+            if !requested.is_empty() && requested != owner.name {
+                return error_response(RelayError::new(403, "forbidden",
+                    "You can only create API keys for your own account."));
+            }
+            owner.name
+        }
+        None => return unauthorized("Sign in to manage API keys."),
+    };
+    if state.registry.get(&name).is_none() {
         return registry_response(crate::owners::RegistryError::Invalid(
             "no such owner".to_string()));
     }
     let label = body.get("label").and_then(Value::as_str);
-    match state.keys.create(name, label) {
+    match state.keys.create(&name, label) {
         Ok((key, secret)) => {
             let mut value = serde_json::to_value(&key).unwrap_or_else(|_| json!({}));
             if let Some(object) = value.as_object_mut() {
@@ -191,7 +384,16 @@ pub async fn create_key(State(state): State<AppState>, headers: HeaderMap,
 
 pub async fn revoke_key(State(state): State<AppState>, headers: HeaderMap,
                         Path(key_id): Path<String>) -> Response {
-    if !authorized(&state, &headers) {
+    // Scoped owners may only revoke their OWN keys.
+    if let Some(Session::Owner(owner, false)) = session(&state, &headers) {
+        let mine = state.keys.list().iter().any(|key| {
+            key.key_id == key_id && key.owner == owner.name
+        });
+        if !mine {
+            return error_response(RelayError::new(403, "forbidden",
+                "You can only revoke your own API keys."));
+        }
+    } else if !authorized(&state, &headers) {
         return unauthorized("Sign in to manage API keys.");
     }
     match state.keys.revoke(&key_id) {
@@ -204,8 +406,8 @@ pub async fn revoke_key(State(state): State<AppState>, headers: HeaderMap,
 }
 pub async fn toggle_worker_pause(State(state): State<AppState>, headers: HeaderMap,
                                   Path(worker_id): Path<String>) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized("Sign in to manage workers.");
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
     }
     match state.core.toggle_pause(&worker_id) {
         Some(paused) => (StatusCode::OK, Json(json!({"ok": true, "paused": paused}))).into_response(),
@@ -216,8 +418,8 @@ pub async fn toggle_worker_pause(State(state): State<AppState>, headers: HeaderM
 pub async fn reprobe_worker_vision(State(state): State<AppState>, headers: HeaderMap,
                                    Path(worker_id): Path<String>,
                                    Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized("Sign in to manage workers.");
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
     }
     let model = query.get("model").map(String::as_str).unwrap_or("");
     if model.is_empty() {
@@ -231,8 +433,8 @@ pub async fn reprobe_worker_vision(State(state): State<AppState>, headers: Heade
 }
 
 pub async fn rediscover_vision(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized("Sign in to manage workers.");
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
     }
     state.core.rediscover_all_vision();
     (StatusCode::OK, Json(json!({"ok": true}))).into_response()
@@ -240,8 +442,8 @@ pub async fn rediscover_vision(State(state): State<AppState>, headers: HeaderMap
 
 pub async fn set_cooldown(State(state): State<AppState>, headers: HeaderMap,
                           Json(body): Json<Value>) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized("Sign in to change relay settings.");
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
     }
     let minutes = match body.get("minutes").and_then(Value::as_u64) {
         Some(minutes) if minutes <= 1440 => minutes,

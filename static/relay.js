@@ -4,6 +4,10 @@ let sessionEpoch = 0;
 let generation;
 let refreshPending = false;
 let lastStatus = null;
+// Per-user dashboard session (Dec 16): {role: 'admin'|'user', owner: name|null}.
+// null until /api/me resolves after login.
+let mySession = null;
+let loginMode = 'owner';
 
 function setText(id, value) { byId(id).textContent = value; }
 
@@ -26,6 +30,7 @@ function showSignin() {
 
 function loggedOut() {
   sessionEpoch += 1;
+  mySession = null;
   generation?.abort();
   // Stay on the public landing page; the signin view opens only via the Log in buttons.
   byId('console').hidden = true;
@@ -46,6 +51,36 @@ for (const id of ['landing-login', 'hero-login', 'footer-login']) {
     showSignin();
     byId('password')?.focus();
   });
+}
+
+// Sign-in mode toggle: owner account (per-user dashboard) vs the shared
+// master password (admin). Owner mode is the default.
+function setLoginMode(mode) {
+  loginMode = mode;
+  byId('mode-owner').classList.toggle('active', mode === 'owner');
+  byId('mode-master').classList.toggle('active', mode === 'master');
+  byId('owner-name-row').hidden = mode !== 'owner';
+  byId('password').autocomplete = mode === 'owner' ? 'current-password' : 'current-password';
+}
+byId('mode-owner').addEventListener('click', () => setLoginMode('owner'));
+byId('mode-master').addEventListener('click', () => setLoginMode('master'));
+
+// Apply the role to the console chrome: scoped users only ever see their
+// own data (the server already strips everything else out of /api/status).
+function applyRole(role, owner) {
+  mySession = { role, owner };
+  const admin = role === 'admin';
+  byId('nav-mystats').hidden = admin && !owner;
+  byId('mystats').hidden = admin;
+  byId('nav-owners').hidden = !admin;
+  byId('owners').hidden = !admin;
+  byId('nav-ledger').hidden = !admin;
+  byId('ledger').hidden = !admin;
+  // Key owner select: scoped users create keys for themselves only.
+  byId('key-owner').hidden = !admin;
+  byId('identity-line').textContent = owner
+    ? `Signed in as ${owner} — your own stats and capacity`
+    : 'Owner-prioritized capacity and request activity';
 }
 
 function tag(label, style = '') {
@@ -124,6 +159,26 @@ function renderLedger(ledger) {
     });
   if (!rows.length) rows.push(emptyRow('No contributions recorded yet.', 8));
   byId('ledger-rows').replaceChildren(...rows);
+}
+
+function renderMyStats(stats) {
+  if (!stats) return;
+  const count = value => Math.round(Number(value || 0)).toLocaleString();
+  byId('ms-credits').textContent = count(stats.credits);
+  byId('ms-spendable').textContent = count(stats.spendable);
+  byId('ms-locked').textContent = count(stats.locked);
+  byId('ms-jobs').textContent = count(stats.jobs_served);
+  byId('ms-generated').textContent = count(stats.tokens_generated);
+  byId('ms-avg-speed').textContent =
+    stats.avg_speed ? `${stats.avg_speed.toFixed(1)} tok/s` : '—';
+  byId('ms-bar').textContent =
+    stats.bar_tps ? `${stats.bar_tps.toFixed(1)} tok/s` : '—';
+  byId('ms-fresh').textContent = stats.fresh ? 'Active' : 'Expired — contribute to refresh';
+  byId('ms-contributed').textContent = count(stats.contribution_30d);
+  byId('ms-other').textContent = count(stats.other_consumption_30d);
+  byId('ms-own').textContent = count(stats.own_consumption_30d);
+  byId('ms-allowance').textContent = count(stats.surplus_allowance);
+  byId('ms-drawn-today').textContent = count(stats.surplus_drawn_today);
 }
 
 function renderOwners(owners) {
@@ -275,12 +330,51 @@ function openChatWindow(workerId, workerName) {
 
 function render(data) {
   lastStatus = data;
+  // Per-user view: hide admin-only panels for scoped users and render the
+  // My stats block. The server already strips other owners' data, so this
+  // is presentation, not enforcement.
+  if (mySession && mySession.role !== 'admin') {
+    renderMyStats(data.my_stats);
+    // Scoped users see the workers they are USING (all of them) with their
+    // own machines flagged first.
+    const workers = [...(data.own_workers || []), ...(data.other_workers || [])];
+    renderWorkerTable(workers, data);
+    renderKeys(data.keys || [], []);
+    const activityRows = (data.activity || []).map(item => row([
+      time.format(item.timestamp * 1000), item.model, item.preference,
+      item.caller || 'guest', clientChip(item.client, item.cache_key),
+      item.worker || '—',
+      tag(String(item.status), item.status >= 300 ? 'warning' : ''),
+      `${(item.ms || 0).toLocaleString()} ms`,
+    ]));
+    if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 8));
+    byId('activity-rows').replaceChildren(...activityRows);
+    updateModels();
+    return;
+  }
   renderCacheTable(data.workers || []);
   const workers = data.workers || [];
   setText('worker-count', workers.length);
   setText('waiting', data.waiting ?? 0);
   setText('succeeded', data.counts?.succeeded ?? 0);
   setText('preempts', data.counts?.preempts ?? 0);
+  renderWorkerTable(workers, data);
+  renderOwners(data.owners || []);
+  renderKeys(data.keys || [], data.owners || []);
+  renderLedger(data.ledger);
+  const activityRows = (data.activity || []).map(item => row([
+    time.format(item.timestamp * 1000), item.model, item.preference,
+    item.caller || 'guest', clientChip(item.client, item.cache_key),
+    item.worker || '—',
+    tag(String(item.status), item.status >= 300 ? 'warning' : ''),
+    `${(item.ms || 0).toLocaleString()} ms`,
+  ]));
+  if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 8));
+  byId('activity-rows').replaceChildren(...activityRows);
+  updateModels();
+}
+
+function renderWorkerTable(workers, data) {
   const workerRows = workers.map(worker => {
     const suspendedLeft = worker.suspended_remaining_secs || 0;
     const failed = worker.failures || 0;
@@ -366,19 +460,6 @@ function render(data) {
   });
   if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 8));
   byId('worker-rows').replaceChildren(...workerRows);
-  renderOwners(data.owners || []);
-  renderKeys(data.keys || [], data.owners || []);
-  renderLedger(data.ledger);
-  const activityRows = (data.activity || []).map(item => row([
-    time.format(item.timestamp * 1000), item.model, item.preference,
-    item.caller || 'guest', clientChip(item.client, item.cache_key),
-    item.worker || '—',
-    tag(String(item.status), item.status >= 300 ? 'warning' : ''),
-    `${(item.ms || 0).toLocaleString()} ms`,
-  ]));
-  if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 8));
-  byId('activity-rows').replaceChildren(...activityRows);
-  updateModels();
 }
 
 async function refresh() {
@@ -389,6 +470,14 @@ async function refresh() {
     const response = await api('/api/status', { signal: AbortSignal.timeout(5000) });
     const data = await response.json();
     if (epoch !== sessionEpoch) return;
+    // First paint with an existing session cookie: resolve identity/role so
+    // scoped users never see admin panels flash before the first render.
+    if (!mySession) {
+      try {
+        const me = await (await fetch('/api/me', { signal: AbortSignal.timeout(5000) })).json();
+        if (me.authenticated) applyRole(me.role, me.owner);
+      } catch { /* role resolves next poll */ }
+    }
     render(data);
     byId('landing').hidden = true;
     byId('console').hidden = false;
@@ -438,9 +527,25 @@ byId('login').addEventListener('submit', async event => {
   button.disabled = true;
   setText('login-error', '');
   try {
-    await api('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: byId('password').value }), signal: AbortSignal.timeout(5000) });
+    if (loginMode === 'owner') {
+      const name = byId('owner-login-name').value.trim();
+      if (!name) { setText('login-error', 'Enter your owner name.'); return; }
+      await api('/api/login-owner', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, password: byId('password').value }),
+        signal: AbortSignal.timeout(5000) });
+    } else {
+      await api('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: byId('password').value }),
+        signal: AbortSignal.timeout(5000) });
+    }
     byId('password').value = '';
+    // Resolve identity/role before the first paint so the console never
+    // flashes admin panels at a scoped user.
+    try {
+      const me = await (await fetch('/api/me')).json();
+      if (me.authenticated) applyRole(me.role, me.owner);
+    } catch { /* identity resolves on first status poll */ }
     await refresh();
   } catch (error) {
     setText('login-error', error.message);
@@ -472,9 +577,13 @@ byId('key-form').addEventListener('submit', async event => {
   event.preventDefault();
   setText('key-feedback', '');
   try {
+    // Scoped users: no owner field (the server creates the key for them).
+    // Admins: pick the owner from the select.
+    const payload = { label: byId('key-label').value };
+    if (mySession && mySession.role === 'admin') payload.owner = byId('key-owner').value;
     const response = await api('/api/keys', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ owner: byId('key-owner').value, label: byId('key-label').value }),
+      body: JSON.stringify(payload),
     });
     const data = await response.json();
     setText('key-secret-value', data.secret || '');
