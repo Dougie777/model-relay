@@ -32,8 +32,18 @@ pub const WINDOW_DAYS: usize = 30;
 /// Surplus freshness window: withdrawal rights expire this long after an
 /// owner's last contribution (Doug, Dec 15: 3 days). Tune via env.
 pub const SURPLUS_FRESHNESS_SECS_DEFAULT: f64 = 259200.0;
+/// Demand cap: surplus allowance may reach this fraction of the owner's
+/// 30-day average daily consumption ( Doug's dual-bound, spec v1).
+pub const SURPLUS_DEMAND_PCT_DEFAULT: f64 = 0.25;
+/// Supply cap: surplus allowance may reach this fraction of the owner's
+/// 30-day contribution, spread per day (Doug's dual-bound, spec v1).
+pub const SURPLUS_SUPPLY_PCT_DEFAULT: f64 = 0.50;
 /// Daily buckets kept on disk (window + margin).
 const KEEP_DAYS: usize = 60;
+
+fn entry_key_of(owner: &str) -> String {
+    owner.to_string()
+}
 
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
@@ -75,6 +85,15 @@ pub struct OwnerCredits {
     pub last_contribution_at: f64,
 }
 
+/// Surplus eligibility verdict for one owner (request-path gate).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct SurplusVerdict {
+    /// True when the owner contributed within the freshness window.
+    pub fresh: bool,
+    /// Dual-bound allowance in tokens (0.0 when not earned yet).
+    pub allowance: f64,
+}
+
 /// Per-owner daily contribution bucket (tokens generated that day).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct OwnerDayBucket {
@@ -109,6 +128,10 @@ struct LedgerData {
     /// allowance (dual-bound cap). Kept aligned with `days` trimming.
     #[serde(default)]
     owner_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
+    /// Per-owner daily consumption buckets: owner -> day -> completion tokens
+    /// consumed (demand side of the dual-bound allowance).
+    #[serde(default)]
+    consumption_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
 }
 
 #[derive(Default)]
@@ -121,6 +144,8 @@ pub struct LedgerStore {
     path: PathBuf,
     reserve_ratio: f64,
     freshness_secs: f64,
+    demand_pct: f64,
+    supply_pct: f64,
     inner: Mutex<Inner>,
 }
 
@@ -137,10 +162,22 @@ impl LedgerStore {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| *v > 0.0)
             .unwrap_or(SURPLUS_FRESHNESS_SECS_DEFAULT);
+        let demand_pct = std::env::var("RELAY_SURPLUS_DEMAND_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(SURPLUS_DEMAND_PCT_DEFAULT);
+        let supply_pct = std::env::var("RELAY_SURPLUS_SUPPLY_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(SURPLUS_SUPPLY_PCT_DEFAULT);
         let store = Self {
             path: path.clone(),
             reserve_ratio,
             freshness_secs,
+            demand_pct,
+            supply_pct,
             inner: Mutex::new(Inner::default()),
         };
         if path.exists() {
@@ -316,6 +353,66 @@ impl LedgerStore {
     /// on this axis). Never-contributed owners are not fresh.
     pub fn is_fresh(&self, owner: &str) -> bool {
         self.since_last_contribution(owner) <= self.freshness_secs
+    }
+
+    /// Record one completion's consumption for the demand side of the
+    /// dual-bound allowance. Called from the request path once a chat
+    /// response finishes successfully (completion tokens only).
+    pub fn record_consumption(&self, owner: &str, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        let mut inner = self.lock();
+        let bucket = inner.data.consumption_days
+            .entry(entry_key_of(owner))
+            .or_default()
+            .entry(day_key(now()))
+            .or_default();
+        bucket.tokens = bucket.tokens.saturating_add(tokens);
+        inner.dirty = true;
+        let _ = self.save(&inner);
+    }
+
+    /// Completion tokens the owner consumed over the trailing 30-day window
+    /// (demand side of the dual-bound allowance).
+    pub fn consumption_30d(&self, owner: &str) -> u64 {
+        let inner = self.lock();
+        let Some(days) = inner.data.consumption_days.get(owner) else {
+            return 0;
+        };
+        let cutoff = Self::cutoff_day();
+        days.iter()
+            .filter(|(day, _)| day.as_str() >= cutoff.as_str())
+            .map(|(_, b)| b.tokens)
+            .sum()
+    }
+
+    /// Surplus allowance for an owner, in completion tokens per request-day:
+    ///
+    /// ```text
+    ///     allowance = min(
+    ///         DEMAND_PCT * avg_daily_consumption(30d),
+    ///         SUPPLY_PCT * tokens_contributed(30d) / 30
+    ///     )
+    /// ```
+    ///
+    /// The dual bound (Doug's spec): demand alone lets a former heavy user
+    /// extract off stale history; supply alone ignores how much they actually
+    /// need. Both axes cap it. Returns 0.0 when either axis is empty — a new
+    /// owner must earn contribution first (correct per spec).
+    pub fn surplus_allowance(&self, owner: &str) -> f64 {
+        let demand_cap = self.demand_pct
+            * self.consumption_30d(owner) as f64 / WINDOW_DAYS as f64;
+        let supply_cap = self.supply_pct
+            * self.contribution_30d(owner) as f64 / WINDOW_DAYS as f64;
+        demand_cap.min(supply_cap)
+    }
+
+    /// Full surplus eligibility verdict for the request path.
+    pub fn surplus_eligibility(&self, owner: &str) -> SurplusVerdict {
+        let fresh = self.is_fresh(owner);
+        let allowance = self.surplus_allowance(owner);
+        SurplusVerdict { fresh, allowance }
     }
 
     /// Sum tokens over the trailing WINDOW_DAYS of a per-owner day map.
@@ -549,5 +646,75 @@ mod tests {
         assert_eq!(store.contribution_30d("alice"), 700);
         assert!(store.is_fresh("alice"));
         let _ = fs::remove_file(&path);
+    }
+    #[test]
+    fn consumption_sums_per_owner() {
+        let store = temp_store("consume");
+        store.record_consumption("alice", 1000);
+        store.record_consumption("alice", 500);
+        store.record_consumption("bob", 200);
+        assert_eq!(store.consumption_30d("alice"), 1500);
+        assert_eq!(store.consumption_30d("bob"), 200);
+        assert_eq!(store.consumption_30d("nobody"), 0);
+    }
+
+    #[test]
+    fn zero_tokens_consumption_is_noop() {
+        let store = temp_store("consume0");
+        store.record_consumption("alice", 0);
+        assert_eq!(store.consumption_30d("alice"), 0);
+    }
+
+    #[test]
+    fn dual_bound_allowance_takes_the_min() {
+        let store = temp_store("dual");
+        // Demand side: 3000 tokens consumed / 30 days = 100/day avg.
+        // Supply side: 600 tokens contributed / 30 = 20/day avg.
+        // demand_cap = 0.25 * 100 = 25; supply_cap = 0.50 * 20 = 10 -> min 10.
+        store.record_consumption("alice", 3000);
+        store.record_job("alice", 600, 12.0, 50.0);
+        let allowance = store.surplus_allowance("alice");
+        assert!((allowance - 10.0).abs() < 0.01, "allowance={allowance}");
+    }
+
+    #[test]
+    fn dual_bound_supply_caps_stale_demand() {
+        let store = temp_store("stale");
+        // Heavy past consumption, no current contribution: supply cap = 0.
+        store.record_consumption("ghost", 100_000);
+        let allowance = store.surplus_allowance("ghost");
+        assert!(allowance.abs() < 0.01, "allowance={allowance}");
+        assert!(!store.surplus_eligibility("ghost").fresh);
+    }
+
+    #[test]
+    fn new_owner_has_zero_allowance() {
+        let store = temp_store("newbie");
+        let verdict = store.surplus_eligibility("brand-new");
+        assert!(verdict.allowance.abs() < 0.01);
+        assert!(!verdict.fresh);
+    }
+
+    #[test]
+    fn pure_contributor_without_consumption_has_zero_allowance() {
+        // Dual bound: demand cap is 0 when the owner never consumed, so the
+        // allowance is 0 even with contribution history. This is the spec's
+        // "new owner must earn first" behavior — documented, not a bug.
+        let store = temp_store("earner");
+        store.record_job("contributor", 1000, 20.0, 50.0);
+        assert!(store.is_fresh("contributor"));
+        assert!(store.surplus_allowance("contributor").abs() < 0.01);
+    }
+
+    #[test]
+    fn contributing_both_sides_unlocks_allowance() {
+        let store = temp_store("both");
+        // Consumption + contribution both present: dual-bound min is > 0.
+        store.record_consumption("alice", 3000);
+        store.record_job("alice", 600, 12.0, 50.0);
+        assert!(store.is_fresh("alice"));
+        assert!(store.surplus_allowance("alice") > 0.0);
+        let verdict = store.surplus_eligibility("alice");
+        assert!(verdict.fresh && verdict.allowance > 0.0);
     }
 }
