@@ -295,6 +295,19 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
                 return error_response(RelayError::new(503, "surplus_unavailable",
                     "The network is busy right now; surplus access is paused until                      idle capacity returns. Try again later."));
             }
+            // Record the draw against the owner's daily cap and the network
+            // solvency invariant. v1 bounds the draw by the allowance (there
+            // is no spend deduction yet); a breach refuses the request.
+            let draw = verdict.allowance.ceil() as u64;
+            if let Err(code) = state.ledger.surplus_draw(caller, draw) {
+                let (status, message) = match code {
+                    "surplus_daily_cap" => (429,
+                        "Daily surplus limit reached. It resets tomorrow; earn                          credits for unrestricted access."),
+                    _ => (503,
+                        "Surplus capacity is momentarily exhausted. Try again later."),
+                };
+                return error_response(RelayError::new(status, code, message));
+            }
         }
     }
     let (session, rx) = Session::with_pin(

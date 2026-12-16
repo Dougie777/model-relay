@@ -41,6 +41,12 @@ pub const SURPLUS_SUPPLY_PCT_DEFAULT: f64 = 0.50;
 /// Utilization gate: surplus draws only while busy slots stay below this
 /// fraction of connected capacity (and the queue is empty).
 pub const SURPLUS_UTIL_THRESHOLD_DEFAULT: f64 = 0.50;
+/// Per-owner token-rate cap on surplus draws (tok/s). Doug's build plan
+/// default; tune via RELAY_MAX_SURPLUS_TPS.
+pub const MAX_SURPLUS_TPS_DEFAULT: f64 = 50.0;
+/// Per-owner daily surplus token cap. Doug's build plan default; tune via
+/// RELAY_MAX_SURPLUS_DAILY.
+pub const MAX_SURPLUS_DAILY_DEFAULT: f64 = 50_000.0;
 /// Daily buckets kept on disk (window + margin).
 const KEEP_DAYS: usize = 60;
 
@@ -135,12 +141,23 @@ struct LedgerData {
     /// consumed (demand side of the dual-bound allowance).
     #[serde(default)]
     consumption_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
+    /// Network solvency counters (spec v1 invariant): surplus tokens drawn
+    /// must never exceed surplus tokens actually generated. Both accumulate
+    /// over the trailing window; a draw that would breach is refused.
+    #[serde(default)]
+    surplus_drawn: f64,
+    #[serde(default)]
+    surplus_generated: f64,
 }
 
 #[derive(Default)]
 struct Inner {
     data: LedgerData,
     dirty: bool,
+    /// Per-owner surplus tokens drawn today (rate-limit + daily-cap window).
+    surplus_today: HashMap<String, f64>,
+    /// UTC day the surplus_today counters belong to (resets on day change).
+    surplus_day: String,
 }
 
 pub struct LedgerStore {
@@ -150,6 +167,8 @@ pub struct LedgerStore {
     demand_pct: f64,
     supply_pct: f64,
     util_threshold: f64,
+    max_surplus_tps: f64,
+    max_surplus_daily: f64,
     inner: Mutex<Inner>,
 }
 
@@ -181,6 +200,16 @@ impl LedgerStore {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| (0.0..=1.0).contains(v))
             .unwrap_or(SURPLUS_UTIL_THRESHOLD_DEFAULT);
+        let max_surplus_tps = std::env::var("RELAY_MAX_SURPLUS_TPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(MAX_SURPLUS_TPS_DEFAULT);
+        let max_surplus_daily = std::env::var("RELAY_MAX_SURPLUS_DAILY")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(MAX_SURPLUS_DAILY_DEFAULT);
         let store = Self {
             path: path.clone(),
             reserve_ratio,
@@ -188,12 +217,14 @@ impl LedgerStore {
             demand_pct,
             supply_pct,
             util_threshold,
+            max_surplus_tps,
+            max_surplus_daily,
             inner: Mutex::new(Inner::default()),
         };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
             let data: LedgerData = serde_json::from_str(&text)?;
-            *store.lock() = Inner { data, dirty: false };
+            *store.lock() = Inner { data, dirty: false, ..Inner::default() };
         }
         Ok(store)
     }
@@ -274,6 +305,9 @@ impl LedgerStore {
         entry.last_job_at = stamp;
         // Contribution clock + per-owner daily bucket (surplus allowance).
         entry.last_contribution_at = stamp;
+        // Solvency invariant: every contributed token is surplus capacity
+        // the network can lawfully draw against.
+        inner.data.surplus_generated += tokens as f64;
         let bucket = inner.data.owner_days
             .entry(entry_key)
             .or_default()
@@ -332,6 +366,20 @@ impl LedgerStore {
     /// draws are refused).
     pub fn surplus_util_threshold(&self) -> f64 {
         self.util_threshold
+    }
+
+    /// Per-owner token-rate cap on surplus draws (tok/s). v1 enforces the
+    /// daily cap at the gate; this rate is exposed for the dashboard and
+    /// future per-request enforcement (the relay does not measure generation
+    /// time at the gate point, so a live tok/s check would need worker
+    /// feedback — deferred to v2).
+    pub fn max_surplus_tps(&self) -> f64 {
+        self.max_surplus_tps
+    }
+
+    /// Per-owner daily surplus token cap.
+    pub fn max_surplus_daily(&self) -> f64 {
+        self.max_surplus_daily
     }
 
     /// Tokens this owner's machines generated over the trailing 30-day
@@ -422,6 +470,49 @@ impl LedgerStore {
         let supply_cap = self.supply_pct
             * self.contribution_30d(owner) as f64 / WINDOW_DAYS as f64;
         demand_cap.min(supply_cap)
+    }
+
+    /// Attempt a surplus draw of `tokens` for `owner`. Enforces the per-owner
+    /// daily cap and the network solvency invariant (drawn <= generated).
+    /// Returns Ok(()) and records the draw, or Err with a distinct reason
+    /// code for the request path.
+    pub fn surplus_draw(&self, owner: &str, tokens: u64) -> Result<(), &'static str> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let mut inner = self.lock();
+        let today = day_key(now());
+        if inner.surplus_day != today {
+            inner.surplus_today.clear();
+            inner.surplus_day = today.clone();
+        }
+        let drawn_today = inner.surplus_today.get(owner).copied().unwrap_or(0.0);
+        if drawn_today + tokens as f64 > self.max_surplus_daily {
+            return Err("surplus_daily_cap");
+        }
+        if inner.data.surplus_drawn + tokens as f64 > inner.data.surplus_generated {
+            return Err("surplus_unavailable");
+        }
+        *inner.surplus_today.entry(owner.to_string()).or_default() += tokens as f64;
+        inner.data.surplus_drawn += tokens as f64;
+        inner.dirty = true;
+        let _ = self.save(&inner);
+        Ok(())
+    }
+
+    /// Surplus tokens this owner has drawn today (rate/daily-cap display).
+    pub fn surplus_drawn_today(&self, owner: &str) -> f64 {
+        let inner = self.lock();
+        if inner.surplus_day != day_key(now()) {
+            return 0.0;
+        }
+        inner.surplus_today.get(owner).copied().unwrap_or(0.0)
+    }
+
+    /// Network solvency snapshot: (drawn, generated) over the ledger window.
+    pub fn solvency(&self) -> (f64, f64) {
+        let inner = self.lock();
+        (inner.data.surplus_drawn, inner.data.surplus_generated)
     }
 
     /// Test/admin helper: credit an owner directly (bypasses the speed math).
@@ -746,4 +837,38 @@ mod tests {
         let verdict = store.surplus_eligibility("alice");
         assert!(verdict.fresh && verdict.allowance > 0.0);
     }
+    #[test]
+    fn surplus_draw_records_and_caps_daily() {
+        let store = temp_store("draw");
+        // Seed generated capacity via contribution (also the solvency backing).
+        store.record_job("alice", 60_000, 1200.0, 50.0);
+        assert!(store.surplus_draw("alice", 400).is_ok());
+        assert!((store.surplus_drawn_today("alice") - 400.0).abs() < 0.01);
+        // Draw up to the daily cap (50000 default): 49600 more is fine.
+        assert!(store.surplus_draw("alice", 49_600).is_ok());
+        // One more token breaches the daily cap.
+        assert_eq!(store.surplus_draw("alice", 1), Err("surplus_daily_cap"));
+        let (drawn, generated) = store.solvency();
+        assert!((drawn - 50_000.0).abs() < 0.01);
+        assert!((generated - 60_000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn solvency_invariant_refers_unbacked_draws() {
+        let store = temp_store("solvency");
+        // No contribution: generated = 0, any draw breaches the invariant.
+        assert_eq!(store.surplus_draw("ghost", 10), Err("surplus_unavailable"));
+        // After contributing 100 tokens, draws up to 100 are backed.
+        store.record_job("alice", 100, 2.0, 50.0);
+        assert!(store.surplus_draw("alice", 100).is_ok());
+        assert_eq!(store.surplus_draw("alice", 1), Err("surplus_unavailable"));
+    }
+
+    #[test]
+    fn zero_token_draw_is_noop() {
+        let store = temp_store("draw0");
+        assert!(store.surplus_draw("alice", 0).is_ok());
+        assert_eq!(store.surplus_drawn_today("alice"), 0.0);
+    }
 }
+
