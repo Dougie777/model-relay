@@ -154,7 +154,7 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 .login-modes .mode{flex:1;padding:8px 10px;border:1px solid var(--line);border-radius:7px;
   background:transparent;color:inherit;font-size:13px;cursor:pointer}
 .login-modes .mode.active{background:var(--pale);border-color:var(--green);color:var(--green);font-weight:620}
-#owner-name-row{margin-bottom:12px}
-#owner-name-row label{display:block;font-size:13px;margin-bottom:5px}
-#owner-name-row input{width:100%;box-sizing:border-box}
+#login-email-row{margin-bottom:12px}
+#login-email-row label{display:block;font-size:13px;margin-bottom:5px}
+#login-email-row input{width:100%;box-sizing:border-box}
 .my-stats-note{margin:4px 19px 15px;font-size:13px;color:var(--muted,inherit);line-height:1.5}

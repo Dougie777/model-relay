@@ -69,13 +69,26 @@ async fn main() -> Result<()> {
         .map(|name| name.trim().to_lowercase())
         .filter(|name| !name.is_empty())
         .collect();
+    let public_url = std::env::var("RELAY_PUBLIC_URL")
+        .unwrap_or_else(|_| "https://openmytoken.com".to_string());
+    let mail = match relay::mail::Mailer::from_env() {
+        Some(mailer) => {
+            tracing::info!("transactional mail enabled (verification + reset emails)");
+            Some(mailer)
+        }
+        None => {
+            tracing::warn!("RELAY_SMTP_USER/RELAY_SMTP_PASSWORD not set — verification and reset emails are DISABLED");
+            None
+        }
+    };
     let state = AppState::new(
         core,
         registry,
         keys,
         usage,
         ledger,
-        Config { dashboard_password, api_token, admin_owners },
+        Config { dashboard_password, api_token, admin_owners, public_url },
+        mail,
     );
 
     let listener = tokio::net::TcpListener::bind(&bind).await

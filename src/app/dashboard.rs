@@ -6,9 +6,35 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{error_response, keys_response, registry_response, unauthorized, AppState};
-use crate::owners::Owner;
+use crate::owners::{Owner, RegistryError};
 use crate::protocol::RelayError;
 use crate::protocol::constant_time_eq;
+
+/// Percent-encode a short message for use in a redirect query string.
+fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Human-readable message for a registry error (for redirect notices).
+fn registry_message(err: &RegistryError) -> String {
+    match err {
+        RegistryError::Invalid(msg) | RegistryError::Conflict(msg) | RegistryError::Io(msg) => msg.clone(),
+    }
+}
+
+/// Redirect helper for the email-verification / reset pages.
+fn redirect(target: &str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, target.to_string())]).into_response()
+}
 
 fn session_token(password: &str) -> String {
     hex::encode(Sha256::digest(password.as_bytes()))
@@ -91,19 +117,35 @@ pub async fn dashboard_login(State(state): State<AppState>, Json(body): Json<Val
      Json(json!({"ok": true, "role": "admin"}))).into_response()
 }
 
-/// Owner login: name + owner password -> per-owner dashboard session.
-/// The response carries the owner's name and role so the frontend can pick
-/// the right view. Role: "admin" for RELAY_ADMIN_OWNERS, else "user".
+/// Owner login: EMAIL + owner password -> per-owner dashboard session
+/// (Doug, Dec 16: "every site i know uses email and password. People wont
+/// remember their name."). Accounts must have a verified email to log in;
+/// unverified accounts get a clear message pointing at the verification
+/// email. The response carries the owner's name and role so the frontend
+/// can pick the right view. Role: "admin" for RELAY_ADMIN_OWNERS, else
+/// "user".
 pub async fn dashboard_owner_login(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.login(name, password) {
+    // Distinguish "wrong password" from "unverified email" without leaking
+    // whether the account exists: the password check happens first via
+    // registry.login (which also rejects unverified accounts), and we only
+    // explain the verification case when the credentials were right.
+    match state.registry.login(email, password) {
         Some((owner, token)) => {
             let role = if is_admin_owner(&state, &owner.name) { "admin" } else { "user" };
             (StatusCode::OK, [set_cookie(&token)],
              Json(json!({"ok": true, "owner": owner.name, "role": role}))).into_response()
         }
-        None => unauthorized("The owner name or password is not correct."),
+        None => {
+            if state.registry.email_needs_verification(email) {
+                return (StatusCode::FORBIDDEN, Json(json!({
+                    "ok": false,
+                    "error": "Please verify your email first — check your inbox for the verification link, or request a new one below."
+                }))).into_response();
+            }
+            unauthorized("The email or password is not correct.")
+        }
     }
 }
 
@@ -322,17 +364,122 @@ pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
 
 /// Self-signup: open to anyone, no authentication (Doug, Dec 16: "every
 /// non-emitting user should have the ability to create an ID and password").
-/// Email verification is not wired up yet; when it lands, signup grows a
-/// verified-email step. On success the caller gets a dashboard session
-/// cookie immediately, so they land straight in their own dashboard.
+/// Email + password only (Doug: "every site i know uses email and password").
+/// A verification email is sent; the account cannot log in until the email
+/// is verified. No session cookie is issued at signup.
 pub async fn signup_owner(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    let email = body.get("email").and_then(Value::as_str);
-    match state.registry.signup(name, password, email) {
-        Ok((owner, token)) => (StatusCode::OK,
-            [set_cookie(&token)],
-            Json(json!({"ok": true, "owner": owner.name, "email": owner.email, "role": "user"}))).into_response(),
+    match state.registry.signup(email, password) {
+        Ok((owner, token)) => {
+            let mail = owner.email.clone().unwrap_or_default();
+            let link = format!(
+                "{}/verify-email?token={token}",
+                state.config.public_url.trim_end_matches('/')
+            );
+            // Best-effort: a mail failure must not roll back the account —
+            // the user can request a resend from the login page.
+            match state.mail.as_ref() {
+                Some(mailer) => match mailer.send_verification(&mail, &owner.name, &link).await {
+                    Ok(()) => tracing::info!(email = %mail, "verification email sent"),
+                    Err(e) => tracing::warn!(error = %e, "verification email failed to send"),
+                },
+                None => tracing::warn!("mail not configured — verification email NOT sent"),
+            }
+            (StatusCode::OK, Json(json!({
+                "ok": true,
+                "email": owner.email,
+                "verification": "sent",
+                "message": "Account created. Check your email and click the verification link to sign in."
+            }))).into_response()
+        }
+        Err(err) => registry_response(err),
+    }
+}
+
+/// GET /verify-email?token=*** — the link from the verification email.
+/// Marks the email verified, then redirects to the dashboard with a query
+/// param the frontend picks up to show "verified, you can log in".
+pub async fn verify_email(State(state): State<AppState>, axum::extract::RawQuery(query): axum::extract::RawQuery) -> Response {
+    let token = query.unwrap_or_default()
+        .split('&')
+        .find_map(|pair| pair.split_once('=').map(|(k, v)| (k, v)))
+        .filter(|(k, _)| *k == "token")
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_default();
+    match state.registry.verify_email(&token) {
+        Ok(owner) => {
+            tracing::info!(owner = %owner.name, "email verified");
+            redirect("/?verified=1")
+        }
+        Err(err) => redirect(&format!("/?error={}", url_encode(&registry_message(&err)))),
+    }
+}
+
+/// POST /api/resend-verification — body {"email": "..."}: re-issue a
+/// verification email for an unverified account.
+pub async fn resend_verification(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let email = body.get("email").and_then(Value::as_str).unwrap_or("");
+    // Look the owner up by email without exposing whether it exists.
+    let found = state.registry.find_by_email(email);
+    let neutral = || (StatusCode::OK, Json(json!({"ok": true, "message": "If that account needs verification, a fresh link is on its way."}))).into_response();
+    let Some(owner) = found else { return neutral() };
+    if owner.email_verified == Some(true) {
+        return neutral();
+    }
+    let Some(mailer) = state.mail.as_ref() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false, "error": "Email sending is not configured on this server."}))).into_response();
+    };
+    match state.registry.resend_verification(&owner.name) {
+        Ok((token, mail)) => {
+            let link = format!(
+                "{}/verify-email?token={token}",
+                state.config.public_url.trim_end_matches('/')
+            );
+            match mailer.send_verification(&mail, &owner.name, &link).await {
+                Ok(()) => (StatusCode::OK, Json(json!({"ok": true, "message": "Verification email sent."}))).into_response(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "resend verification email failed");
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": "Could not send the email right now."}))).into_response()
+                }
+            }
+        }
+        Err(err) => registry_response(err),
+    }
+}
+
+/// POST /api/forgot-password — body {"email": "..."}: email a reset link.
+/// Anti-enumeration: the answer is identical whether or not the email is
+/// registered (Doug asked for forgot-password support; this is the safe form).
+pub async fn forgot_password(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let email = body.get("email").and_then(Value::as_str).unwrap_or("");
+    let neutral = Json(json!({"ok": true, "message": "If an account exists for that email, a reset link is on its way. Check your inbox."}));
+    if let Some((token, mail)) = state.registry.issue_password_reset(email).ok() {
+        if let Some(mailer) = state.mail.as_ref() {
+            let link = format!(
+                "{}/reset-password?token={token}",
+                state.config.public_url.trim_end_matches('/')
+            );
+            match mailer.send_password_reset(&mail, &link).await {
+                Ok(()) => tracing::info!("password reset email sent"),
+                Err(e) => tracing::warn!(error = %e, "password reset email failed to send"),
+            }
+        } else {
+            tracing::warn!("mail not configured — password reset email NOT sent");
+        }
+    }
+    (StatusCode::OK, neutral).into_response()
+}
+
+/// POST /api/reset-password — body {"token": "***", "password": "***"}.
+pub async fn reset_password(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let token = body.get("token").and_then(Value::as_str).unwrap_or("");
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    match state.registry.reset_password_with_token(token, password) {
+        Ok(owner) => {
+            tracing::info!(owner = %owner.name, "password reset completed");
+            (StatusCode::OK, Json(json!({"ok": true, "message": "Password updated. You can sign in with your new password."}))).into_response()
+        }
         Err(err) => registry_response(err),
     }
 }

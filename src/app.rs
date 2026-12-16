@@ -12,6 +12,7 @@ use axum::routing::{delete, get, post};
 use axum::Router;
 
 use crate::keys::{KeyRegistry, KeysError};
+use crate::mail::Mailer;
 use crate::owners::{Owner, Registry, RegistryError};
 use crate::protocol::{constant_time_eq, RelayError};
 use crate::scheduling::RelayCore;
@@ -25,6 +26,7 @@ pub use api::{chat_completions, list_models, healthz};
 pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_owner,
                     reset_owner_password, dashboard_login, dashboard_owner_login,
                     signup_owner, dashboard_me, create_key, revoke_key,
+                    verify_email, resend_verification, forgot_password, reset_password,
                     toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision};
 pub use worker::worker_upgrade;
 
@@ -40,6 +42,8 @@ pub struct Config {
     /// Owner names with full admin visibility (RELAY_ADMIN_OWNERS,
     /// comma-separated). Everyone else logs into a scoped per-user view.
     pub admin_owners: Vec<String>,
+    /// Public base URL used in emailed links (RELAY_PUBLIC_URL).
+    pub public_url: String,
 }
 
 #[derive(Clone)]
@@ -50,13 +54,17 @@ pub struct AppState {
     pub usage: Arc<UsageStore>,
     pub ledger: Arc<crate::ledger::LedgerStore>,
     pub config: Arc<Config>,
+    /// Transactional mailer (verification + reset emails). None when SMTP
+    /// credentials are not configured; handlers degrade gracefully.
+    pub mail: Option<Arc<Mailer>>,
 }
 
 impl AppState {
     pub fn new(core: Arc<RelayCore>, registry: Arc<Registry>, keys: Arc<KeyRegistry>,
                usage: Arc<UsageStore>, ledger: Arc<crate::ledger::LedgerStore>,
-               config: Config) -> Self {
-        Self { core, registry, keys, usage, ledger, config: Arc::new(config) }
+               config: Config, mail: Option<Mailer>) -> Self {
+        Self { core, registry, keys, usage, ledger, config: Arc::new(config),
+               mail: mail.map(Arc::new) }
     }
 }
 
@@ -200,6 +208,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/me", get(dashboard_me))
         .route("/api/owners", post(create_owner))
         .route("/api/signup", post(signup_owner))
+        .route("/verify-email", get(verify_email))
+        .route("/reset-password", get(reset_password_page))
+        .route("/api/resend-verification", post(resend_verification))
+        .route("/api/forgot-password", post(forgot_password))
+        .route("/api/reset-password", post(reset_password))
         .route("/api/owners/{name}", delete(delete_owner))
         .route("/api/owners/{name}/password", post(reset_owner_password))
         .route("/api/keys", post(create_key))
@@ -213,6 +226,7 @@ pub fn build_router(state: AppState) -> Router {
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const CHAT_HTML: &str = include_str!("../static/chat.html");
+const RESET_HTML: &str = include_str!("../static/reset.html");
 const RELAY_CSS: &str = include_str!("../static/relay.css");
 const RELAY_JS: &str = include_str!("../static/relay.js");
 
@@ -224,6 +238,12 @@ fn asset(body: &'static str, content_type: &'static str) -> Response {
 
 async fn index_page() -> Response {
     asset(INDEX_HTML, "text/html; charset=utf-8")
+}
+
+/// The password-reset page: opened from the reset link in the email
+/// (POST /api/reset-password does the actual work).
+async fn reset_password_page() -> Response {
+    asset(RESET_HTML, "text/html; charset=utf-8")
 }
 
 /// Standalone chat window (one per worker, opened from the dashboard via

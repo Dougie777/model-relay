@@ -2,6 +2,7 @@ pub mod app;
 pub mod images;
 pub mod keys;
 pub mod ledger;
+pub mod mail;
 pub mod owners;
 pub mod protocol;
 pub mod routing;

@@ -84,13 +84,9 @@
           <button type="button" id="mode-signup" class="mode">Create account</button>
           <button type="button" id="mode-master" class="mode">Master password</button>
         </div>
-        <div id="owner-name-row">
-          <label for="owner-login-name" id="owner-name-label">Owner name</label>
-          <input id="owner-login-name" type="text" autocomplete="username" placeholder="your owner name">
-        </div>
-        <div id="signup-email-row" hidden>
-          <label for="signup-email">Email <span class="hint">(for password reset later — not verified yet)</span></label>
-          <input id="signup-email" type="email" autocomplete="email" placeholder="you@example.com">
+        <div id="login-email-row">
+          <label for="login-email" id="login-email-label">Email</label>
+          <input id="login-email" type="email" autocomplete="email" placeholder="you@example.com" required>
         </div>
         <label for="password" id="password-label">Password</label>
         <input id="password" type="password" autocomplete="current-password" required>
@@ -100,6 +96,9 @@
         </div>
         <button class="primary" type="submit" id="login-submit">Sign in</button>
         <p class="feedback" id="login-error" role="status"></p>
+        <p class="signin-docs" id="forgot-row">
+          <a href="#" id="forgot-link">Forgot password?</a>
+        </p>
       </form>
       <p class="signin-docs">
         <a href="https://github.com/Dougie777/model-relay" target="_blank" rel="noopener">Source &amp; docs on GitHub (fork)</a> ·

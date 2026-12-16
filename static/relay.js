@@ -53,23 +53,22 @@ for (const id of ['landing-login', 'hero-login', 'footer-login']) {
   });
 }
 
-// Sign-in modes: sign in (name + password), create account (self-signup),
-// or the shared master password (admin). Owner mode is the default.
+// Sign-in modes: sign in (EMAIL + password — Doug, Dec 16: "every site i
+// know uses email and password"), create account (self-signup), or the
+// shared master password (admin). Owner mode is the default.
 function setLoginMode(mode) {
   loginMode = mode;
   byId('mode-owner').classList.toggle('active', mode === 'owner');
   byId('mode-signup').classList.toggle('active', mode === 'signup');
   byId('mode-master').classList.toggle('active', mode === 'master');
-  byId('owner-name-row').hidden = mode === 'master';
-  byId('signup-email-row').hidden = mode !== 'signup';
+  // Login and signup both key off email; the master tab uses only a password.
+  byId('login-email-row').hidden = mode === 'master';
   byId('signup-confirm-row').hidden = mode !== 'signup';
-  byId('owner-name-label').textContent = mode === 'signup' ? 'Choose an owner name' : 'Owner name';
-  byId('owner-login-name').placeholder = mode === 'signup'
-    ? 'lowercase letters, digits, dot, dash or underscore' : 'your owner name';
-  byId('owner-login-name').autocomplete = mode === 'signup' ? 'username' : 'username';
+  byId('forgot-row').hidden = mode === 'master';
+  byId('login-email').autocomplete = 'email';
   byId('password').autocomplete = mode === 'signup' ? 'new-password' : 'current-password';
   byId('login-submit').textContent = mode === 'signup' ? 'Create account' : 'Sign in';
-  byId('login-error').textContent = '';
+  setText('login-error', '');
 }
 byId('mode-owner').addEventListener('click', () => setLoginMode('owner'));
 byId('mode-signup').addEventListener('click', () => setLoginMode('signup'));
@@ -538,24 +537,36 @@ byId('login').addEventListener('submit', async event => {
   setText('login-error', '');
   try {
     if (loginMode === 'signup') {
-      const name = byId('owner-login-name').value.trim();
+      const email = byId('login-email').value.trim();
       const password = byId('password').value;
-      const email = byId('signup-email').value.trim();
-      if (!name) { setText('login-error', 'Choose an owner name.'); return; }
+      if (!email) { setText('login-error', 'Enter your email address.'); return; }
       if (password !== byId('signup-confirm').value) {
         setText('login-error', 'The two passwords do not match.'); return;
       }
-      await api('/api/signup', { method: 'POST',
+      const result = await (await api('/api/signup', { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, password, email: email || undefined }),
-        signal: AbortSignal.timeout(30000) });
-      setText('login-error', '');
+        body: JSON.stringify({ email, password }),
+        signal: AbortSignal.timeout(30000) })).json();
+      // Account created; email verification is required before first login.
+      // Swap the form into a "check your inbox" state with a resend option.
+      byId('login').hidden = true;
+      const done = byId('signup-done') || (() => {
+        const p = document.createElement('div');
+        p.id = 'signup-done';
+        p.innerHTML = '<p class="feedback" id="signup-done-msg" role="status"></p>'
+          + '<button type="button" class="ghost" id="resend-verify">Resend verification email</button>';
+        byId('login').after(p);
+        return p;
+      })();
+      done.hidden = false;
+      setText('signup-done-msg', result.message
+        || 'Account created. Check your email and click the verification link to sign in.');
     } else if (loginMode === 'owner') {
-      const name = byId('owner-login-name').value.trim();
-      if (!name) { setText('login-error', 'Enter your owner name.'); return; }
+      const email = byId('login-email').value.trim();
+      if (!email) { setText('login-error', 'Enter your email address.'); return; }
       await api('/api/login-owner', { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, password: byId('password').value }),
+        body: JSON.stringify({ email, password: byId('password').value }),
         signal: AbortSignal.timeout(30000) });
     } else {
       await api('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -574,6 +585,55 @@ byId('login').addEventListener('submit', async event => {
     setText('login-error', error.message);
   } finally {
     button.disabled = false;
+  }
+});
+
+// Resend verification: re-uses the email typed on the login form.
+byId('resend-verify')?.addEventListener('click', async event => {
+  const button = event.target;
+  button.disabled = true;
+  try {
+    const email = byId('login-email').value.trim();
+    const result = await (await api('/api/resend-verification', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+      signal: AbortSignal.timeout(30000) })).json();
+    setText('signup-done-msg', result.message || 'Verification email sent.');
+  } catch (error) {
+    setText('signup-done-msg', error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+// Forgot password: swap the signin card for an email prompt; the reset link
+// arrives by email and lands on /reset-password?token=*** (handled below).
+byId('forgot-link').addEventListener('click', async event => {
+  event.preventDefault();
+  const email = byId('login-email').value.trim();
+  if (!email) {
+    setText('login-error', 'Enter your email above first, then click "Forgot password?" again.');
+    return;
+  }
+  try {
+    const result = await (await api('/api/forgot-password', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+      signal: AbortSignal.timeout(30000) })).json();
+    setText('login-error', '');
+    byId('login').hidden = true;
+    let done = byId('forgot-done');
+    if (!done) {
+      done = document.createElement('div');
+      done.id = 'forgot-done';
+      done.innerHTML = '<p class="feedback" id="forgot-done-msg" role="status"></p>'
+        + '<button type="button" class="ghost" id="back-to-login">Back to sign in</button>';
+      byId('login').after(done);
+    }
+    done.hidden = false;
+    setText('forgot-done-msg', result.message || 'Check your email for the reset link.');
+  } catch (error) {
+    setText('login-error', error.message);
   }
 });
 
@@ -688,5 +748,32 @@ function showSection() {
 }
 window.addEventListener('hashchange', showSection);
 showSection();
+
+// Email-verification / reset redirects land here with ?verified=1 or
+// ?error=<msg> (GET /verify-email). Surface them on the landing page and
+// clean the query string so a reload does not repeat the message.
+{
+  const params = new URLSearchParams(location.search);
+  const verified = params.get('verified');
+  const error = params.get('error');
+  if (verified || error) {
+    const banner = document.createElement('div');
+    banner.className = 'feedback';
+    banner.setAttribute('role', 'status');
+    banner.style.cssText = 'max-width:560px;margin:16px auto 0;padding:12px 16px;'
+      + 'border-radius:10px;text-align:center;';
+    if (verified) {
+      banner.textContent = 'Email verified — you can sign in now.';
+      banner.style.color = '#3ecf8e';
+    } else {
+      banner.textContent = error;
+      banner.style.color = '#ff6b6b';
+    }
+    const landing = byId('landing');
+    landing?.prepend(banner);
+    history.replaceState(null, '', location.pathname);
+  }
+}
+
 refresh();
 setInterval(() => { if (!byId('console').hidden || byId('signin').hidden) refresh(); }, 3000);

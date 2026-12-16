@@ -39,11 +39,33 @@ async fn dashboard_cookie(port: u16) -> String {
         .unwrap_or("").to_string()
 }
 
+/// Machine credential for an owner: log in (email + password), create an
+/// API key, return the key string. Owner passwords are no longer accepted
+/// as bearer tokens (Doug, Dec 16: "the login token thing is a disaster"),
+/// so every test that talks to /v1 or /worker uses a real relay-... key.
+async fn owner_api_key(port: u16, name: &str, password: &str) -> String {
+    let client = reqwest::Client::new();
+    let cookie = owner_cookie(port, name, password).await;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/keys"))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({"label": format!("{name}-test-key")}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "owner must be able to create an API key");
+    let key: serde_json::Value = response.json().await.unwrap();
+    key["secret"].as_str().unwrap_or("").to_string()
+}
+
 async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     let path = temp_path(tag);
     let registry = Arc::new(Registry::open(&path).unwrap());
     for (name, password) in owners {
-        registry.create(name, password).unwrap();
+        // Test accounts are created THROUGH the signup flow (email + password,
+        // then verified) so the e2e tests exercise the same path real users
+        // take. The owner name stays the email local part.
+        let (owner, token) = registry.signup(&format!("{name}@example.com"), password).unwrap();
+        assert_eq!(owner.name, *name);
+        registry.verify_email(&token).unwrap();
     }
     let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path(&format!("{tag}-keys"))).unwrap());
     let usage = Arc::new(relay::usage::UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
@@ -56,7 +78,8 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
         usage,
         ledger,
         Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None,
-            admin_owners: vec![] },
+            admin_owners: vec![], public_url: "http://127.0.0.1".to_string() },
+        None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -204,10 +227,11 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
 async fn routes_chat_to_owner_worker() {
     let server = start_server("chat", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "w1".to_string(),
+        key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "hello from w1".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
@@ -215,7 +239,7 @@ async fn routes_chat_to_owner_worker() {
     let client = reqwest::Client::new();
     let response = client
         .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
-        .bearer_auth("alice-password-123")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "test-model",
             "messages": [{ "role": "user", "content": "hi" }],
@@ -234,10 +258,11 @@ async fn routes_chat_to_owner_worker() {
 async fn body_limit_accepts_multi_megabyte_requests_and_rejects_over_16_mib() {
     let server = start_server("bodylimit", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "w1".to_string(),
+        key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "ok".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
@@ -247,7 +272,7 @@ async fn body_limit_accepts_multi_megabyte_requests_and_rejects_over_16_mib() {
     let big = "x".repeat(3 * 1024 * 1024);
     let response = client
         .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
-        .bearer_auth("alice-password-123")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "test-model",
             "messages": [{ "role": "user", "content": big }],
@@ -260,7 +285,7 @@ async fn body_limit_accepts_multi_megabyte_requests_and_rejects_over_16_mib() {
     let huge = "x".repeat(16 * 1024 * 1024 + 4096);
     let response = client
         .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
-        .bearer_auth("alice-password-123")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "test-model",
             "messages": [{ "role": "user", "content": huge }],
@@ -279,20 +304,21 @@ async fn body_limit_accepts_multi_megabyte_requests_and_rejects_over_16_mib() {
 async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     let server = start_server("vision", &[("alice", "alice-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (t_tx, mut t_rx) = mpsc::channel::<()>(1);
     let (v_tx, mut v_rx) = mpsc::channel::<()>(1);
     // Both workers serve the same model. The text-only worker registers first;
     // neither declares vision up front — the relay must discover it by probing.
     let w_text = tokio::spawn(fake_worker_vision(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "text-w".to_string(),
+        key.clone(), "alice".to_string(), "text-w".to_string(),
         vec!["vis-model".to_string()], HashMap::new(), HashMap::new(),
         "text-only reply".to_string(), t_tx));
     let mut vision_map = HashMap::new();
     vision_map.insert("vis-model".to_string(), true);
     let w_vision = tokio::spawn(fake_worker_vision(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "vision-w".to_string(),
+        key.clone(), "alice".to_string(), "vision-w".to_string(),
         vec!["vis-model".to_string()], HashMap::new(), vision_map,
         "vision reply".to_string(), v_tx));
     t_rx.recv().await.unwrap();
@@ -330,7 +356,7 @@ async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     // Image request: must land on the discovered vision worker only.
     let response = client
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth("alice-password-1")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "vis-model",
             "messages": [{ "role": "user", "content": [
@@ -348,7 +374,7 @@ async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     let (x_tx, mut x_rx) = mpsc::channel::<()>(1);
     let w_other = tokio::spawn(fake_worker_vision(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "other-w".to_string(),
+        key.clone(), "alice".to_string(), "other-w".to_string(),
         vec!["other-model".to_string()], HashMap::new(), HashMap::new(),
         "x".to_string(), x_tx));
     x_rx.recv().await.unwrap();
@@ -364,7 +390,7 @@ async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     }
     let response = client
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth("alice-password-1")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "other-model",
             "messages": [{ "role": "user", "content": [
@@ -389,22 +415,24 @@ async fn owner_requests_use_own_worker() {
         &[("alice", "alice-password-1"), ("bob", "bob-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     server.ledger.credit_owner_for_test("bob", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
     let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
     let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
     let w_alice = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "alice-w".to_string(),
+        alice_key.clone(), "alice".to_string(), "alice-w".to_string(),
         vec!["shared-model".to_string()], HashMap::new(), "alice-machine".to_string(), a_tx));
     let w_bob = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "bob-password-1".to_string(), "bob".to_string(), "bob-w".to_string(),
+        bob_key.clone(), "bob".to_string(), "bob-w".to_string(),
         vec!["shared-model".to_string()], HashMap::new(), "bob-machine".to_string(), b_tx));
     a_rx.recv().await.unwrap();
     b_rx.recv().await.unwrap();
 
-    let alice_body = chat_completion(server.port, "alice-password-1", "shared-model").await;
+    let alice_body = chat_completion(server.port, &alice_key, "shared-model").await;
     assert_eq!(alice_body["choices"][0]["message"]["content"], "alice-machine");
-    let bob_body = chat_completion(server.port, "bob-password-1", "shared-model").await;
+    let bob_body = chat_completion(server.port, &bob_key, "shared-model").await;
     assert_eq!(bob_body["choices"][0]["message"]["content"], "bob-machine");
 
     w_alice.abort();
@@ -429,17 +457,18 @@ async fn chat_completion(port: u16, bearer: &str, model: &str) -> serde_json::Va
 async fn prefix_routing_keeps_conversations_on_the_warm_worker() {
     let server = start_server("prefix", &[("alice", "alice-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
     let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
     // Two workers, same model. "echo:" makes each reply with the last user
     // message so the test can see which worker served each turn.
     let w_a = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "worker-a".to_string(),
+        key.clone(), "alice".to_string(), "worker-a".to_string(),
         vec!["prefix-model".to_string()], HashMap::new(), "echo:A".to_string(), a_tx));
     let w_b = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "worker-b".to_string(),
+        key.clone(), "alice".to_string(), "worker-b".to_string(),
         vec!["prefix-model".to_string()], HashMap::new(), "echo:B".to_string(), b_tx));
     a_rx.recv().await.unwrap();
     b_rx.recv().await.unwrap();
@@ -448,9 +477,10 @@ async fn prefix_routing_keeps_conversations_on_the_warm_worker() {
     let post = |messages: Vec<serde_json::Value>| {
         let client = client.clone();
         let port = server.port;
+        let key = key.clone();
         async move {
             client.post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-                .bearer_auth("alice-password-1")
+                .bearer_auth(&key)
                 .json(&serde_json::json!({"model": "prefix-model", "messages": messages, "stream": false}))
                 .send().await.unwrap().json::<serde_json::Value>().await.unwrap()
         }
@@ -499,12 +529,13 @@ async fn prefix_routing_keeps_conversations_on_the_warm_worker() {
 async fn tier_routes_enforce_context_floor() {
     let server = start_server("tiers", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let mut contexts = HashMap::new();
     contexts.insert("big-model".to_string(), 262144u64);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "w1".to_string(),
+        key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["big-model".to_string()], contexts, "tiered reply".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
@@ -519,30 +550,30 @@ async fn tier_routes_enforce_context_floor() {
 
     for prefix in ["256k", "fast/256k", "256k/fast", "slow/256k"] {
         let response = client.post(format!("{base}/{prefix}/v1/chat/completions"))
-            .bearer_auth("alice-password-123").json(&body).send().await.unwrap();
+            .bearer_auth(&key).json(&body).send().await.unwrap();
         assert_eq!(response.status(), 200, "prefix {prefix}");
     }
 
     let response = client.post(format!("{base}/1m/v1/chat/completions"))
-        .bearer_auth("alice-password-123").json(&body).send().await.unwrap();
+        .bearer_auth(&key).json(&body).send().await.unwrap();
     assert_eq!(response.status(), 503);
 
     let response = client.post(format!("{base}/foo/v1/chat/completions"))
-        .bearer_auth("alice-password-123").json(&body).send().await.unwrap();
+        .bearer_auth(&key).json(&body).send().await.unwrap();
     assert_eq!(response.status(), 404);
     let response = client.post(format!("{base}/a/b/c/v1/chat/completions"))
-        .bearer_auth("alice-password-123").json(&body).send().await.unwrap();
+        .bearer_auth(&key).json(&body).send().await.unwrap();
     assert_eq!(response.status(), 404);
 
     let listed: serde_json::Value = client.get(format!("{base}/v1/models"))
-        .bearer_auth("alice-password-123").send().await.unwrap().json().await.unwrap();
+        .bearer_auth(&key).send().await.unwrap().json().await.unwrap();
     assert_eq!(listed["data"][0]["id"], "big-model");
     assert_eq!(listed["data"][0]["min_context"], 262144);
     let tiered: serde_json::Value = client.get(format!("{base}/256k/v1/models"))
-        .bearer_auth("alice-password-123").send().await.unwrap().json().await.unwrap();
+        .bearer_auth(&key).send().await.unwrap().json().await.unwrap();
     assert_eq!(tiered["data"].as_array().unwrap().len(), 1);
     let excluded: serde_json::Value = client.get(format!("{base}/1m/v1/models"))
-        .bearer_auth("alice-password-123").send().await.unwrap().json().await.unwrap();
+        .bearer_auth(&key).send().await.unwrap().json().await.unwrap();
     assert_eq!(excluded["data"].as_array().unwrap().len(), 0);
 
     let response = client.get(format!("{base}/v1/models")).send().await.unwrap();
@@ -642,11 +673,12 @@ async fn suspension_backoff_ladder_and_reset() {
 async fn cache_stats_track_hits_and_pinned_chat() {
     let server = start_server("cache-stats", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     // Worker reports 4 cached tokens per 5-token prompt (80% hit rate).
     let _w = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "cache-worker".to_string(),
+        key.clone(), "alice".to_string(), "cache-worker".to_string(),
         vec!["cached-model".to_string()], HashMap::new(), "cache:4".to_string(), ready_tx));
     ready_rx.recv().await.unwrap();
 
@@ -654,10 +686,11 @@ async fn cache_stats_track_hits_and_pinned_chat() {
     let post = |messages: Vec<Value>, worker_header: Option<String>| {
         let client = client.clone();
         let port = server.port;
+        let key = key.clone();
         async move {
             let mut request = client
                 .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-                .bearer_auth("alice-password-123")
+                .bearer_auth(&key)
                 .json(&serde_json::json!({"model": "cached-model", "messages": messages, "stream": false}));
             if let Some(worker) = worker_header {
                 request = request.header("X-Relay-Worker", worker);
@@ -722,10 +755,11 @@ async fn cache_stats_track_hits_and_pinned_chat() {
 async fn cookie_authenticates_openai_endpoints_without_bearer() {
     let server = start_server("cookie-auth", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let _w = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "cookie-worker".to_string(),
+        alice_key.clone(), "alice".to_string(), "cookie-worker".to_string(),
         vec!["cookie-model".to_string()], HashMap::new(), "echo:ok".to_string(), ready_tx));
     ready_rx.recv().await.unwrap();
     let cookie = dashboard_cookie(server.port).await;
@@ -804,15 +838,16 @@ async fn zero_credit_new_owner_with_own_worker_is_never_gated() {
     // immediately — the surplus gate only governs drawing on OTHER people's
     // capacity, never your own machines.
     let server = start_server("surplus-own-online", &[("alice", "alice-password-1")]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "w1".to_string(),
+        alice_key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "hello".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
 
-    let (status, body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
     assert_eq!(status, 200, "own-server usage is never gated");
     assert_eq!(body["choices"][0]["message"]["content"], "hello");
 
@@ -826,9 +861,10 @@ async fn zero_credit_new_owner_without_own_worker_is_rejected() {
     // hits the surplus gate: freshness is checked first, so the distinct
     // code is surplus_expired ("earn or come back").
     let server = start_server("surplus-new", &[("alice", "alice-password-1")]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     // No worker of alice's is connected; the request has nowhere to go but
     // the gate (which rejects before routing).
-    let (status, body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
     assert_eq!(status, 403);
     assert_eq!(body["error"]["code"], "surplus_expired");
     let _ = std::fs::remove_file(&server.path);
@@ -838,15 +874,16 @@ async fn zero_credit_new_owner_without_own_worker_is_rejected() {
 async fn credit_holding_owner_bypasses_surplus_gate() {
     let server = start_server("surplus-tier1", &[("alice", "alice-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 5_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "w1".to_string(),
+        alice_key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "hello from w1".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
 
-    let (status, body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["message"]["content"], "hello from w1");
 
@@ -863,14 +900,15 @@ async fn credit_earners_never_hit_the_surplus_gate() {
     let server = start_server("surplus-tier-boundary", &[("alice", "alice-password-1")]).await;
     server.ledger.record_job("alice", 1000, 20.0, 50.0);
     server.ledger.record_consumption("alice", 3000);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "w1".to_string(),
+        alice_key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "hello".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
-    let (status, _body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    let (status, _body) = chat_status(server.port, &alice_key, "test-model").await;
     assert_eq!(status, 200, "credit earners never hit the surplus gate");
     worker.abort();
     let _ = std::fs::remove_file(&server.path);
@@ -905,7 +943,7 @@ async fn owner_cookie(port: u16, name: &str, password: &str) -> String {
     let client = reqwest::Client::new();
     let response = client
         .post(format!("http://127.0.0.1:{port}/api/login-owner"))
-        .json(&serde_json::json!({"name": name, "password": password}))
+        .json(&serde_json::json!({"email": format!("{name}@example.com"), "password": password}))
         .send().await.unwrap();
     assert_eq!(response.status(), 200, "owner login must succeed");
     response.headers().get("set-cookie").and_then(|v| v.to_str().ok())
@@ -924,7 +962,7 @@ async fn owner_login_and_scoped_status() {
 
     // Bad password rejected.
     let response = client.post(format!("{base}/api/login-owner"))
-        .json(&serde_json::json!({"name": "alice", "password": "wrong"}))
+        .json(&serde_json::json!({"email": "alice@example.com", "password": "wrong"}))
         .send().await.unwrap();
     assert_eq!(response.status(), 401);
 
@@ -1015,8 +1053,13 @@ async fn admin_owner_sees_network_but_user_does_not() {
     // alice is an admin owner (RELAY_ADMIN_OWNERS), bob is a plain user.
     let path = temp_path("admin-owners");
     let registry = Arc::new(Registry::open(&path).unwrap());
-    registry.create("alice", "alice-password-1").unwrap();
-    registry.create("bob", "bob-password-1").unwrap();
+    // Signup flow (email + verify) so email-based login works, matching
+    // start_server's setup.
+    for (name, password) in [("alice", "alice-password-1"), ("bob", "bob-password-1")] {
+        let (owner, token) = registry.signup(&format!("{name}@example.com"), password).unwrap();
+        assert_eq!(owner.name, name);
+        registry.verify_email(&token).unwrap();
+    }
     let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path("admin-keys")).unwrap());
     let usage = Arc::new(relay::usage::UsageStore::open(temp_path("admin-usage")).unwrap());
     let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path("admin-ledger")).unwrap());
@@ -1027,7 +1070,9 @@ async fn admin_owner_sees_network_but_user_does_not() {
             dashboard_password: "dashboard-password-123".to_string(),
             api_token: None,
             admin_owners: vec!["alice".to_string()],
+            public_url: "http://127.0.0.1".to_string(),
         },
+        None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
