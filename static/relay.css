@@ -141,6 +141,8 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 .landing-docs a:hover{text-decoration:underline}
 .landing-figure{margin:0;padding:0 22px 22px}
 .landing-figure img{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:var(--radius)}
+.landing-endpoints{margin:0;padding-left:20px;display:grid;gap:6px;color:var(--muted);font-size:14px;line-height:1.6}
+.landing-endpoints code{font-size:13px}
 .landing-footer{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:22px 4px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
 .landing-footer .ghost{margin:0;background:none;border:1px solid var(--line);color:var(--ink);padding:8px 14px;border-radius:8px;font-weight:600}
 .landing-footer .ghost:hover{background:#f2f5f0}
