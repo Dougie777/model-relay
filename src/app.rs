@@ -152,6 +152,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(index_page))
         .route("/static/relay.css", get(relay_css))
         .route("/static/relay.js", get(relay_js))
+        .route("/static/img/swap-your-tokens.webp", get(swap_your_tokens_img))
         .route("/README.md", get(readme_doc))
         .route("/docs/HOW-TO-ADD-A-WORKER.md", get(worker_guide_doc))
         .route("/docs/HOW-TO-SETUP-A-SERVER.md", get(server_guide_doc))
@@ -185,6 +186,8 @@ const CHAT_HTML: &str = include_str!("../static/chat.html");
 const RELAY_CSS: &str = include_str!("../static/relay.css");
 const RELAY_JS: &str = include_str!("../static/relay.js");
 
+const SWAP_YOUR_TOKENS_WEBP: &[u8] = include_bytes!("../static/img/swap-your-tokens.webp");
+
 fn asset(body: &'static str, content_type: &'static str) -> Response {
     ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
 }
@@ -212,6 +215,10 @@ async fn relay_css() -> Response {
 
 async fn relay_js() -> Response {
     asset(RELAY_JS, "text/javascript; charset=utf-8")
+}
+
+async fn swap_your_tokens_img() -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "image/webp")], SWAP_YOUR_TOKENS_WEBP.to_vec()).into_response()
 }
 
 // Documentation is embedded from the repo so the live server always serves
