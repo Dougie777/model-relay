@@ -94,6 +94,16 @@ function renderLedger(ledger) {
   const owners = ledger?.owners || [];
   const total = owners.reduce((sum, o) => sum + (o.credits || 0), 0);
   setText('ledger-total', Math.round(total).toLocaleString());
+  const surplus = ledger?.surplus || {};
+  if (surplus.drawn !== undefined) {
+    setText('ledger-surplus',
+      `${Math.round(surplus.drawn).toLocaleString()} / ${Math.round(surplus.generated).toLocaleString()}`);
+  }
+  const trial = ledger?.trial || {};
+  if (trial.pool !== undefined) {
+    setText('ledger-trial',
+      `${Math.round(trial.pool).toLocaleString()} credits (grant: ${Math.round(trial.grant || 0)})`);
+  }
   const rows = owners
     .slice()
     .sort((a, b) => (b.credits || 0) - (a.credits || 0))

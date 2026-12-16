@@ -74,22 +74,47 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
         object.insert("keys".to_string(), Value::Array(keys));
         // Token contribution ledger: rolling speed bar + per-owner credits.
         let owners_ledger = state.ledger.snapshot();
+        let (surplus_drawn, surplus_generated) = state.ledger.solvency();
         let ledger_owners: Vec<Value> = owners_ledger.into_iter()
-            .map(|(name, credits)| json!({
-                "owner": name,
-                "credits": credits.credits,
-                "jobs": credits.jobs,
-                "completion_tokens": credits.completion_tokens,
-                "avg_speed": if credits.jobs > 0 {
-                    credits.speed_weighted / credits.completion_tokens.max(1) as f64
-                } else { 0.0 },
-                "last_job_at": credits.last_job_at,
-            }))
+            .map(|(name, credits)| {
+                let allowance = state.ledger.surplus_allowance(&name);
+                json!({
+                    "owner": name,
+                    "credits": credits.credits,
+                    "locked": credits.locked,
+                    "spendable": credits.spendable(),
+                    "jobs": credits.jobs,
+                    "completion_tokens": credits.completion_tokens,
+                    "avg_speed": if credits.jobs > 0 {
+                        credits.speed_weighted / credits.completion_tokens.max(1) as f64
+                    } else { 0.0 },
+                    "last_job_at": credits.last_job_at,
+                    "last_contribution_at": credits.last_contribution_at,
+                    "fresh": state.ledger.is_fresh(&name),
+                    "surplus_allowance": allowance,
+                    "surplus_drawn_today": state.ledger.surplus_drawn_today(&name),
+                    "contribution_30d": state.ledger.contribution_30d(&name),
+                    "consumption_30d": state.ledger.consumption_30d(&name),
+                    "trial_claimed": state.ledger.trial_claimed(&name),
+                })
+            })
             .collect();
         object.insert("ledger".to_string(), json!({
             "bar_tps": state.ledger.bar(),
             "total_credits": state.ledger.total_credits(),
             "owners": ledger_owners,
+            "surplus": {
+                "drawn": surplus_drawn,
+                "generated": surplus_generated,
+                "max_tps": state.ledger.max_surplus_tps(),
+                "max_daily": state.ledger.max_surplus_daily(),
+                "util_threshold": state.ledger.surplus_util_threshold(),
+                "freshness_secs": state.ledger.freshness_secs(),
+            },
+            "trial": {
+                "pool": state.ledger.trial_pool(),
+                "grant": state.ledger.trial_credits(),
+            },
         }));
     }
     Json(value).into_response()
