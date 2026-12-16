@@ -10,10 +10,12 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 use relay::protocol::{
     parse_context_size, ServerFrame, WorkerFrame, CHUNK_SIZE, MAX_CONTEXT, MAX_SLOTS,
+    MAX_WS_MESSAGE,
 };
 
 #[derive(Parser)]
@@ -255,7 +257,11 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
     let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert("Authorization",
         HeaderValue::from_str(&format!("Bearer {password}"))?);
-    let (mut ws, _response) = connect_async(request).await.context("WebSocket handshake failed")?;
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE))
+        .max_frame_size(Some(MAX_WS_MESSAGE));
+    let (mut ws, _response) = connect_async_with_config(request, Some(ws_config), false)
+        .await.context("WebSocket handshake failed")?;
 
     let register = WorkerFrame::Register {
         protocol: relay::protocol::PROTOCOL,

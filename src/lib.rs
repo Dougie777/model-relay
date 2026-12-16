@@ -1,4 +1,5 @@
 pub mod app;
+pub mod images;
 pub mod keys;
 pub mod ledger;
 pub mod owners;

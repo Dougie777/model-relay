@@ -236,11 +236,17 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         Err(_) => return error_response(
             RelayError::new(413, "payload_too_large", "The request body is too large.")),
     };
-    let parsed: Value = match serde_json::from_slice(&bytes) {
+    let mut parsed: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(_) => return error_response(
             RelayError::new(400, "invalid_json", "The request body is not valid JSON.")),
     };
+    // Oversized inline images are downscaled (JPEG, long side capped) before
+    // routing so the prompt fits the body budget and the worker frame cheaply.
+    let downscaled = crate::images::downscale_images(&mut parsed);
+    if downscaled > 0 {
+        tracing::debug!(images = downscaled, "downscaled inline images in chat request");
+    }
     let model = match parsed.get("model").and_then(Value::as_str) {
         Some(model) => model.to_string(),
         None => return error_response(

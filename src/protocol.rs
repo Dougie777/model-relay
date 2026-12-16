@@ -3,7 +3,14 @@ use std::collections::HashMap;
 use subtle::ConstantTimeEq;
 
 pub const PROTOCOL: u32 = 2;
-pub const MAX_REQUEST: usize = 2 * 1024 * 1024;
+/// Largest accepted HTTP request body on `/v1/chat/completions`. Raised
+/// from 2 MiB to 16 MiB (Doug, Dec 15 2026) so long prompts with inline
+/// images fit; oversized images are downscaled by `crate::images` before
+/// dispatch, so 16 MiB is headroom, not the typical payload.
+pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
+/// Largest single WebSocket frame either side accepts. A Job frame carries
+/// one serialized request body plus envelope, so it must exceed MAX_REQUEST.
+pub const MAX_WS_MESSAGE: usize = 2 * MAX_REQUEST;
 pub const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 pub const MAX_FRAME: usize = 3 * 1024 * 1024;
 pub const CHUNK_SIZE: usize = 64 * 1024;

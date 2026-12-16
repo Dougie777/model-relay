@@ -230,6 +230,51 @@ async fn routes_chat_to_owner_worker() {
 }
 
 #[tokio::test]
+async fn body_limit_accepts_multi_megabyte_requests_and_rejects_over_16_mib() {
+    let server = start_server("bodylimit", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        "alice-password-123".to_string(), "alice".to_string(), "w1".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "ok".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+    let client = reqwest::Client::new();
+
+    // 3 MiB prompt — over the old 2 MiB cap, under the new 16 MiB limit.
+    let big = "x".repeat(3 * 1024 * 1024);
+    let response = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth("alice-password-123")
+        .json(&serde_json::json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": big }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "3 MiB body must be accepted");
+
+    // Anything over 16 MiB is still refused up front with 413.
+    let huge = "x".repeat(16 * 1024 * 1024 + 4096);
+    let response = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth("alice-password-123")
+        .json(&serde_json::json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": huge }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 413);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "payload_too_large");
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     let server = start_server("vision", &[("alice", "alice-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);

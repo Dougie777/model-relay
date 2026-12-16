@@ -9,7 +9,7 @@ use axum::response::Response;
 
 use super::{authenticate, error_response, unauthorized, Auth, AppState};
 use crate::owners::Owner;
-use crate::protocol::{RelayError, ServerFrame, WorkerFrame, MAX_CONTEXT, MAX_MODELS, MAX_SLOTS, PROTOCOL};
+use crate::protocol::{RelayError, ServerFrame, WorkerFrame, MAX_CONTEXT, MAX_MODELS, MAX_SLOTS, MAX_WS_MESSAGE, PROTOCOL};
 use crate::scheduling::WorkerState;
 
 const MAX_WORKER_NAME: usize = 64;
@@ -25,7 +25,9 @@ pub async fn worker_upgrade(State(state): State<AppState>, headers: HeaderMap,
         Ok(Auth::Guest) => return unauthorized("Workers must register with an owner password or API key."),
         Err(err) => return error_response(err),
     };
-    ws.on_upgrade(move |socket| handle_worker(socket, state, owner))
+    ws.max_message_size(MAX_WS_MESSAGE)
+        .max_frame_size(MAX_WS_MESSAGE)
+        .on_upgrade(move |socket| handle_worker(socket, state, owner))
 }
 
 async fn recv_frame(socket: &mut WebSocket) -> Option<WorkerFrame> {
