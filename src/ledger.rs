@@ -47,6 +47,12 @@ pub const MAX_SURPLUS_TPS_DEFAULT: f64 = 50.0;
 /// Per-owner daily surplus token cap. Doug's build plan default; tune via
 /// RELAY_MAX_SURPLUS_DAILY.
 pub const MAX_SURPLUS_DAILY_DEFAULT: f64 = 50_000.0;
+/// Slice of the reserve funding the onboarding trial pool (spec v1): trial
+/// slice of the 15% reserve accrues to a network trial fund, not to owners.
+pub const RESERVE_TRIAL_SLICE_DEFAULT: f64 = 0.05;
+/// One-time onboarding grant for new owners (spec v1). Tune via
+/// RELAY_SURPLUS_TRIAL_CREDITS.
+pub const SURPLUS_TRIAL_CREDITS_DEFAULT: f64 = 500.0;
 /// Daily buckets kept on disk (window + margin).
 const KEEP_DAYS: usize = 60;
 
@@ -148,6 +154,15 @@ struct LedgerData {
     surplus_drawn: f64,
     #[serde(default)]
     surplus_generated: f64,
+    /// Network trial pool (spec v1): credits carved out of the reserve's
+    /// trial slice, funding one-time onboarding grants.
+    #[serde(default)]
+    trial_pool: f64,
+    /// Owners who already claimed their one-time trial grant (anti-churn:
+    /// the flag persists across restarts; a re-created owner with the same
+    /// name does NOT get a second grant).
+    #[serde(default)]
+    trial_claimed: std::collections::HashSet<String>,
 }
 
 #[derive(Default)]
@@ -169,6 +184,8 @@ pub struct LedgerStore {
     util_threshold: f64,
     max_surplus_tps: f64,
     max_surplus_daily: f64,
+    trial_slice: f64,
+    trial_credits: f64,
     inner: Mutex<Inner>,
 }
 
@@ -210,6 +227,16 @@ impl LedgerStore {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| *v > 0.0)
             .unwrap_or(MAX_SURPLUS_DAILY_DEFAULT);
+        let trial_slice = std::env::var("RELAY_RESERVE_TRIAL_SLICE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| (0.0..1.0).contains(v))
+            .unwrap_or(RESERVE_TRIAL_SLICE_DEFAULT);
+        let trial_credits = std::env::var("RELAY_SURPLUS_TRIAL_CREDITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(SURPLUS_TRIAL_CREDITS_DEFAULT);
         let store = Self {
             path: path.clone(),
             reserve_ratio,
@@ -219,6 +246,8 @@ impl LedgerStore {
             util_threshold,
             max_surplus_tps,
             max_surplus_daily,
+            trial_slice,
+            trial_credits,
             inner: Mutex::new(Inner::default()),
         };
         if path.exists() {
@@ -296,15 +325,24 @@ impl LedgerStore {
         bucket.seconds += seconds;
 
         let stamp = now();
-        let entry = inner.data.owners.entry(owner.to_string()).or_default();
-        entry.credits += credits;
-        entry.locked += credits * self.reserve_ratio;
-        entry.jobs = entry.jobs.saturating_add(1);
-        entry.completion_tokens = entry.completion_tokens.saturating_add(tokens);
-        entry.speed_weighted += speed * tokens as f64;
-        entry.last_job_at = stamp;
-        // Contribution clock + per-owner daily bucket (surplus allowance).
-        entry.last_contribution_at = stamp;
+        // Reserve accounting (spec v1): the trial slice is carved out BEFORE
+        // per-owner locking — owners lock (1 - trial_slice) of their earnings;
+        // trial_slice of ALL earnings accrues to the network trial pool.
+        let owner_lock = credits * self.reserve_ratio * (1.0 - self.trial_slice);
+        let trial_accrual = credits * self.reserve_ratio * self.trial_slice;
+        {
+            let entry = inner.data.owners.entry(owner.to_string()).or_default();
+            entry.credits += credits;
+            entry.locked += owner_lock;
+            entry.jobs = entry.jobs.saturating_add(1);
+            entry.completion_tokens = entry.completion_tokens.saturating_add(tokens);
+            entry.speed_weighted += speed * tokens as f64;
+            entry.last_job_at = stamp;
+            // Contribution clock (surplus freshness).
+            entry.last_contribution_at = stamp;
+        }
+        // Trial pool accrual.
+        inner.data.trial_pool += trial_accrual;
         // Solvency invariant: every contributed token is surplus capacity
         // the network can lawfully draw against.
         inner.data.surplus_generated += tokens as f64;
@@ -515,15 +553,65 @@ impl LedgerStore {
         (inner.data.surplus_drawn, inner.data.surplus_generated)
     }
 
+    /// One-time onboarding trial grant (spec v1): new owners may claim a
+    /// fixed trial credit amount, funded from the network trial pool. The
+    /// claim is permanent per owner NAME (anti-churn: re-creating an account
+    /// with the same name does not re-grant). Returns Err when already
+    /// claimed or the trial pool cannot fund the grant.
+    pub fn claim_trial(&self, owner: &str) -> Result<f64, &'static str> {
+        let mut inner = self.lock();
+        if inner.data.trial_claimed.contains(owner) {
+            return Err("trial_already_claimed");
+        }
+        let grant = self.trial_credits;
+        if inner.data.trial_pool < grant {
+            return Err("trial_pool_empty");
+        }
+        inner.data.trial_pool -= grant;
+        inner.data.trial_claimed.insert(owner.to_string());
+        // Trial credits behave like earned credits: spendable, owner priority.
+        // They are NOT reserve-locked (they are a grant, not earnings).
+        let entry = inner.data.owners.entry(owner.to_string()).or_default();
+        entry.credits += grant;
+        inner.dirty = true;
+        let _ = self.save(&inner);
+        Ok(grant)
+    }
+
+    /// Whether an owner already claimed their one-time trial.
+    pub fn trial_claimed(&self, owner: &str) -> bool {
+        let inner = self.lock();
+        inner.data.trial_claimed.contains(owner)
+    }
+
+    /// Network trial pool balance (funds onboarding grants).
+    pub fn trial_pool(&self) -> f64 {
+        let inner = self.lock();
+        inner.data.trial_pool
+    }
+
+    /// Trial grant size (per claim).
+    pub fn trial_credits(&self) -> f64 {
+        self.trial_credits
+    }
+
     /// Test/admin helper: credit an owner directly (bypasses the speed math).
     /// Used by e2e tests to put owners on the Tier-1 path; not called from
     /// the request path.
     #[doc(hidden)]
     pub fn credit_owner_for_test(&self, owner: &str, credits: f64) {
         let mut inner = self.lock();
+        // Reserve accounting (spec v1): the trial slice is carved out BEFORE
+        // per-owner locking — owners lock (1 - trial_slice) of their earnings;
+        // trial_slice of ALL earnings accrues to the network trial pool.
+        // (Computed before the entry borrow to avoid overlapping mutable
+        // borrows of `inner.data`.)
+        let owner_lock = credits * self.reserve_ratio * (1.0 - self.trial_slice);
+        let trial_accrual = credits * self.reserve_ratio * self.trial_slice;
         let entry = inner.data.owners.entry(owner.to_string()).or_default();
         entry.credits += credits;
-        entry.locked += credits * self.reserve_ratio;
+        entry.locked += owner_lock;
+        inner.data.trial_pool += trial_accrual;
         inner.dirty = true;
         let _ = self.save(&inner);
     }
@@ -658,9 +746,10 @@ mod tests {
         // Seed job also locks its own reserve; check alice's entry specifically.
         store.record_job("alice", 1000, 20.0, 50.0);
         let alice = store.owner("alice").unwrap();
-        // Default reserve 15%: 1000 earned -> 150 locked, 850 spendable.
-        assert!((alice.locked - 150.0).abs() < 1.0, "locked={}", alice.locked);
-        assert!((alice.spendable() - 850.0).abs() < 1.0, "spendable={}", alice.spendable());
+        // Default reserve 15% with 5% trial slice: owners lock
+        // 1000 * 0.15 * 0.95 = 142.5; the 7.5 trial accrual funds onboarding.
+        assert!((alice.locked - 142.5).abs() < 1.0, "locked={}", alice.locked);
+        assert!((alice.spendable() - 857.5).abs() < 1.0, "spendable={}", alice.spendable());
         assert!(alice.spendable() < alice.credits);
     }
 
@@ -676,7 +765,8 @@ mod tests {
         assert!((store.reserve_ratio() - 0.5).abs() < 0.001);
         store.record_job("alice", 1000, 20.0, 50.0);
         let alice = store.owner("alice").unwrap();
-        assert!((alice.locked - 500.0).abs() < 1.0, "locked={}", alice.locked);
+        // 50% reserve, 5% trial slice: locked = 1000 * 0.5 * 0.95 = 475.
+        assert!((alice.locked - 475.0).abs() < 1.0, "locked={}", alice.locked);
         unsafe { std::env::remove_var("RELAY_RESERVE_RATIO") };
         let _ = std::fs::remove_file(&path);
     }
@@ -870,5 +960,51 @@ mod tests {
         assert!(store.surplus_draw("alice", 0).is_ok());
         assert_eq!(store.surplus_drawn_today("alice"), 0.0);
     }
+    #[test]
+    fn trial_grant_is_one_time_per_owner() {
+        // Fund the trial pool via earnings (trial slice accrues).
+        let store = temp_store("trial");
+        store.record_job("seed", 100_000, 2000.0, 50.0);
+        assert!(store.trial_pool() > 0.0);
+        let grant = store.claim_trial("newbie").unwrap();
+        assert!((grant - 500.0).abs() < 0.01, "grant={grant}");
+        let newbie = store.owner("newbie").unwrap();
+        assert!((newbie.credits - 500.0).abs() < 0.01);
+        assert!(store.trial_claimed("newbie"));
+        // Second claim refused (anti-churn).
+        assert_eq!(store.claim_trial("newbie"), Err("trial_already_claimed"));
+    }
+
+    #[test]
+    fn trial_pool_carved_from_reserve_slice() {
+        let store = temp_store("trial-slice");
+        // Default reserve 15%, trial slice 5%: of 1000 earned credits,
+        // owners lock 1000 * 0.15 * 0.95 = 142.5; trial pool gets 1000 *
+        // 0.15 * 0.05 = 7.5.
+        store.record_job("alice", 1000, 20.0, 50.0);
+        let alice = store.owner("alice").unwrap();
+        assert!((alice.locked - 142.5).abs() < 0.5, "locked={}", alice.locked);
+        assert!((store.trial_pool() - 7.5).abs() < 0.5, "pool={}", store.trial_pool());
+    }
+
+    #[test]
+    fn trial_claim_refused_when_pool_empty() {
+        let store = temp_store("trial-empty");
+        // No earnings: pool is empty.
+        assert_eq!(store.claim_trial("newbie"), Err("trial_pool_empty"));
+        assert!(!store.trial_claimed("newbie"));
+    }
+
+    #[test]
+    fn trial_credits_not_reserve_locked() {
+        let store = temp_store("trial-lock");
+        store.record_job("seed", 100_000, 2000.0, 50.0);
+        store.claim_trial("newbie").unwrap();
+        let newbie = store.owner("newbie").unwrap();
+        // Trial grant is spendable in full (no reserve lock on grants).
+        assert!(newbie.locked.abs() < 0.01, "locked={}", newbie.locked);
+        assert!((newbie.spendable() - 500.0).abs() < 0.01);
+    }
 }
+
 
