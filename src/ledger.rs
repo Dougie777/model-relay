@@ -29,6 +29,9 @@ pub const SPEED_CAP_MULT: f64 = 3.0;
 pub const DEFAULT_RESERVE_RATIO: f64 = 0.15;
 /// Rolling window length in days (SMA cap).
 pub const WINDOW_DAYS: usize = 30;
+/// Surplus freshness window: withdrawal rights expire this long after an
+/// owner's last contribution (Doug, Dec 15: 3 days). Tune via env.
+pub const SURPLUS_FRESHNESS_SECS_DEFAULT: f64 = 259200.0;
 /// Daily buckets kept on disk (window + margin).
 const KEEP_DAYS: usize = 60;
 
@@ -64,6 +67,21 @@ pub struct OwnerCredits {
     /// Sum of (speed x tokens) for the owner's recent-speed display.
     pub speed_weighted: f64,
     pub last_job_at: f64,
+    /// Last time this owner's machines generated tokens (contribution clock).
+    /// Surplus withdrawal rights expire SURPLUS_FRESHNESS_SECS after this
+    /// (Doug, Dec 15). Mirrors last_job_at for contributed jobs; kept
+    /// separate so future spend paths can tell the two apart.
+    #[serde(default)]
+    pub last_contribution_at: f64,
+}
+
+/// Per-owner daily contribution bucket (tokens generated that day).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct OwnerDayBucket {
+    /// Completion tokens this owner's machines served that day.
+    pub tokens: u64,
+    /// Generation seconds behind those tokens (speed context).
+    pub seconds: f64,
 }
 
 impl OwnerCredits {
@@ -86,6 +104,11 @@ struct LedgerData {
     owners: HashMap<String, OwnerCredits>,
     /// Daily network-wide buckets, keyed "YYYY-MM-DD", kept newest-last.
     days: HashMap<String, DayBucket>,
+    /// Per-owner daily contribution buckets: owner -> day -> bucket.
+    /// Feeds the 30d rolling contribution/consumption sums for surplus
+    /// allowance (dual-bound cap). Kept aligned with `days` trimming.
+    #[serde(default)]
+    owner_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
 }
 
 #[derive(Default)]
@@ -97,6 +120,7 @@ struct Inner {
 pub struct LedgerStore {
     path: PathBuf,
     reserve_ratio: f64,
+    freshness_secs: f64,
     inner: Mutex<Inner>,
 }
 
@@ -108,7 +132,17 @@ impl LedgerStore {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| (0.0..1.0).contains(v))
             .unwrap_or(DEFAULT_RESERVE_RATIO);
-        let store = Self { path: path.clone(), reserve_ratio, inner: Mutex::new(Inner::default()) };
+        let freshness_secs = std::env::var("RELAY_SURPLUS_FRESHNESS_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(SURPLUS_FRESHNESS_SECS_DEFAULT);
+        let store = Self {
+            path: path.clone(),
+            reserve_ratio,
+            freshness_secs,
+            inner: Mutex::new(Inner::default()),
+        };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
             let data: LedgerData = serde_json::from_str(&text)?;
@@ -168,6 +202,7 @@ impl LedgerStore {
         if tokens == 0 || !speed.is_finite() || speed <= 0.0 {
             return 0.0;
         }
+        let entry_key = owner.to_string();
         let mut inner = self.lock();
         // Score against the bar BEFORE this job's tokens land in today's
         // bucket: a job must not move the bar it is credited against
@@ -178,17 +213,27 @@ impl LedgerStore {
         let credits = tokens as f64 * (s_eff / bar);
 
         let day = day_key(now());
-        let bucket = inner.data.days.entry(day).or_default();
+        let bucket = inner.data.days.entry(day.clone()).or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
         bucket.seconds += seconds;
 
+        let stamp = now();
         let entry = inner.data.owners.entry(owner.to_string()).or_default();
         entry.credits += credits;
         entry.locked += credits * self.reserve_ratio;
         entry.jobs = entry.jobs.saturating_add(1);
         entry.completion_tokens = entry.completion_tokens.saturating_add(tokens);
         entry.speed_weighted += speed * tokens as f64;
-        entry.last_job_at = now();
+        entry.last_job_at = stamp;
+        // Contribution clock + per-owner daily bucket (surplus allowance).
+        entry.last_contribution_at = stamp;
+        let bucket = inner.data.owner_days
+            .entry(entry_key)
+            .or_default()
+            .entry(day.clone())
+            .or_default();
+        bucket.tokens = bucket.tokens.saturating_add(tokens);
+        bucket.seconds += seconds;
 
         // Trim old daily buckets (collect owned keys first: the borrow of
         // `keys` must not overlap the mutable borrow for removal).
@@ -198,6 +243,13 @@ impl LedgerStore {
             let excess = keys.len() - KEEP_DAYS;
             for key in &keys[..excess] {
                 inner.data.days.remove(key);
+            }
+            // Drop the same expired days from every owner's buckets so the
+            // 30d contribution sums never read trimmed-out history.
+            for owner_days in inner.data.owner_days.values_mut() {
+                for key in &keys[..excess] {
+                    owner_days.remove(key);
+                }
             }
         }
 
@@ -223,11 +275,79 @@ impl LedgerStore {
     pub fn total_credits(&self) -> f64 {
         self.lock().data.owners.values().map(|o| o.credits).sum()
     }
+
+    /// Freshness window for surplus rights (seconds since last contribution).
+    pub fn freshness_secs(&self) -> f64 {
+        self.freshness_secs
+    }
+
+    /// Tokens this owner's machines generated over the trailing 30-day
+    /// window (supply side of the surplus dual-bound allowance).
+    pub fn contribution_30d(&self, owner: &str) -> u64 {
+        let inner = self.lock();
+        let Some(days) = inner.data.owner_days.get(owner) else {
+            return 0;
+        };
+        Self::rolling_sum(days)
+    }
+
+    /// Generation seconds over the same trailing window (speed context for
+    /// the owner's contribution quality).
+    pub fn contribution_seconds_30d(&self, owner: &str) -> f64 {
+        let inner = self.lock();
+        let Some(days) = inner.data.owner_days.get(owner) else {
+            return 0.0;
+        };
+        days.values().map(|b| b.seconds).sum()
+    }
+
+    /// Seconds since the owner last contributed; f64::MAX when never.
+    pub fn since_last_contribution(&self, owner: &str) -> f64 {
+        let inner = self.lock();
+        match inner.data.owners.get(owner) {
+            Some(o) if o.last_contribution_at > 0.0 => {
+                now() - o.last_contribution_at
+            }
+            _ => f64::MAX,
+        }
+    }
+
+    /// True when the owner is inside the freshness window (surplus-eligible
+    /// on this axis). Never-contributed owners are not fresh.
+    pub fn is_fresh(&self, owner: &str) -> bool {
+        self.since_last_contribution(owner) <= self.freshness_secs
+    }
+
+    /// Sum tokens over the trailing WINDOW_DAYS of a per-owner day map.
+    fn rolling_sum(days: &HashMap<String, OwnerDayBucket>) -> u64 {
+        let cutoff = Self::cutoff_day();
+        days.iter()
+            .filter(|(day, _)| day.as_str() >= cutoff.as_str())
+            .map(|(_, b)| b.tokens)
+            .sum()
+    }
+
+    /// "YYYY-MM-DD" boundary: today minus (WINDOW_DAYS - 1) days, i.e. the
+    /// window covers WINDOW_DAYS calendar days including today.
+    fn cutoff_day() -> String {
+        let days = (now() / 86400.0).floor() as i64 - (WINDOW_DAYS as i64 - 1);
+        day_key(days as f64 * 86400.0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Serializes the tests that mutate process-wide env vars so they cannot
+    /// race each other (cargo test runs tests in parallel threads).
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     fn temp_store(name: &str) -> LedgerStore {
         let path = std::env::temp_dir().join(format!("ledger-test-{name}-{}.json", now() as u64));
@@ -329,8 +449,9 @@ mod tests {
 
     #[test]
     fn reserve_ratio_env_override() {
-        // SAFETY note: tests run single-threaded per process for env vars in
-        // this suite; set, read, restore.
+        // SAFETY note: guarded by env_lock() so no other test mutates env vars
+        // concurrently; set, read, restore.
+        let _guard = env_lock();
         unsafe { std::env::set_var("RELAY_RESERVE_RATIO", "0.5") };
         let path = std::env::temp_dir()
             .join(format!("ledger-reserve-env-{}.json", now() as u64));
@@ -367,6 +488,66 @@ mod tests {
         let alice = store.owner("alice").unwrap();
         assert!(alice.credits > 0.0, "credits lost across reload");
         assert!(store.bar().is_some());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn contribution_sum_accumulates_per_owner() {
+        let store = temp_store("contrib");
+        store.record_job("seed", 500, 10.0, 50.0);
+        store.record_job("alice", 1000, 20.0, 50.0);
+        store.record_job("alice", 500, 10.0, 50.0);
+        store.record_job("bob", 300, 6.0, 50.0);
+        assert_eq!(store.contribution_30d("alice"), 1500);
+        assert_eq!(store.contribution_30d("bob"), 300);
+        assert_eq!(store.contribution_30d("nobody"), 0);
+        let seconds = store.contribution_seconds_30d("alice");
+        assert!((seconds - 30.0).abs() < 0.01, "seconds={seconds}");
+    }
+
+    #[test]
+    fn freshness_true_after_contribution() {
+        let store = temp_store("fresh");
+        store.record_job("alice", 100, 5.0, 20.0);
+        assert!(store.is_fresh("alice"));
+        assert!(store.since_last_contribution("alice") < 60.0);
+    }
+
+    #[test]
+    fn freshness_false_for_unknown_owner() {
+        let store = temp_store("freshless");
+        assert!(!store.is_fresh("never-heard-of-me"));
+        assert_eq!(store.since_last_contribution("never-heard-of-me"), f64::MAX);
+    }
+
+    #[test]
+    fn freshness_expiry_after_window() {
+        // Shorten the window via env so the expiry is observable.
+        let _guard = env_lock();
+        unsafe { std::env::set_var("RELAY_SURPLUS_FRESHNESS_SECS", "1") };
+        let path = std::env::temp_dir()
+            .join(format!("ledger-fresh-env-{}.json", now() as u64));
+        let store = LedgerStore::open(&path).unwrap();
+        assert!((store.freshness_secs() - 1.0).abs() < 0.001);
+        store.record_job("alice", 100, 5.0, 20.0);
+        assert!(store.is_fresh("alice"));
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        assert!(!store.is_fresh("alice"), "rights must expire after the window");
+        unsafe { std::env::remove_var("RELAY_SURPLUS_FRESHNESS_SECS") };
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn owner_day_buckets_persist_across_reload() {
+        let path = std::env::temp_dir()
+            .join(format!("ledger-ownerdays-{}.json", now() as u64));
+        {
+            let store = LedgerStore::open(&path).unwrap();
+            store.record_job("alice", 700, 14.0, 50.0);
+        }
+        let store = LedgerStore::open(&path).unwrap();
+        assert_eq!(store.contribution_30d("alice"), 700);
+        assert!(store.is_fresh("alice"));
         let _ = fs::remove_file(&path);
     }
 }
