@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>OpenMyToken — an open network for sharing AI compute</title>
-  <meta name="description" content="OpenMyToken is an open network for sharing AI compute. Contribute capacity, bank tokens, and get access to faster, more capable models than you could run alone.">
+  <meta name="description" content="OpenMyToken is an open network for sharing AI compute. Machines join the pool with a local model backend; you swap your tokens to match the speed and parallelism you need.">
   <link rel="canonical" href="https://openmytoken.com/">
   <link rel="stylesheet" href="/static/relay.css">
   <script defer src="/static/relay.js"></script>
@@ -15,15 +15,15 @@
       <a class="brand" href="#top"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
       <nav aria-label="Landing">
         <a href="#how">How it works</a>
-        <a href="#tokens">Token banking</a>
+        <a href="#tokens">Swap tokens</a>
         <a href="#api">API</a>
         <button id="landing-login" class="primary" type="button">Log in</button>
       </nav>
     </header>
     <main id="top">
       <section class="hero">
-        <h1>Open compute.<br>Bank your tokens.</h1>
-        <p class="hero-sub">OpenMyToken is an open network for sharing AI compute. Machine owners donate capacity to the pool; everyone gets access to faster, more capable models than they could run alone. The more you contribute, the more you receive.</p>
+        <h1>Open compute.<br>Swap your tokens.</h1>
+        <p class="hero-sub">OpenMyToken is an open network for sharing AI compute. Machines join the pool with their own model backends, and every request you send is matched to a machine that can serve it. Your tokens flex three ways: <strong>trade out</strong> to run several agents in parallel on one machine, <strong>trade up</strong> from slow tokens to faster-but-fewer, or <strong>trade down</strong> from fast tokens to more slower tokens. Or just use them at the same speed you contributed.</p>
         <div class="hero-actions">
           <button id="hero-login" class="primary big" type="button">Log in to the dashboard</button>
           <a class="secondary big" href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a>
@@ -31,19 +31,22 @@
       </section>
       <section id="how" class="landing-panel">
         <header class="section-header"><h2>How it works</h2><span>OpenAI-compatible, zero lock-in</span></header>
-        <div class="landing-cols">
-          <article><h3>1 · Contribute</h3><p>Run a small worker on any machine with a local model backend. Idle capacity joins the shared pool automatically.</p></article>
-          <article><h3>2 · Route</h3><p>Send standard OpenAI requests to <code>/v1/chat/completions</code>. Prefix-match routing keeps conversations on warm, cached machines for maximum speed.</p></article>
-          <article><h3>3 · Earn</h3><p>Donated compute earns tokens in your bank. Contribute more, receive more &mdash; faster models, higher rates.</p></article>
-        </div>
         <figure class="landing-figure">
           <img src="/static/img/swap-your-tokens.webp" alt="Swap your tokens: trade out to run agents in parallel, trade up from slow tokens to faster but fewer, or trade down from fast tokens to more slow tokens. You can also use tokens at the same speed you contributed." loading="lazy" width="1280" height="640">
         </figure>
+        <div class="landing-cols">
+          <article><h3>1 · Contribute</h3><p>Run a small worker on any machine with a local model backend. Idle capacity joins the shared pool automatically.</p></article>
+          <article><h3>2 · Route</h3><p>Send standard OpenAI requests to <code>/v1/chat/completions</code>. Prefix-match routing keeps conversations on warm, cached machines for maximum speed.</p></article>
+          <article><h3>3 · Swap</h3><p><strong>Trade out</strong> &mdash; run several agents in parallel. <strong>Trade up</strong> &mdash; slow tokens become faster, but fewer. <strong>Trade down</strong> &mdash; fast tokens become more, but slower. Or use tokens at the same speed you contributed.</p></article>
+        </div>
       </section>
       <section id="tokens" class="landing-panel">
-        <header class="section-header"><h2>Bank your tokens</h2><span>Contribute slow for cheap tokens, withdraw fast for premium</span></header>
+        <header class="section-header"><h2>Swap your tokens</h2><span>Your tokens, your terms</span></header>
         <div class="landing-copy">
-          <p>Withdraw tokens at the same speed you contributed &mdash; or trade down for more tokens at a higher speed. Premium, high-speed tokens come from premium contributions; donating at lower speeds earns tokens at a lower cost per token.</p>
+          <p><strong>Trade out.</strong> One token stream becomes several agents working in parallel on the same machine &mdash; running more agents than one GPU could serve on its own.</p>
+          <p><strong>Trade up.</strong> Exchange slow tokens for faster ones &mdash; fewer tokens, quicker responses.</p>
+          <p><strong>Trade down.</strong> Exchange fast tokens for more slower tokens &mdash; when speed matters less than volume.</p>
+          <p>Or use your tokens at the same speed you contributed.</p>
         </div>
       </section>
       <section id="api" class="landing-panel">
@@ -59,7 +62,7 @@
         </div>
       </section>
       <footer class="landing-footer">
-        <span>OpenMyToken &mdash; democratizing access to AI compute.</span>
+        <span>OpenMyToken &mdash; an open network for sharing AI compute.</span>
         <button id="footer-login" class="ghost" type="button">Log in</button>
       </footer>
     </main>
@@ -112,8 +115,8 @@
       <section id="mission" class="panel">
         <header class="section-header"><h2>What is OpenMyToken?</h2><span>Democratizing access to AI compute</span></header>
         <div class="mission-copy">
-          <p>OpenMyToken is an open network for sharing AI compute. Machine owners donate capacity to the pool; everyone gets access to faster, more capable models than they could run alone. The more you contribute, the more you receive.</p>
-          <p><strong>Bank your tokens.</strong> Contribute compute and earn tokens in your bank. Withdraw them later &mdash; at the same speed you contributed, or trade down for more tokens at a higher speed. Premium, high-speed tokens come from premium contributions; donating at lower speeds earns tokens at a lower cost per token.</p>
+          <p>OpenMyToken is an open network for sharing AI compute. Machines join the pool running a shared model backend &mdash; today that is Qwen 35B &mdash; and every request you send is matched to a machine that can serve it.</p>
+          <p><strong>Swap your tokens.</strong> Use them at the same speed you contributed, trade down for more tokens at a slower speed, trade up for faster but fewer, or trade out to run several agents in parallel.</p>
           <p><em>Note to self: design the token-value equation &mdash; token value scales with withdrawal speed tier. Contribute slow = cheap tokens; withdraw fast = fewer, premium tokens.</em></p>
         </div>
       </section>
