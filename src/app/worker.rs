@@ -23,7 +23,7 @@ pub async fn worker_upgrade(State(state): State<AppState>, headers: HeaderMap,
         Ok(Auth::Owner(owner)) => owner,
         Ok(Auth::ApiKey(owner, _)) => owner,
         Ok(Auth::Guest) | Ok(Auth::Admin(_)) => {
-            return unauthorized("Workers must register with an owner password or API key.");
+            return unauthorized("Workers must register with an API key (relay-...).");
         }
         Err(err) => return error_response(err),
     };

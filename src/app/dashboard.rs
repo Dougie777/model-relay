@@ -320,6 +320,23 @@ pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
     }
 }
 
+/// Self-signup: open to anyone, no authentication (Doug, Dec 16: "every
+/// non-emitting user should have the ability to create an ID and password").
+/// Email verification is not wired up yet; when it lands, signup grows a
+/// verified-email step. On success the caller gets a dashboard session
+/// cookie immediately, so they land straight in their own dashboard.
+pub async fn signup_owner(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    let email = body.get("email").and_then(Value::as_str);
+    match state.registry.signup(name, password, email) {
+        Ok((owner, token)) => (StatusCode::OK,
+            [set_cookie(&token)],
+            Json(json!({"ok": true, "owner": owner.name, "email": owner.email, "role": "user"}))).into_response(),
+        Err(err) => registry_response(err),
+    }
+}
+
 pub async fn delete_owner(State(state): State<AppState>, headers: HeaderMap,
                           Path(name): Path<String>) -> Response {
     if let Err(response) = admin_only(&state, &headers) {

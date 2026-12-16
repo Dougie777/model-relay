@@ -53,16 +53,26 @@ for (const id of ['landing-login', 'hero-login', 'footer-login']) {
   });
 }
 
-// Sign-in mode toggle: owner account (per-user dashboard) vs the shared
-// master password (admin). Owner mode is the default.
+// Sign-in modes: sign in (name + password), create account (self-signup),
+// or the shared master password (admin). Owner mode is the default.
 function setLoginMode(mode) {
   loginMode = mode;
   byId('mode-owner').classList.toggle('active', mode === 'owner');
+  byId('mode-signup').classList.toggle('active', mode === 'signup');
   byId('mode-master').classList.toggle('active', mode === 'master');
-  byId('owner-name-row').hidden = mode !== 'owner';
-  byId('password').autocomplete = mode === 'owner' ? 'current-password' : 'current-password';
+  byId('owner-name-row').hidden = mode === 'master';
+  byId('signup-email-row').hidden = mode !== 'signup';
+  byId('signup-confirm-row').hidden = mode !== 'signup';
+  byId('owner-name-label').textContent = mode === 'signup' ? 'Choose an owner name' : 'Owner name';
+  byId('owner-login-name').placeholder = mode === 'signup'
+    ? 'lowercase letters, digits, dot, dash or underscore' : 'your owner name';
+  byId('owner-login-name').autocomplete = mode === 'signup' ? 'username' : 'username';
+  byId('password').autocomplete = mode === 'signup' ? 'new-password' : 'current-password';
+  byId('login-submit').textContent = mode === 'signup' ? 'Create account' : 'Sign in';
+  byId('login-error').textContent = '';
 }
 byId('mode-owner').addEventListener('click', () => setLoginMode('owner'));
+byId('mode-signup').addEventListener('click', () => setLoginMode('signup'));
 byId('mode-master').addEventListener('click', () => setLoginMode('master'));
 
 // Apply the role to the console chrome: scoped users only ever see their
@@ -527,17 +537,30 @@ byId('login').addEventListener('submit', async event => {
   button.disabled = true;
   setText('login-error', '');
   try {
-    if (loginMode === 'owner') {
+    if (loginMode === 'signup') {
+      const name = byId('owner-login-name').value.trim();
+      const password = byId('password').value;
+      const email = byId('signup-email').value.trim();
+      if (!name) { setText('login-error', 'Choose an owner name.'); return; }
+      if (password !== byId('signup-confirm').value) {
+        setText('login-error', 'The two passwords do not match.'); return;
+      }
+      await api('/api/signup', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, password, email: email || undefined }),
+        signal: AbortSignal.timeout(30000) });
+      setText('login-error', '');
+    } else if (loginMode === 'owner') {
       const name = byId('owner-login-name').value.trim();
       if (!name) { setText('login-error', 'Enter your owner name.'); return; }
       await api('/api/login-owner', { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, password: byId('password').value }),
-        signal: AbortSignal.timeout(5000) });
+        signal: AbortSignal.timeout(30000) });
     } else {
       await api('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: byId('password').value }),
-        signal: AbortSignal.timeout(5000) });
+        signal: AbortSignal.timeout(30000) });
     }
     byId('password').value = '';
     // Resolve identity/role before the first paint so the console never

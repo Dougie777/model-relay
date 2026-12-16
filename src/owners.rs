@@ -13,11 +13,20 @@ use crate::protocol::{constant_time_eq, MAX_OWNERS, MAX_OWNER_NAME, MAX_PASSWORD
 
 const ROUNDS: u32 = 600_000;
 const DIGEST_LEN: usize = 32;
+/// The two founding operator accounts: full admin, immune to the
+/// self-signup cap and deletable only by another admin via the API.
+pub const ADMIN_NAMES: [&str; 2] = ["doug", "aaron"];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Owner {
     pub name: String,
     pub created_at: f64,
+    /// Account email (signup field). Optional today; email verification and
+    /// password-reset mail will attach to it once the mail service is live
+    /// (Doug, Dec 16: "when you sign up for a password and password reset
+    /// ... through email, I'll get that working shortly").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -30,6 +39,10 @@ struct Record {
     /// session. Persisted, so sessions survive server restarts.
     #[serde(default)]
     session_hash: Option<String>,
+    /// Account email, captured at signup. Optional — older records and
+    /// admin-created accounts may not have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
 }
 
 impl Record {
@@ -84,10 +97,6 @@ fn hash(password: &str, salt: &str) -> [u8; DIGEST_LEN] {
     out
 }
 
-fn token_key(password: &str) -> String {
-    hex::encode(Sha256::digest(password.as_bytes()))
-}
-
 fn sha256_hex(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
@@ -117,10 +126,28 @@ fn valid_password(password: &str) -> Option<&str> {
     ok.then_some(password)
 }
 
+/// Loose email sanity check for the signup field: one @, a dot in the
+/// domain, no spaces. Deliberately permissive — a strict RFC parser would
+/// reject real addresses; verification (when the mail service lands) is the
+/// real gate, not the format check here.
+fn valid_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    if email.is_empty() || email.len() > 254 || email.contains(' ') {
+        return None;
+    }
+    let (local, domain) = email.split_once('@')?;
+    if local.is_empty() || !domain.contains('.') || domain.starts_with('.') || domain.ends_with('.') {
+        return None;
+    }
+    if !domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return None;
+    }
+    Some(email)
+}
+
 #[derive(Default)]
 struct Inner {
     records: HashMap<String, Record>,
-    verified: HashMap<String, String>,
 }
 
 pub struct Registry {
@@ -180,22 +207,10 @@ impl Registry {
         Ok(())
     }
 
-    fn unique(&self, inner: &Inner, exclude: Option<&str>, password: &str) -> Result<(), RegistryError> {
-        for (name, record) in &inner.records {
-            if Some(name.as_str()) == exclude {
-                continue;
-            }
-            if record.verify(password) {
-                return Err(RegistryError::Conflict("another owner already uses this password".into()));
-            }
-        }
-        Ok(())
-    }
-
     pub fn list(&self) -> Vec<Owner> {
         let inner = self.lock();
         let mut owners: Vec<Owner> = inner.records.iter()
-            .map(|(name, record)| Owner { name: name.clone(), created_at: record.created_at })
+            .map(|(name, record)| Owner { name: name.clone(), created_at: record.created_at, email: record.email.clone() })
             .collect();
         owners.sort_by(|a, b| a.name.cmp(&b.name));
         owners
@@ -204,7 +219,7 @@ impl Registry {
     pub fn get(&self, name: &str) -> Option<Owner> {
         let inner = self.lock();
         inner.records.get(name)
-            .map(|record| Owner { name: name.to_string(), created_at: record.created_at })
+            .map(|record| Owner { name: name.to_string(), created_at: record.created_at, email: record.email.clone() })
     }
 
     pub fn create(&self, raw_name: &str, password: &str) -> Result<Owner, RegistryError> {
@@ -212,20 +227,67 @@ impl Registry {
             "owner names use 1-{MAX_OWNER_NAME} characters, starting alphanumeric, then lowercase letters, digits, dot, dash or underscore")))?;
         let password = valid_password(password).ok_or_else(|| RegistryError::Invalid(format!(
             "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
+        self.create_internal(name, password, None)
+    }
+
+    /// Shared creation path for admin-created and self-signup accounts.
+    /// Self-signups count against MAX_OWNERS; founding accounts (doug,
+    /// aaron) are exempt so a full registry never locks out the owners.
+    fn create_internal(&self, name: String, password: &str, email: Option<String>) -> Result<Owner, RegistryError> {
         let mut inner = self.lock();
         if inner.records.contains_key(&name) {
             return Err(RegistryError::Conflict("that owner name is already registered".into()));
         }
-        if inner.records.len() >= MAX_OWNERS {
+        let is_founding = ADMIN_NAMES.contains(&name.as_str());
+        if inner.records.len() >= MAX_OWNERS && !is_founding {
             return Err(RegistryError::Invalid(format!("at most {MAX_OWNERS} owners are registered")));
         }
-        self.unique(&inner, None, password)?;
         let salt = Uuid::new_v4().simple().to_string();
         let digest = hex::encode(hash(password, &salt));
         let created_at = now();
-        inner.records.insert(name.clone(), Record { salt, digest, created_at, session_hash: None });
+        inner.records.insert(name.clone(), Record { salt, digest, created_at, session_hash: None, email: email.clone() });
         self.save(&inner)?;
-        Ok(Owner { name, created_at })
+        Ok(Owner { name, created_at, email })
+    }
+
+    /// Self-signup: any new visitor can create their own account (Doug,
+    /// Dec 16: "every non-emitting user should have the ability to create
+    /// an ID and password"). Email verification is not wired up yet, so
+    /// signup is open; founding names can never be self-registered.
+    pub fn signup(&self, raw_name: &str, password: &str, raw_email: Option<&str>) -> Result<(Owner, String), RegistryError> {
+        let name = valid_name(raw_name).ok_or_else(|| RegistryError::Invalid(format!(
+            "owner names use 1-{MAX_OWNER_NAME} characters, starting alphanumeric, then lowercase letters, digits, dot, dash or underscore")))?;
+        if ADMIN_NAMES.contains(&name.as_str()) {
+            return Err(RegistryError::Conflict("that name is reserved".into()));
+        }
+        let password = valid_password(password).ok_or_else(|| RegistryError::Invalid(format!(
+            "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
+        // Email is captured when provided (format-checked loosely); when the
+        // mail service goes live it becomes the verification/reset channel.
+        let email = match raw_email {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                valid_email(raw).ok_or_else(|| RegistryError::Invalid(
+                    "that email address does not look right".to_string()))?),
+            _ => None,
+        };
+        // Create the record and issue the dashboard session in one pass:
+        // the password was validated (not yet hashed) seconds ago, so
+        // re-verifying it through login() would burn another full PBKDF2
+        // round for nothing.
+        let mut inner = self.lock();
+        if inner.records.contains_key(&name) {
+            return Err(RegistryError::Conflict("that owner name is already registered".into()));
+        }
+        let salt = Uuid::new_v4().simple().to_string();
+        let digest = hex::encode(hash(password, &salt));
+        let created_at = now();
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let session_hash = sha256_hex(&token);
+        inner.records.insert(name.clone(), Record {
+            salt, digest, created_at, session_hash: Some(session_hash), email: email.clone(),
+        });
+        self.save(&inner)?;
+        Ok((Owner { name, created_at, email }, token))
     }
 
     pub fn delete(&self, name: &str) -> Result<(), RegistryError> {
@@ -233,7 +295,6 @@ impl Registry {
         if inner.records.remove(name).is_none() {
             return Err(RegistryError::Invalid("no such owner".into()));
         }
-        inner.verified.retain(|_, owner| owner != name);
         self.save(&inner)
     }
 
@@ -244,12 +305,11 @@ impl Registry {
         if !inner.records.contains_key(name) {
             return Err(RegistryError::Invalid("no such owner".into()));
         }
-        self.unique(&inner, Some(name), password)?;
         let salt = Uuid::new_v4().simple().to_string();
         let digest = hex::encode(hash(password, &salt));
         let created_at = inner.records[name].created_at;
-        inner.records.insert(name.to_string(), Record { salt, digest, created_at, session_hash: None });
-        inner.verified.retain(|_, owner| owner != name);
+        let email = inner.records[name].email.clone();
+        inner.records.insert(name.to_string(), Record { salt, digest, created_at, session_hash: None, email });
         self.save(&inner)
     }
 
@@ -267,8 +327,9 @@ impl Registry {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         record.session_hash = Some(sha256_hex(&token));
         let created_at = record.created_at;
+        let email = record.email.clone();
         self.save(&inner).ok()?;
-        Some((Owner { name, created_at }, token))
+        Some((Owner { name, created_at, email }, token))
     }
 
     /// Clear the owner's active dashboard session (logout).
@@ -290,32 +351,6 @@ impl Registry {
         let inner = self.lock();
         inner.records.iter()
             .find(|(_, record)| record.session_hash.as_deref() == Some(hash.as_str()))
-            .map(|(name, record)| Owner { name: name.clone(), created_at: record.created_at })
-    }
-
-    pub fn resolve(&self, password: &str) -> Option<Owner> {
-        if password.is_empty() {
-            return None;
-        }
-        let key = token_key(password);
-        {
-            let inner = self.lock();
-            if let Some(name) = inner.verified.get(&key) {
-                if let Some(record) = inner.records.get(name) {
-                    return Some(Owner { name: name.clone(), created_at: record.created_at });
-                }
-            }
-        }
-        let mut inner = self.lock();
-        let found = inner.records.iter()
-            .find(|(_, record)| record.verify(password))
-            .map(|(name, record)| (name.clone(), record.created_at));
-        match found {
-            Some((name, created_at)) => {
-                inner.verified.insert(key, name.clone());
-                Some(Owner { name, created_at })
-            }
-            None => None,
-        }
+            .map(|(name, record)| Owner { name: name.clone(), created_at: record.created_at, email: record.email.clone() })
     }
 }

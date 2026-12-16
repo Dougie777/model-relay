@@ -24,7 +24,7 @@ mod worker;
 pub use api::{chat_completions, list_models, healthz};
 pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_owner,
                     reset_owner_password, dashboard_login, dashboard_owner_login,
-                    dashboard_me, create_key, revoke_key,
+                    signup_owner, dashboard_me, create_key, revoke_key,
                     toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision};
 pub use worker::worker_upgrade;
 
@@ -138,15 +138,17 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, Relay
             return Ok(Auth::ApiKey(owner, key_id));
         }
     }
-    if let Some(owner) = state.registry.resolve(token) {
-        return Ok(Auth::Owner(owner));
-    }
+    // Owner passwords are NO LONGER accepted as bearer credentials (Doug,
+    // Dec 16: "the login token thing is a disaster. Just remove it").
+    // Machine access is API keys only (relay-...); humans sign in with
+    // name + password via /api/login-owner.
     if let Some(api) = state.config.api_token.as_deref() {
         if constant_time_eq(token.as_bytes(), api.as_bytes()) {
             return Ok(Auth::Guest);
         }
     }
-    Err(RelayError::new(401, "unauthorized", "The provided credentials are not valid."))
+    Err(RelayError::new(401, "unauthorized",
+        "The provided credentials are not valid. Use an API key (relay-...) for machine access."))
 }
 
 pub fn error_response(err: RelayError) -> Response {
@@ -197,6 +199,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/logout", post(dashboard_logout))
         .route("/api/me", get(dashboard_me))
         .route("/api/owners", post(create_owner))
+        .route("/api/signup", post(signup_owner))
         .route("/api/owners/{name}", delete(delete_owner))
         .route("/api/owners/{name}/password", post(reset_owner_password))
         .route("/api/keys", post(create_key))

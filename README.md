@@ -123,16 +123,20 @@ curl -b cookies -X POST http://127.0.0.1:8395/api/owners \
 
 Owners can be listed in the dashboard, deleted, or have passwords reset
 (`DELETE /api/owners/{name}`, `POST /api/owners/{name}/password`). Owner
-passwords must be 8–256 printable ASCII characters.
+passwords must be 8–256 printable ASCII characters. Anyone can also
+self-signup via the dashboard's **Create account** tab or
+`POST /api/signup` (name + password; email verification is not wired up
+yet). The founding names (doug, aaron) are reserved for admins.
 
 ### 2b. Create API keys (optional)
 
 Dashboard → **Keys & usage** → create a key per owner (up to 8 each). The
 secret (`relay-…`) is shown exactly once; only its SHA-256 hash is stored.
-A key works everywhere an owner password works — API calls (with per-key
-token usage tracking: prefill, generation, cached prefill) and worker
-registration. Keys route with their owner's priority and are deleted (usage
-included) when the key is revoked or the owner is deleted.
+API keys are the ONLY machine credential: owner passwords log into the
+dashboard and never work as API or worker bearer tokens. Keys carry per-key
+token usage tracking (prefill, generation, cached prefill), route with their
+owner's priority, and are deleted (usage included) when revoked or when the
+owner is deleted.
 
 ### 3. Attach a worker
 
@@ -151,7 +155,7 @@ LM Studio, vLLM, llama-swap, ...):
 relay-worker \
   --server wss://relay.example.com \
   --owner aaron \
-  --token "<owner password>" \
+  --token "relay-<api key>" \
   --backend http://127.0.0.1:11434/v1 \
   --models llama3.2:3b
 ```
@@ -163,8 +167,8 @@ and re-advertises on every connect.
 | Flag | Default | Purpose |
 |---|---|---|
 | `--server` | `wss://127.0.0.1:8395/worker` | Relay URL. `wss://` anywhere, or `ws://` for loopback. A root path is completed to `/worker` automatically. |
-| `--owner` | — | Owner name this worker registers under (must match the token). |
-| `--token` | `$RELAY_OWNER_PASSWORD` | Owner password or API key. |
+| `--owner` | — | Owner name this worker registers under (must match the key's owner). |
+| `--token` | `$RELAY_OWNER_PASSWORD` | An API key (`relay-…`) — the only machine credential; owner passwords no longer work. |
 | `--backend` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL of the local model server. |
 | `--name` | hostname | Friendly machine name on the dashboard. |
 | `--slots` | `1` | Max concurrent jobs (1–8). |
@@ -173,8 +177,9 @@ and re-advertises on every connect.
 
 ### 4. Call the API
 
-Any OpenAI SDK works — point `base_url` at the relay and use an API key, an
-owner password (or guest token) as the Bearer credential:
+Any OpenAI SDK works — point `base_url` at the relay and use an API key
+(or guest token) as the Bearer credential. Owner passwords are dashboard-
+login only and are never accepted here:
 
 ```bash
 curl https://relay.example.com/v1/chat/completions \
@@ -239,8 +244,9 @@ derivation) — content is never stored.
 
 ## Security notes
 
-- Workers **must** authenticate with an owner password or API key; a guest
-  token can call the API but never register a worker.
+- Workers **must** authenticate with an API key; a guest token can call the
+  API but never register a worker. Owner passwords log into the dashboard
+  only — they are never accepted as bearer credentials.
 - The worker CLI refuses non-TLS (`ws://`) connections except to loopback.
 - Worker connections carry WebSocket ping/pong keepalive (25s interval; a
   silent connection is dropped after 75s and reconnected).

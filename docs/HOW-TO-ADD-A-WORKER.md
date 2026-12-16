@@ -66,7 +66,7 @@ drops. Keep the terminal open for a first test, then install it as a service
 |---|---|---|
 | `--server` | `wss://127.0.0.1:8395/worker` | Relay URL (`wss://` required except loopback; a root path auto-completes to `/worker`) |
 | `--owner` | -- | Your owner name (must match the token) |
-| `--token` | `$RELAY_OWNER_PASSWORD` | Your owner password or an API key |
+| `--token` | `$RELAY_OWNER_PASSWORD` | An API key (`relay-…`) — the only machine credential. Owner passwords no longer work here. |
 | `--backend` | `http://127.0.0.1:11434/v1` | Your local model server's OpenAI-compatible base URL |
 | `--models` | auto-detect | Comma-separated model IDs to advertise instead of auto-detecting |
 | `--name` | hostname | Friendly machine name on the dashboard |

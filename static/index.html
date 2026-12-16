@@ -80,16 +80,25 @@
       <h1>OpenMyToken</h1>
       <form id="login">
         <div class="login-modes" role="tablist" aria-label="Sign-in mode">
-          <button type="button" id="mode-owner" class="mode active">Owner account</button>
+          <button type="button" id="mode-owner" class="mode active">Sign in</button>
+          <button type="button" id="mode-signup" class="mode">Create account</button>
           <button type="button" id="mode-master" class="mode">Master password</button>
         </div>
         <div id="owner-name-row">
-          <label for="owner-login-name">Owner name</label>
+          <label for="owner-login-name" id="owner-name-label">Owner name</label>
           <input id="owner-login-name" type="text" autocomplete="username" placeholder="your owner name">
         </div>
-        <label for="password">Password</label>
+        <div id="signup-email-row" hidden>
+          <label for="signup-email">Email <span class="hint">(for password reset later — not verified yet)</span></label>
+          <input id="signup-email" type="email" autocomplete="email" placeholder="you@example.com">
+        </div>
+        <label for="password" id="password-label">Password</label>
         <input id="password" type="password" autocomplete="current-password" required>
-        <button class="primary" type="submit">Sign in</button>
+        <div id="signup-confirm-row" hidden>
+          <label for="signup-confirm">Confirm password</label>
+          <input id="signup-confirm" type="password" autocomplete="new-password">
+        </div>
+        <button class="primary" type="submit" id="login-submit">Sign in</button>
         <p class="feedback" id="login-error" role="status"></p>
       </form>
       <p class="signin-docs">
@@ -225,8 +234,8 @@
                 <label>Speed<select id="preference"><option value="fastest">Fastest</option><option value="slowest">Slowest</option></select></label>
                 <label>Model<select id="model" required></select></label>
               </div>
-              <label for="bearer">Owner password or API key (Bearer)</label>
-              <input id="bearer" type="password" autocomplete="off" placeholder="owner password or relay- key to route with priority">
+              <label for="bearer">API key (Bearer)</label>
+              <input id="bearer" type="password" autocomplete="off" placeholder="relay-... key from Keys & usage">
               <label for="cache-key">Cache key (optional, sticky routing)</label>
               <input id="cache-key" type="text" autocomplete="off" placeholder="e.g. conversation id">
               <label for="prompt">Prompt</label>
@@ -241,7 +250,7 @@
           <div class="api-body">
             <div class="endpoint"><span>Fastest base URL</span><code id="fast-url"></code><button class="secondary copy" type="button" data-target="fast-url" aria-label="Copy">Copy</button></div>
             <div class="endpoint"><span>Slowest base URL</span><code id="slow-url"></code><button class="secondary copy" type="button" data-target="slow-url" aria-label="Copy">Copy</button></div>
-            <p>Use an owner password or an API key (<code>relay-…</code>, created under Keys &amp; usage) as the Bearer credential for <code>GET /v1/models</code> and <code>POST /v1/chat/completions</code>. Owners reach their own machines first; idle machines lend to others.</p>
+            <p>Use an API key (<code>relay-…</code>, created under Keys &amp; usage) as the Bearer credential for <code>GET /v1/models</code> and <code>POST /v1/chat/completions</code>. Owners reach their own machines first; idle machines lend to others.</p>
             <p>Route tokens: <code>/fast/</code>, <code>/slow/</code>, or context floors like <code>/256k/v1/chat/completions</code> — up to two tokens, any order. <code>GET /256k/v1/models</code> lists models meeting the floor.</p>
             <p>Run a worker: <code>relay-worker --server wss://HOST/ --owner NAME --backend http://127.0.0.1:11434/v1</code></p>
           </div>
