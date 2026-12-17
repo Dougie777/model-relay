@@ -14,8 +14,7 @@
     <header class="landing-nav">
       <a class="brand" href="#top"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
       <nav aria-label="Landing">
-        <a href="#how">How it works</a>
-        <a href="#tokens">Swap tokens</a>
+        <a href="#how">Get started</a>
         <a href="#api">API</a>
         <button id="landing-login" class="primary" type="button">Log in</button>
       </nav>
@@ -23,30 +22,21 @@
     <main id="top">
       <section class="hero">
         <h1>Open compute.<br>Swap your tokens.</h1>
-        <p class="hero-sub">OpenMyToken is an open network for sharing AI compute. Machines join the pool with their own model backends, and every request you send is matched to a machine that can serve it. Your tokens flex three ways: <strong>trade out</strong> to run several agents in parallel on one machine, <strong>trade up</strong> from slow tokens to faster-but-fewer, or <strong>trade down</strong> from fast tokens to more slower tokens. Or just use them at the same speed you contributed.</p>
+        <p class="hero-sub">OpenMyToken is an open network for sharing AI compute. Machines join the pool with their own model backends, and every request you send is matched to a machine that can serve it. Swap your tokens: <strong>trade out</strong> to run multiple agents at once, <strong>trade up</strong> to swap your slow tokens for faster but fewer, or <strong>trade down</strong> to swap your fast tokens for more tokens at a slower speed. Or just use them at the same speed you contributed.</p>
         <div class="hero-actions">
           <button id="hero-login" class="primary big" type="button">Log in to the dashboard</button>
-          <a class="secondary big" href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a>
+          <a class="secondary big" href="/docs/HOW-TO-ADD-A-WORKER.md">Share a machine</a>
         </div>
       </section>
       <section id="how" class="landing-panel">
-        <header class="section-header"><h2>How it works</h2><span>OpenAI-compatible, zero lock-in</span></header>
+        <header class="section-header"><h2>Get started</h2><span>It&rsquo;s easy</span></header>
         <figure class="landing-figure">
           <img src="/static/img/swap-your-tokens.webp" alt="Swap your tokens: trade out to run agents in parallel, trade up from slow tokens to faster but fewer, or trade down from fast tokens to more slow tokens. You can also use tokens at the same speed you contributed." loading="lazy" width="1280" height="640">
         </figure>
         <div class="landing-cols">
-          <article><h3>1 · Contribute</h3><p>Run a small worker on any machine with a local model backend. Idle capacity joins the shared pool automatically.</p></article>
-          <article><h3>2 · Route</h3><p>Send standard OpenAI requests to <code>/v1/chat/completions</code>. Prefix-match routing keeps conversations on warm, cached machines for maximum speed.</p></article>
-          <article><h3>3 · Swap</h3><p><strong>Trade out</strong> &mdash; run several agents in parallel. <strong>Trade up</strong> &mdash; slow tokens become faster, but fewer. <strong>Trade down</strong> &mdash; fast tokens become more, but slower. Or use tokens at the same speed you contributed.</p></article>
-        </div>
-      </section>
-      <section id="tokens" class="landing-panel">
-        <header class="section-header"><h2>Swap your tokens</h2><span>Your tokens, your terms</span></header>
-        <div class="landing-copy">
-          <p><strong>Trade out.</strong> One token stream becomes several agents working in parallel on the same machine &mdash; running more agents than one GPU could serve on its own.</p>
-          <p><strong>Trade up.</strong> Exchange slow tokens for faster ones &mdash; fewer tokens, quicker responses.</p>
-          <p><strong>Trade down.</strong> Exchange fast tokens for more slower tokens &mdash; when speed matters less than volume.</p>
-          <p>Or use your tokens at the same speed you contributed.</p>
+          <article><h3>1 · Share a machine</h3><p>Plug any spare computer into the pool. Install a small worker and your machine&rsquo;s idle capacity earns tokens for you, automatically.</p></article>
+          <article><h3>2 · Join the network</h3><p>Create an account and add yourself to the network. The tokens your machine generates become yours to spend.</p></article>
+          <article><h3>3 · Put your tokens to work</h3><p>Run agents in parallel, swap slow tokens for faster but fewer, or fast tokens for more at a slower speed &mdash; whatever your work needs.</p></article>
         </div>
       </section>
       <section id="api" class="landing-panel">
