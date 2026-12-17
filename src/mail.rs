@@ -7,6 +7,7 @@
 
 use lettre::message::Mailbox;
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::Tls;
 use lettre::{Message, SmtpTransport, Transport};
 
 /// Everything needed to send mail.
@@ -46,6 +47,10 @@ impl Mailer {
             .map_err(|e| format!("build: {e}"))?;
         let transport = SmtpTransport::builder_dangerous("smtp.resend.com")
             .port(587)
+            // Resend's SMTP endpoint REQUIRES STARTTLS before auth; without
+            // this the server rejects with 538 "Must issue a STARTTLS first".
+            .tls(Tls::Required(lettre::transport::smtp::client::TlsParameters::new_rustls(
+                "smtp.resend.com".to_string()).expect("valid hostname")))
             .credentials(self.credentials.clone())
             .build();
         // lettre's send is blocking; run it on a blocking task so a slow
