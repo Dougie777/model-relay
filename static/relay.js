@@ -616,9 +616,23 @@ document.addEventListener('click', event => {
   button.setAttribute('aria-label', reveal ? 'Hide password' : 'Show password');
 });
 
-// Resend verification: re-uses the email typed on the login form.
-byId('resend-verify')?.addEventListener('click', async event => {
-  const button = event.target;
+// Dynamic signin-card buttons ("Resend verification email", "Back to sign in")
+// are created after page load, so direct listeners never find them — the old
+// byId('resend-verify')?.addEventListener() silently no-opped because the
+// button didn't exist yet, and "Back to sign in" had no handler at all.
+// Both are now handled via delegation. Dec 18.
+document.addEventListener('click', async event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.id === 'back-to-login') {
+    const done = byId('forgot-done');
+    if (done) done.hidden = true;
+    byId('login').hidden = false;
+    setText('login-error', '');
+    return;
+  }
+  if (button.id !== 'resend-verify') return;
+  // Resend verification: re-uses the email typed on the login form.
   button.disabled = true;
   try {
     const email = byId('login-email').value.trim();
