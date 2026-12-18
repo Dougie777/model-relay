@@ -26,8 +26,6 @@ struct Server {
     path: std::path::PathBuf,
     ledger: Arc<relay::ledger::LedgerStore>,
     exchange: Arc<relay::exchange::ExchangeStore>,
-    availability: Arc<relay::availability::AvailabilityStore>,
-    abuse: Arc<relay::abuse::AbuseMonitor>,
 }
 
 /// Log in to the dashboard and return the session cookie value.
@@ -78,8 +76,6 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap());
     let server_ledger = ledger.clone();
     let server_exchange = exchange.clone();
-    let server_availability = availability.clone();
-    let server_abuse = abuse.clone();
     let state = AppState::new(
         RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse),
         registry,
@@ -95,8 +91,7 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
-    Server { port, path, ledger: server_ledger, exchange: server_exchange,
-             availability: server_availability, abuse: server_abuse }
+    Server { port, path, ledger: server_ledger, exchange: server_exchange }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,9 +625,12 @@ async fn suspension_backoff_ladder_and_reset() {
     let worker = Arc::new(WorkerState::new(
         "flaky".to_string(), "alice".to_string(), 1,
         vec!["m".to_string()], HashMap::new(), HashMap::new(), cmd_tx));
-    let core = RelayCore::new(Arc::new(relay::usage::UsageStore::open(
-        temp_path("backoff")).unwrap()),
-        Arc::new(relay::ledger::LedgerStore::open(temp_path("backoff-ledger")).unwrap()));
+    let core = RelayCore::new(
+        Arc::new(relay::usage::UsageStore::open(temp_path("backoff")).unwrap()),
+        Arc::new(relay::ledger::LedgerStore::open(temp_path("backoff-ledger")).unwrap()),
+        Arc::new(relay::exchange::ExchangeStore::open(temp_path("backoff-exchange")).unwrap()),
+        Arc::new(relay::availability::AvailabilityStore::open(temp_path("backoff-avail")).unwrap()),
+        Arc::new(relay::abuse::AbuseMonitor::open(temp_path("backoff-abuse")).unwrap()));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 
@@ -973,10 +971,77 @@ async fn credit_earners_never_hit_the_surplus_gate() {
 }
 
 #[tokio::test]
+async fn exchange_recorded_matched_pair_for_cross_owner_service() {
+    // Spec Dec 18 2026 §4: when one member's node performs verified work for
+    // another, the exchange ledger records a matched pair — provider
+    // +credits, requester -credits — busy or idle, deduped by lease id.
+    // Self-service work earns no net reward.
+    let server = start_server("exchange-pair", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+    ]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "w1".to_string(),
+        vec!["test-model".to_string()], HashMap::new(),
+        "hello from alice".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+    // Seed bob with a positive exchange balance so the contribution gate lets
+    // him draw on network capacity without his own node (bob supplies, alice
+    // consumes: bob +1000, alice -1000).
+    server.exchange.record_exchange("bob", "alice", 1_000.0, "seed-bob");
+    assert!(server.exchange.balance("bob") > 999.0);
+    assert!(server.exchange.balance("alice") < -999.0);
+
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let (status, body) = chat_status(server.port, &bob_key, "test-model").await;
+    assert_eq!(status, 200, "bob's request is served on alice's node");
+    assert_eq!(body["choices"][0]["message"]["content"], "hello from alice");
+
+    // The served job appears as a matched pair (fake worker reports 10
+    // completion tokens in 1.0s): the exchange ledger stores a
+    // provider-side + requester-side entry sharing one exchange_id (same
+    // fields on both sides; balance math dedupes per side by exchange_id).
+    let rows: Vec<_> = server.exchange
+        .recent("alice", 10)
+        .into_iter()
+        .filter(|e| e.provider == "alice" && e.requester == "bob"
+            && e.exchange_id != "seed-bob")
+        .collect();
+    let mut ids: Vec<&str> = rows.iter().map(|e| e.exchange_id.as_str()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 1, "exactly one exchange for the served job");
+    assert_eq!(rows.len(), 2, "matched pair stored as two side entries");
+    let credits = rows[0].credits;
+    assert!(credits > 0.0, "serving work earns the provider");
+    // Matched: bob consumed exactly what alice earned; balances move by the
+    // same amount in opposite directions.
+    assert!((server.exchange.consumed_in_window("bob") - credits).abs() < 1e-6,
+        "requester consumed the same amount the provider earned");
+    assert!((server.exchange.balance("bob") - (1_000.0 - credits)).abs() < 1e-6);
+    assert!((server.exchange.balance("alice") - (-1_000.0 + credits)).abs() < 1e-6);
+
+    // Self-service earns nothing: alice's own request is served by her own
+    // node and must not move balances.
+    let alice_balance_before = server.exchange.balance("alice");
+    let (status, _body) = chat_status(server.port, &alice_key, "test-model").await;
+    assert_eq!(status, 200);
+    assert!((server.exchange.balance("alice") - alice_balance_before).abs() < 1e-9,
+        "self-service must not earn net credits");
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn surplus_gate_freshness_expires_before_allowance_matters() {
-    // Freshness is checked before allowance: once the window passes, an
-    // owner with a positive allowance is still surplus_expired. Unit-level
-    // check through the ledger API (e2e server shares one store).
+    // Freshness is checked before allowance: once the window passes, the
+    // legacy surplus rights expire. Unit-level check through the ledger API
+    // (e2e server shares one store).
     let path = std::env::temp_dir().join(format!("surplus-e2e-fresh-{}.json",
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap().as_secs()));

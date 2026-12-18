@@ -523,7 +523,7 @@ fn effective_average(samples: &[f64], bar: Option<f64>) -> f64 {
 /// usage when the completion Stats frame arrives.
 fn estimate_request_credits(session: &Session) -> f64 {
     match session.body.get("max_tokens").and_then(serde_json::Value::as_u64) {
-        Some(tokens) => (tokens.min(CREDIT_ESTIMATE_MAX_TOKENS).max(1)) as f64,
+        Some(tokens) => tokens.clamp(1, CREDIT_ESTIMATE_MAX_TOKENS) as f64,
         None => CREDIT_ESTIMATE_DEFAULT,
     }
 }
@@ -815,8 +815,16 @@ impl RelayCore {
                 for (owner, name) in gone {
                     actions.push((owner, name, 0.0, AvailTick::End));
                 }
-                core.avail_counting.retain(|id, _| core.workers.contains_key(id));
-                for (id, w) in &core.workers {
+                let live_ids: std::collections::HashSet<String> =
+                    core.workers.keys().cloned().collect();
+                core.avail_counting.retain(|id, _| live_ids.contains(id));
+                // Snapshot worker identity/eligibility first: iterating
+                // core.workers while mutating core.avail_counting conflicts
+                // through the MutexGuard deref.
+                let snapshot: Vec<(String, Arc<WorkerState>)> = core.workers.iter()
+                    .map(|(id, w)| (id.clone(), w.clone()))
+                    .collect();
+                for (id, w) in snapshot {
                     let eligible = !w.closing.load(Ordering::Relaxed)
                         && !w.paused.load(Ordering::Relaxed)
                         && w.suspended_until.load(Ordering::Relaxed) <= now_epoch;
@@ -997,11 +1005,13 @@ impl RelayCore {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
         worker.last_request.store(epoch() as u64, Ordering::Relaxed);
-        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        // Set allocation/reservation BEFORE wrapping in Arc (immutable there).
+        let mut lease = Lease::new(session, worker.id.clone());
         lease.allocation = allocation;
         if reservation.is_some() {
-            *lease.reservation.lock().unwrap_or_else(|e| e.into_inner()) = reservation;
+            *lease.reservation.get_mut().unwrap_or_else(|e| e.into_inner()) = reservation;
         }
+        let lease = Arc::new(lease);
         core.jobs.insert(lease.id.clone(), lease.clone());
         worker.job_count.fetch_add(1, Ordering::Relaxed);
         // Caller bookkeeping (contribution system): aggregate by caller so
@@ -1382,7 +1392,7 @@ impl RelayCore {
                 }
                 if let Some(worker) = own.iter().find(|w| w.free()) {
                     return Ok(self.lease_locked(session.clone(), worker,
-                                                Allocation::Own, None, &mut core));
+                                                Allocation::None, None, &mut core));
                 }
                 // Owner-priority preemption (Doug, Dec 18): when an owner's
                 // request arrives and their own nodes are busy, check whether
@@ -2479,10 +2489,8 @@ mod contribution_tests {
 
     struct Fixture {
         core: Arc<RelayCore>,
-        ledger: Arc<LedgerStore>,
         exchange: Arc<ExchangeStore>,
         availability: Arc<AvailabilityStore>,
-        abuse: Arc<AbuseMonitor>,
     }
 
     /// A RelayCore built directly (no spawned tasks) with fresh temp stores —
@@ -2498,14 +2506,14 @@ mod contribution_tests {
             waiting: AtomicUsize::new(0),
             cooldown_minutes: AtomicU64::new(0),
             usage,
-            ledger: ledger.clone(),
+            ledger,
             exchange: exchange.clone(),
             availability: availability.clone(),
-            abuse: abuse.clone(),
+            abuse,
             allocation_split: ALLOCATION_SPLIT_DEFAULT,
             changed: Notify::new(),
         });
-        Fixture { core, ledger, exchange, availability, abuse }
+        Fixture { core, exchange, availability }
     }
 
     fn add_worker(f: &Fixture, owner: &str, name: &str, slots: u32) {
@@ -2587,9 +2595,10 @@ mod contribution_tests {
         let now = epoch();
         f.availability.begin("alice", "a1", 100.0, now - 100.0);
         f.availability.begin("bob", "b1", 100.0, now - 100.0);
-        // alice is deeply negative; bob is zero.
-        f.exchange.record_exchange("bob", "alice", 50_000.0, "debt1");
+        // alice is deeply negative (consumed from carol); bob stays at zero.
+        f.exchange.record_exchange("carol", "alice", 50_000.0, "debt1");
         assert!(f.exchange.balance("alice") < -49_000.0);
+        assert_eq!(f.exchange.balance("bob"), 0.0);
         let mut core = f.core.lock();
         core.caller_load.insert("alice".to_string(), load(1, 0));
         core.caller_load.insert("bob".to_string(), load(1, 0));

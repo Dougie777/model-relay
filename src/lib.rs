@@ -5,7 +5,6 @@ pub mod exchange;
 pub mod images;
 pub mod keys;
 pub mod ledger;
-pub mod exchange;
 pub mod mail;
 pub mod owners;
 pub mod protocol;

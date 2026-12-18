@@ -292,6 +292,11 @@ real domain.
 
 ## Token contribution ledger & surplus access
 
+> **Note (Dec 18 2026):** the HTTP access gate is now the contribution system
+> below — see "Contribution & credit system". The surplus machinery remains
+> as ledger-level legacy entitlement; `surplus_expired`/`no_credits` are no
+> longer emitted by the API (rejections carry `no_contribution_access`).
+
 OpenMyToken turns idle compute into a bankable credit system. Every completed
 chat job earns **credits** for the machine's owner, weighted by speed against
 a rolling 30-day network-wide speed average (the "bar"): a machine at exactly
@@ -349,6 +354,101 @@ spendable grants, not reserve-locked.
 | `RELAY_SURPLUS_UTIL_THRESHOLD` | 0.50 | max busy-slot fraction for surplus draws |
 | `RELAY_MAX_SURPLUS_TPS` | 50 | per-owner token rate on surplus (v2 enforcement) |
 | `RELAY_MAX_SURPLUS_DAILY` | 50000 | per-owner daily surplus cap |
+
+## Contribution & credit system (Dec 18 2026)
+
+The network tracks two independent kinds of contribution, both measured over
+a configurable rolling window (default 7 days):
+
+| Measurement | What it represents | What it provides |
+|---|---|---|
+| **Availability score** | Verified compute capacity offered over time (effective throughput × eligible time) | A basic share during competition |
+| **Exchange balance** | Actual work supplied minus actual work consumed | Additional access during competition when positive |
+
+Availability is NEVER converted into spendable credits. All of a member's
+nodes, requests, and connections are aggregated — opening additional
+connections never raises entitlement.
+
+### Exchange accounting
+
+When one member's node performs verified work for another:
+
+- The provider's balance increases by the work's credit value; the
+  requester's balance decreases by the same amount (zero-sum, busy or idle).
+- Credit value uses the same speed-bar valuation as the contribution ledger
+  (one raw token is not assumed equally valuable across models).
+- Self-service work (your node serving your own requests) earns nothing.
+- Each completed request is recorded exactly once (dedupe by lease id).
+
+Both sides of every exchange expire when they leave the rolling window:
+**earned credits do not roll over permanently.** Only the availability score
+rolls (recomputed continuously from verified uptime and throughput; new
+members earn immediately, no 7-day wait).
+
+Negative balances are allowed and are NOT a cash debt: they neither block
+use of spare capacity nor reduce the basic availability share. They only mean
+"no earned balance to spend for additional priority right now." Supplying
+work again increases the balance.
+
+### Scheduling
+
+- **Sole requester:** can use all otherwise-unused capacity, even with a
+  negative balance.
+- **Contention** (queued demand or capacity fully consumed): capacity splits
+  into an availability pool and a credit pool (`RELAY_ALLOCATION_SPLIT`,
+  default 50/50):
+  - The availability share is weighted by availability score (equal weights
+    when no verified scores exist yet); every member keeps a floor of at
+    least one slot.
+  - The credit share is divided equally among participants with a positive
+    balance. Each credit request holds a reservation of its estimated cost,
+    settled on completion or released on failure — balances can never be
+    double-spent.
+  - An unused pool's capacity is borrowed immediately by the other pool —
+    spare capacity is never left idle.
+- **Owner's own machines** are always free and exempt from all of the above;
+  an owner can preemptively reclaim their own node from a borrower only when
+  no other network slot can backfill.
+- **Rebalancing delay:** shares are recomputed at request boundaries (lease
+  start/drop). A new requester is served as running requests complete; worst
+  case wait is bounded by the per-request duration cap (300 s) or the output
+  token limit, whichever comes first.
+
+### Access gate
+
+A member drawing on NETWORK capacity must currently have one of:
+
+1. a verified contributing node online (within the disconnect grace
+   period, `RELAY_DISCONNECT_GRACE_SECS`), or
+2. a positive exchange balance, or
+3. legacy purchased credits (kept separate from the exchange system;
+   existing balances keep working).
+
+Otherwise the request is rejected with `no_contribution_access` (403).
+Owners with their own capacity online are always exempt.
+
+### Abuse monitoring (flagging only)
+
+`src/abuse.rs` passively watches for reciprocal-traffic rings (mutual
+exchange above a threshold), disposable-account churn, and replayed exchange
+ids. Flags surface on the admin dashboard; nothing is auto-blocked.
+
+### Migration notes
+
+- The legacy contribution ledger (credits, reserve lock, onboarding trial,
+  surplus machinery) is untouched and remains the source of
+  `legacy_spendable`. Nothing is converted between systems.
+- New stores are created on first run: `data/exchange.json`,
+  `data/availability.json`, `data/abuse.json`.
+
+### Environment tunables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RELAY_AVAILABILITY_WINDOW_SECS` | 604800 | Availability-score rolling window (7 days) |
+| `RELAY_DISCONNECT_GRACE_SECS` | 300 | Grace before a disconnect stops earning |
+| `RELAY_EXCHANGE_WINDOW_SECS` | 604800 | Exchange-entry rolling window, both sides (7 days) |
+| `RELAY_ALLOCATION_SPLIT` | 0.5 | Availability/credit pool split during contention |
 
 ## Development
 
