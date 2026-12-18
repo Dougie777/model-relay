@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 pub const MIN_CREDIT_TPS: f64 = 10.0;
 /// Speed cap as a multiple of the bar (3x bar earns 3x credits per token).
 pub const SPEED_CAP_MULT: f64 = 3.0;
-/// Solvency reserve: only this fraction of earned credits is spendable; the
-/// rest is locked as a buffer so the network always holds more than it owes
+/// Solvency reserve: this fraction of each earning is locked (not spendable)
+/// as a buffer so the network always holds more than it owes
 /// (Doug's requirement, Dec 15 2026). Lowered 0.15 -> 0.10 (Doug, Dec 18
 /// 2026). Applies to future earnings only; existing locked balances are not
 /// recomputed. Tune via RELAY_RESERVE_RATIO.
