@@ -149,6 +149,13 @@ async fn detect_ollama_context(client: &reqwest::Client, backend: &str,
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // rustls auto-selects a process-wide crypto provider only when exactly
+    // one is linked. The worker binary links both aws-lc-rs (via reqwest)
+    // and ring (via lettre), so install ring explicitly — the provider
+    // lettre already uses for mail — before any TLS is touched.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|e| anyhow::anyhow!("install rustls crypto provider: {e:?}"))?;
     let cli = Cli::parse();
     if !valid_server(&cli.server) {
         bail!("--server must be a wss:// URL, or ws:// to a loopback address");
