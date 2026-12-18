@@ -308,8 +308,17 @@ function renderCacheTable(workers) {
     chat.textContent = 'Chat';
     chat.title = `Open a chat window pinned to ${worker.name}`;
     chat.addEventListener('click', () => openChatWindow(worker.id, worker.name));
+    // Flag machines the signed-in user owns so "my servers" stand out from the
+    // rest of the pool; scoped users otherwise see every worker mixed together.
+    const nameCell = document.createElement('span');
+    nameCell.append(document.createTextNode(worker.name));
+    if (mySession && mySession.owner && worker.owner === mySession.owner) {
+      const own = tag('yours');
+      own.title = 'A machine you own — always listed here, even before it has cache activity';
+      nameCell.append(document.createTextNode(' '), own);
+    }
     return row([
-      worker.name,
+      nameCell,
       (worker.models || []).join(', ') || '—',
       streakCell,
       rateText,
@@ -348,6 +357,10 @@ function render(data) {
     // own machines flagged first.
     const workers = [...(data.own_workers || []), ...(data.other_workers || [])];
     renderWorkerTable(workers, data);
+    // Prompt cache view for scoped users: list every machine they own plus the
+    // servers handling their requests — shown even with zero cache activity so
+    // the section is never silently empty.
+    renderCacheTable(workers);
     renderKeys(data.keys || [], []);
     const activityRows = (data.activity || []).map(item => row([
       time.format(item.timestamp * 1000), item.model, item.preference,

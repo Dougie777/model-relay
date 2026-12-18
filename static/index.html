@@ -134,27 +134,38 @@
       </div>
       <section id="mystats" class="panel" hidden>
         <header class="section-header"><h2>My stats</h2><span>Your contribution and usage — only your data</span></header>
-        <div class="stat-row">
-          <article><p>Credits banked</p><strong id="ms-credits">0</strong></article>
-          <article><p>Spendable</p><strong id="ms-spendable">0</strong></article>
-          <article><p>Locked reserve</p><strong id="ms-locked">0</strong></article>
-          <article><p>Jobs served</p><strong id="ms-jobs">0</strong></article>
+        <div class="stats-body">
+          <div class="stat-group">
+            <h3>Credits &amp; surplus</h3>
+            <div class="stat-row">
+              <article><p>Credits banked</p><strong id="ms-credits">0</strong></article>
+              <article><p>Spendable</p><strong id="ms-spendable">0</strong></article>
+              <article><p>Locked reserve</p><strong id="ms-locked">0</strong></article>
+              <article><p>Surplus allowance</p><strong id="ms-allowance">0</strong></article>
+              <article><p>Surplus drawn today</p><strong id="ms-drawn-today">0</strong></article>
+            </div>
+          </div>
+          <div class="stat-group">
+            <h3>What your servers earned</h3>
+            <div class="stat-row">
+              <article><p>Tokens contributed (all-time)</p><strong id="ms-generated">0</strong></article>
+              <article><p>Contributed (30d)</p><strong id="ms-contributed">0</strong></article>
+              <article><p>Jobs served</p><strong id="ms-jobs">0</strong></article>
+              <article><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
+              <article><p>Network bar (30d)</p><strong id="ms-bar">—</strong></article>
+              <article><p>Contribution rights</p><strong id="ms-fresh">—</strong></article>
+            </div>
+          </div>
+          <div class="stat-group">
+            <h3>Where your tokens went (30d)</h3>
+            <div class="stat-row">
+              <article><p>Used on my servers</p><strong id="ms-own">0</strong></article>
+              <article><p>Used on others&#39; servers</p><strong id="ms-other">0</strong></article>
+            </div>
+          </div>
+          <p class="my-stats-note">Your own servers are always available to you — no credits needed.
+          Credits and surplus limits only apply when drawing on other members&#39; capacity.</p>
         </div>
-        <div class="stat-row">
-          <article><p>Tokens contributed (all-time)</p><strong id="ms-generated">0</strong></article>
-          <article><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
-          <article><p>Network bar (30d)</p><strong id="ms-bar">—</strong></article>
-          <article><p>Contribution rights</p><strong id="ms-fresh">—</strong></article>
-        </div>
-        <div class="stat-row">
-          <article><p>Contributed (30d)</p><strong id="ms-contributed">0</strong></article>
-          <article><p>Used on others&#39; servers (30d)</p><strong id="ms-other">0</strong></article>
-          <article><p>Used on my servers (30d)</p><strong id="ms-own">0</strong></article>
-          <article><p>Surplus allowance</p><strong id="ms-allowance">0</strong></article>
-        </div>
-        <p class="my-stats-note">Your own servers are always available to you — no credits needed.
-        Credits and surplus limits only apply when drawing on other members&#39; capacity.
-        Surplus drawn today: <strong id="ms-drawn-today">0</strong>.</p>
       </section>
       <section id="mission" class="panel">
         <header class="section-header"><h2>What is OpenMyToken?</h2><span>Democratizing access to AI compute</span></header>
