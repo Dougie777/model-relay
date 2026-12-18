@@ -25,8 +25,10 @@ pub const MIN_CREDIT_TPS: f64 = 10.0;
 pub const SPEED_CAP_MULT: f64 = 3.0;
 /// Solvency reserve: only this fraction of earned credits is spendable; the
 /// rest is locked as a buffer so the network always holds more than it owes
-/// (Doug's requirement, Dec 15 2026). Tune via RELAY_RESERVE_RATIO.
-pub const DEFAULT_RESERVE_RATIO: f64 = 0.15;
+/// (Doug's requirement, Dec 15 2026). Lowered 0.15 -> 0.10 (Doug, Dec 18
+/// 2026). Applies to future earnings only; existing locked balances are not
+/// recomputed. Tune via RELAY_RESERVE_RATIO.
+pub const DEFAULT_RESERVE_RATIO: f64 = 0.10;
 /// Rolling window length in days (SMA cap).
 pub const WINDOW_DAYS: usize = 30;
 /// Surplus freshness window: withdrawal rights expire this long after an
@@ -803,10 +805,10 @@ mod tests {
         // Seed job also locks its own reserve; check alice's entry specifically.
         store.record_job("alice", 1000, 20.0, 50.0);
         let alice = store.owner("alice").unwrap();
-        // Default reserve 15% with 5% trial slice: owners lock
-        // 1000 * 0.15 * 0.95 = 142.5; the 7.5 trial accrual funds onboarding.
-        assert!((alice.locked - 142.5).abs() < 1.0, "locked={}", alice.locked);
-        assert!((alice.spendable() - 857.5).abs() < 1.0, "spendable={}", alice.spendable());
+        // Default reserve 10% with 5% trial slice: owners lock
+        // 1000 * 0.10 * 0.95 = 95.0; the 5.0 trial accrual funds onboarding.
+        assert!((alice.locked - 95.0).abs() < 1.0, "locked={}", alice.locked);
+        assert!((alice.spendable() - 905.0).abs() < 1.0, "spendable={}", alice.spendable());
         assert!(alice.spendable() < alice.credits);
     }
 
@@ -1070,13 +1072,13 @@ mod tests {
     #[test]
     fn trial_pool_carved_from_reserve_slice() {
         let store = temp_store("trial-slice");
-        // Default reserve 15%, trial slice 5%: of 1000 earned credits,
-        // owners lock 1000 * 0.15 * 0.95 = 142.5; trial pool gets 1000 *
-        // 0.15 * 0.05 = 7.5.
+        // Default reserve 10%, trial slice 5%: of 1000 earned credits,
+        // owners lock 1000 * 0.10 * 0.95 = 95.0; trial pool gets 1000 *
+        // 0.10 * 0.05 = 5.0.
         store.record_job("alice", 1000, 20.0, 50.0);
         let alice = store.owner("alice").unwrap();
-        assert!((alice.locked - 142.5).abs() < 0.5, "locked={}", alice.locked);
-        assert!((store.trial_pool() - 7.5).abs() < 0.5, "pool={}", store.trial_pool());
+        assert!((alice.locked - 95.0).abs() < 0.5, "locked={}", alice.locked);
+        assert!((store.trial_pool() - 5.0).abs() < 0.5, "pool={}", store.trial_pool());
     }
 
     #[test]

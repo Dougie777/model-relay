@@ -174,8 +174,6 @@ function renderMyStats(stats) {
   if (!stats) return;
   const count = value => Math.round(Number(value || 0)).toLocaleString();
   byId('ms-credits').textContent = count(stats.credits);
-  byId('ms-spendable').textContent = count(stats.spendable);
-  byId('ms-locked').textContent = count(stats.locked);
   byId('ms-jobs').textContent = count(stats.jobs_served);
   byId('ms-generated').textContent = count(stats.tokens_generated);
   byId('ms-avg-speed').textContent =
