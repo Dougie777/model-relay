@@ -138,6 +138,11 @@ pub enum WorkerFrame {
         prompt_tokens: Option<u64>,
         #[serde(default)]
         cached_tokens: Option<u64>,
+        /// Seconds from request start to the first content token (streaming
+        /// jobs only). Lets the relay measure prefill speed separately from
+        /// raw completion speed. Old workers don't send it: absent = None.
+        #[serde(default)]
+        ttft_secs: Option<f64>,
     },
     Headers { id: String, status: u16, content_type: String },
     Chunk { id: String, data: String },

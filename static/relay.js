@@ -116,6 +116,16 @@ function speed(value) {
   return value && value > 0 ? Number(value).toFixed(1) : '—';
 }
 
+// Speed cell with a hover tooltip; `emphasis` marks the Effective column
+// (the speed credits are actually paid on) with the accent style.
+function speedCell(value, title, emphasis = false) {
+  const cell = document.createElement('span');
+  cell.textContent = speed(value);
+  cell.title = title;
+  if (emphasis) cell.className = 'speed-effective';
+  return cell;
+}
+
 // Small "Client N" chip; hovering reveals the underlying cache key (explicit
 // header value or derived SHA-256). Keys only ever appear on hover — the
 // table itself stays scannable and screenshot-safe.
@@ -474,11 +484,14 @@ function renderWorkerTable(workers, data) {
     }
     return row([
       nameCell, worker.owner, modelsCell,
-      `${worker.busy} / ${worker.slots}`, lastCell, speed(worker.benchmark), speed(worker.average),
+      `${worker.busy} / ${worker.slots}`, lastCell, speed(worker.benchmark),
+      speedCell(worker.prefill_avg, 'Prompt tokens ÷ time-to-first-token, last 10 chat jobs'),
+      speedCell(worker.raw_avg, 'Completion tokens ÷ total request time, last 10 chat jobs'),
+      speedCell(worker.effective_avg, 'Raw speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on', true),
       pill,
     ]);
   });
-  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 8));
+  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 10));
   byId('worker-rows').replaceChildren(...workerRows);
 }
 

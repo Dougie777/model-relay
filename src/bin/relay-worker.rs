@@ -409,6 +409,10 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
 
     let mut usage = StreamUsage::default();
     let mut tokens: u64 = 0;
+    // Time-to-first-token for the prefill-speed measurement: elapsed when the
+    // first chunk carrying real content tokens arrives (role-only/empty deltas
+    // and the usage tail count zero tokens, so they are skipped naturally).
+    let mut ttft: Option<f64> = None;
     if streaming {
         let mut stream = response.bytes_stream();
         let mut buffer = String::new();
@@ -423,7 +427,11 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
             if chunk.is_empty() {
                 continue;
             }
-            tokens += count_deltas(&mut buffer, &chunk, &mut usage);
+            let added = count_deltas(&mut buffer, &chunk, &mut usage);
+            if added > 0 && ttft.is_none() {
+                ttft = Some(started.elapsed().as_secs_f64());
+            }
+            tokens += added;
             for piece in chunk.chunks(CHUNK_SIZE) {
                 let _ = tx.send(WorkerFrame::Chunk {
                     id: id.clone(),
@@ -456,12 +464,16 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
     }
     let seconds = started.elapsed().as_secs_f64();
     if tokens > 0 || usage.prompt.is_some() {
+        // Prefill measurement: only meaningful when the job streamed and the
+        // first content token landed strictly before the request completed.
+        let ttft_secs = if streaming { ttft.filter(|t| *t < seconds) } else { None };
         let _ = tx.send(WorkerFrame::Stats {
             id: id.clone(),
             tokens,
             seconds,
             prompt_tokens: usage.prompt,
             cached_tokens: usage.cached,
+            ttft_secs,
         });
     }
     let _ = tx.send(WorkerFrame::End { id });

@@ -185,10 +185,16 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                     // "cache:N" => report N cached prefill tokens per job so
                     // tests can exercise the dashboard's cache statistics.
                     rest.to_string()
+                } else if let Some(rest) = content.strip_prefix("ttft:") {
+                    // "ttft:N" => report N seconds of time-to-first-token per
+                    // job so tests can exercise the prefill-speed measurement.
+                    rest.to_string()
                 } else {
                     content.clone()
                 };
                 let cached_report: Option<u64> = content.strip_prefix("cache:")
+                    .and_then(|rest| rest.parse().ok());
+                let ttft_report: Option<f64> = content.strip_prefix("ttft:")
                     .and_then(|rest| rest.parse().ok());
                 let completion = serde_json::json!({
                     "id": format!("chatcmpl-{id}"),
@@ -203,7 +209,8 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                         content_type: "application/json".to_string() },
                     WorkerFrame::Chunk { id: id.clone(), data: STANDARD.encode(payload.as_bytes()) },
                     WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: 1.0,
-                                         prompt_tokens: Some(5), cached_tokens: cached_report },
+                                         prompt_tokens: Some(5), cached_tokens: cached_report,
+                                         ttft_secs: ttft_report },
                     WorkerFrame::End { id: id.clone() },
                 ];
                 for frame in frames {
@@ -748,6 +755,46 @@ async fn cache_stats_track_hits_and_pinned_chat() {
                      Some("no-such-worker".to_string())).await;
     assert_eq!(bogus.status(), 404);
 
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn prefill_and_effective_speeds_reported_per_worker() {
+    let server = start_server("speeds", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    // Worker reports 0.25s time-to-first-token per job (5-token prompt).
+    let _w = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        key.clone(), "alice".to_string(), "speed-worker".to_string(),
+        vec!["speed-model".to_string()], HashMap::new(), "ttft:0.25".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({"model": "speed-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+
+    let cookie = dashboard_cookie(server.port).await;
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let worker = &status["workers"][0];
+    // Raw: 10 completion tokens / 1.0s. Prefill: 5 prompt tokens / 0.25s TTFT.
+    let raw = worker["raw_avg"].as_f64().unwrap();
+    assert!((raw - 10.0).abs() < 0.01, "raw_avg={raw}");
+    let prefill = worker["prefill_avg"].as_f64().unwrap();
+    assert!((prefill - 20.0).abs() < 0.01, "prefill_avg={prefill}");
+    // Ledger bar after this one job: 10 tok / 1.0 s = 10 tok/s. Raw 10 clamped
+    // to [10, 30] stays 10 => effective equals raw here.
+    let bar = worker["bar"].as_f64().unwrap();
+    assert!((bar - 10.0).abs() < 0.01, "bar={bar}");
+    let effective = worker["effective_avg"].as_f64().unwrap();
+    assert!((effective - 10.0).abs() < 0.01, "effective_avg={effective}");
     let _ = std::fs::remove_file(&server.path);
 }
 

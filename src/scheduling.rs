@@ -12,7 +12,7 @@ use crate::protocol::{
     WorkerFrame,
 };
 use crate::routing::{matching_prefix, same_scope, WorkerRecord};
-use crate::ledger::LedgerStore;
+use crate::ledger::{LedgerStore, MIN_CREDIT_TPS, SPEED_CAP_MULT};
 use crate::usage::UsageStore;
 
 pub const WAIT: Duration = Duration::from_secs(20);
@@ -186,6 +186,10 @@ impl Lease {
 pub struct Speed {
     pub benchmark: Option<f64>,
     pub samples: VecDeque<f64>,
+    /// Prefill-speed samples (prompt_tokens / time-to-first-token), chat
+    /// jobs only, last OWNER_SAMPLES kept. Empty for old workers that never
+    /// report ttft.
+    pub prefill: VecDeque<f64>,
 }
 
 impl Speed {
@@ -202,6 +206,16 @@ impl Speed {
                     self.samples.pop_front();
                 }
             }
+        }
+    }
+
+    fn record_prefill(&mut self, value: f64) {
+        if !value.is_finite() || value <= 0.0 || value > MAX_SPEED {
+            return;
+        }
+        self.prefill.push_back(value);
+        while self.prefill.len() > OWNER_SAMPLES {
+            self.prefill.pop_front();
         }
     }
 }
@@ -329,11 +343,49 @@ impl WorkerState {
         (guard.benchmark, average.unwrap_or(0.0), guard.samples.len())
     }
 
+    /// Copy of the raw chat-speed samples (oldest first) for display-time
+    /// effective-speed math.
+    fn raw_samples(&self) -> Vec<f64> {
+        self.speed.lock().unwrap_or_else(|e| e.into_inner())
+            .samples.iter().copied().collect()
+    }
+
+    fn prefill_average(&self) -> Option<f64> {
+        let guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.prefill.is_empty() {
+            None
+        } else {
+            Some(guard.prefill.iter().sum::<f64>() / guard.prefill.len() as f64)
+        }
+    }
+
 
     fn record(&self, kind: JobKind, value: f64) {
         let mut guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
         guard.record(kind, value);
     }
+
+    fn record_prefill(&self, value: f64) {
+        let mut guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_prefill(value);
+    }
+}
+
+/// Display-time effective speed: the speed credits are actually paid on.
+/// Each raw sample is clamped exactly like the ledger credits it
+/// ([MIN_CREDIT_TPS, bar * SPEED_CAP_MULT]) and the clamped values averaged.
+/// Without a bar yet (fresh network, nothing in the ledger window) the
+/// effective average is just the raw one.
+fn effective_average(samples: &[f64], bar: Option<f64>) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let Some(bar) = bar else {
+        return samples.iter().sum::<f64>() / samples.len() as f64;
+    };
+    let cap = (bar * SPEED_CAP_MULT).max(MIN_CREDIT_TPS);
+    let total: f64 = samples.iter().map(|&s| s.clamp(MIN_CREDIT_TPS, cap)).sum();
+    total / samples.len() as f64
 }
 
 /// Per-worker prompt-cache statistics, fed by the usage the backend reports
@@ -650,7 +702,7 @@ impl RelayCore {
     }
 
     pub fn record_stats(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64,
-                        prompt: Option<u64>, cached: Option<u64>) {
+                        prompt: Option<u64>, cached: Option<u64>, ttft: Option<f64>) {
         if tokens > 0 && seconds.is_finite() && seconds > 0.0 && seconds <= JOB.as_secs_f64() {
             let worker = {
                 let core = self.lock();
@@ -662,6 +714,21 @@ impl RelayCore {
                 if lease.kind == JobKind::Benchmark && value.is_finite() && value > 0.0 && value <= MAX_SPEED {
                     let mut core = self.lock();
                     core.counters.benchmarks += 1;
+                }
+            }
+        }
+        // Prefill-speed sample (chat jobs only): prompt tokens processed per
+        // second of time-to-first-token. Only newer workers report ttft;
+        // old workers simply never fill this deque.
+        if lease.kind == JobKind::Chat {
+            if let (Some(prompt), Some(ttft)) = (prompt, ttft) {
+                if prompt > 0 && ttft.is_finite() && ttft > 0.0 && ttft < seconds {
+                    if let Some(worker) = {
+                        let core = self.lock();
+                        core.workers.get(&lease.worker).cloned()
+                    } {
+                        worker.record_prefill(prompt as f64 / ttft);
+                    }
                 }
             }
         }
@@ -1219,9 +1286,9 @@ impl RelayCore {
     pub async fn route(self: &Arc<Self>, worker_id: &str, frame: WorkerFrame) {
         match frame {
             WorkerFrame::Register { .. } => {}
-            WorkerFrame::Stats { id, tokens, seconds, prompt_tokens, cached_tokens } => {
+            WorkerFrame::Stats { id, tokens, seconds, prompt_tokens, cached_tokens, ttft_secs } => {
                 if let Some(lease) = self.lookup(worker_id, &id) {
-                    self.record_stats(&lease, tokens, seconds, prompt_tokens, cached_tokens);
+                    self.record_stats(&lease, tokens, seconds, prompt_tokens, cached_tokens, ttft_secs);
                 }
             }
             WorkerFrame::Headers { id, status, content_type } => {
@@ -1580,11 +1647,23 @@ impl RelayCore {
     }
 
     pub fn status(&self) -> serde_json::Value {
+        // Ledger bar read before the core lock: display-only use (the effective
+        // tok/s column clamps raw samples the way credits are paid). The
+        // ledger is a leaf store and never calls back into the core.
+        let bar = self.ledger.bar();
         let core = self.lock();
         let mut workers: Vec<&Arc<WorkerState>> = core.workers.values().collect();
         workers.sort_by(|a, b| a.name.cmp(&b.name));
         let worker_json: Vec<serde_json::Value> = workers.iter().map(|worker| {
             let (benchmark, average, samples) = worker.speed_view();
+            let raw_samples = worker.raw_samples();
+            let prefill_avg = worker.prefill_average();
+            let raw_avg = if raw_samples.is_empty() { None } else { Some(average) };
+            let effective_avg = if raw_samples.is_empty() {
+                None
+            } else {
+                Some(effective_average(&raw_samples, bar))
+            };
             let cooldown_minutes = self.cooldown_minutes.load(Ordering::Relaxed);
             let last_request = worker.last_request.load(Ordering::Relaxed);
             let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
@@ -1641,6 +1720,12 @@ impl RelayCore {
                 "effective_busy": worker.slots.saturating_sub(worker.cooldown_free(cooldown_minutes) as u32),
                 "since": worker.connected_at, "paused": worker.paused.load(Ordering::Relaxed), "benchmark": benchmark,
                 "average": average, "samples": samples,
+                // Three speeds per worker (dashboard, Dec 18 2026): prefill =
+                // prompt tokens / TTFT; raw = the measured completion speed;
+                // effective = raw clamped to [MIN_CREDIT_TPS, bar*3] — the
+                // speed credits are actually paid on. Nulls = no samples yet.
+                "prefill_avg": prefill_avg, "raw_avg": raw_avg,
+                "effective_avg": effective_avg, "bar": bar,
                 "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
@@ -1795,5 +1880,72 @@ mod reply_tests {
         // incomplete stream (no finish_reason) => None
         let incomplete = line(&content_delta("hi"));
         assert!(assemble_stream_reply(&incomplete).is_none());
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    #[test]
+    fn effective_average_without_bar_is_raw_average() {
+        // Fresh network: nothing in the ledger window yet.
+        let samples = [5.0, 15.0, 25.0];
+        let eff = effective_average(&samples, None);
+        assert!((eff - 15.0).abs() < 1e-9, "eff={eff}");
+    }
+
+    #[test]
+    fn effective_average_clamps_like_the_ledger() {
+        // Bar 20 => credited range [10, 60]. A 5 tok/s sample floors to 10,
+        // a 200 tok/s sample caps at 60, 30 stays put.
+        let samples = [5.0, 30.0, 200.0];
+        let eff = effective_average(&samples, Some(20.0));
+        // (10 + 30 + 60) / 3 = 33.33...
+        assert!((eff - 100.0 / 3.0).abs() < 1e-9, "eff={eff}");
+    }
+
+    #[test]
+    fn effective_average_cap_never_below_floor() {
+        // Degenerate bar: cap < MIN_CREDIT_TPS must not panic (clamp with
+        // min > max). The cap lifts to the floor, so every sample earns floor.
+        let samples = [2.0, 8.0];
+        let eff = effective_average(&samples, Some(1.0));
+        assert!((eff - 10.0).abs() < 1e-9, "eff={eff}");
+    }
+
+    #[test]
+    fn effective_average_empty_is_zero() {
+        assert_eq!(effective_average(&[], None), 0.0);
+        assert_eq!(effective_average(&[], Some(50.0)), 0.0);
+    }
+
+    #[test]
+    fn prefill_samples_are_sanity_checked() {
+        let mut speed = Speed::default();
+        speed.record_prefill(f64::NAN);
+        speed.record_prefill(0.0);
+        speed.record_prefill(-5.0);
+        speed.record_prefill(f64::INFINITY);
+        speed.record_prefill(MAX_SPEED + 1.0);
+        assert!(speed.prefill.is_empty(), "insane values rejected");
+        speed.record_prefill(120.5);
+        assert_eq!(speed.prefill.len(), 1);
+        assert_eq!(*speed.prefill.front().unwrap(), 120.5);
+    }
+
+    #[test]
+    fn prefill_samples_keep_last_owner_samples() {
+        let mut speed = Speed::default();
+        for i in 0..(OWNER_SAMPLES + 5) {
+            speed.record_prefill(i as f64 + 1.0);
+        }
+        assert_eq!(speed.prefill.len(), OWNER_SAMPLES);
+        // Oldest dropped: the deque holds the newest OWNER_SAMPLES values
+        // (pushed 1.0..=15.0 => keeps 6.0..=15.0).
+        let first = (OWNER_SAMPLES + 5) as f64 - OWNER_SAMPLES as f64 + 1.0;
+        let last = (OWNER_SAMPLES + 5) as f64;
+        assert_eq!(speed.prefill.front(), Some(&first));
+        assert_eq!(speed.prefill.back(), Some(&last));
     }
 }
