@@ -900,7 +900,13 @@ impl RelayCore {
                 if let Some(worker) = own.iter().find(|w| w.free()) {
                     return Ok(self.lease_locked(session.clone(), worker, &mut core));
                 }
-                let victim: Option<Arc<Lease>> = if allow_preempt {
+                // Owner-priority preemption (Doug, Dec 18): when an owner's
+                // request arrives and their own nodes are busy, check whether
+                // other network nodes are available FIRST. Only preempt on
+                // the owner's own node if no other slot is free — this avoids
+                // displacing users unnecessarily when capacity exists elsewhere.
+                let rest_free = rest.iter().find(|w| w.free());
+                let victim: Option<Arc<Lease>> = if allow_preempt && rest_free.is_none() {
                     let mut found = None;
                     for worker in own.iter() {
                         let borrowed: Vec<Arc<Lease>> = core.jobs.values()
@@ -924,7 +930,7 @@ impl RelayCore {
                 };
                 if let Some(job) = victim {
                     Choice::Preempt(job)
-                } else if let Some(worker) = rest.iter().find(|w| w.free()) {
+                } else if let Some(worker) = rest_free {
                     Choice::Lease(self.lease_locked(session.clone(), worker, &mut core))
                 } else {
                     if self.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
