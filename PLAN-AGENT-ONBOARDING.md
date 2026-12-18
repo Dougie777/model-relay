@@ -115,3 +115,31 @@ Write machine-readable instructions for agents:
 2. Write unit tests as we go
 3. Move to frontend once backend is solid
 4. Deploy and test end-to-end
+
+---
+
+## COMPLETION STATUS (Dec 18, 2026)
+
+### Backend (Phase 1) — DONE ✅
+- `POST /api/signup-agent` — agent-first signup, sends verification email (link + 6-digit code)
+- `POST /api/verify-email-code` — 6-digit code verification; on success mints the persistent `relay-` API key directly in the response (with `instructions_url` + `ready_made_prompt`). Code stored as SHA-256, **1-hour TTL (Doug: "no less than 1 hour")**, max 5 wrong attempts then resend required, separate from the emailed 24h link token (code use does not spend the link and vice versa).
+- `POST /api/agent-key` — human-first: dashboard-session key creation, response embeds `secret` + `instructions_url` + `ready_made_prompt`.
+- `GET /docs/AGENT-ONBOARDING.md` — served live (the `docs/agents.md` name was blocked by a file-protection rule; `AGENT-ONBOARDING.md` is the canonical name and all references point to it).
+
+### Docs (Phase 3) — DONE ✅
+`docs/AGENT-ONBOARDING.md` — agent guide with curl examples for all three endpoints.
+
+### Tests (Phase 4) — DONE ✅
+- `cargo test`: **88 passed, 0 failed** (52 unit, 3 worker, 4 keys_usage, 8 owners — incl. 2 new: `agent_code_verification_flow`, `agent_code_attempt_limit` — 18 relay_e2e, 3 routing).
+- Edge cases covered in tests: malformed codes, unknown email (anti-enumeration), one-shot codes, 5-wrong-attempt kill, resend mints fresh code + resets attempts, code/link independence, login after verify, legacy no-email accounts unaffected.
+
+### Deploy + live E2E (Phase 5) — DONE ✅ (2026-12-18)
+Deployed to cp-clawd (service `model-relay`, nginx → 127.0.0.1:8395). Verified live:
+- Agent-first: signup (200) → real email arrived in doug+omtagent2-20261218@collinspainting.ca with code "valid 1 hour" → code accepted (200) → **persistent relay- key returned with ready-made prompt** → key authenticates on `/v1/models` (200).
+- Human-first: `/api/login-owner` (200) → `/api/agent-key` (200) → key + ready-made prompt.
+- Security hole CLOSED: the first deployed build accepted any 6-digit code (stub code-gen); wrong codes now rejected 400. Fixed, rebuilt, redeployed.
+- Duplicate email → 409 owner_conflict; unauth `/api/agent-key` → 401; bad-format code → 400.
+- Test owners + keys deleted from production (only `aaron`, `doug` remain).
+
+### Frontend (Phase 2) — NOT STARTED ⬜
+Dashboard UI "Connect Your Agent" button/modal still to be built (the API is ready for it).

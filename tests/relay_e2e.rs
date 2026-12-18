@@ -63,7 +63,7 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
         // Test accounts are created THROUGH the signup flow (email + password,
         // then verified) so the e2e tests exercise the same path real users
         // take. The owner name stays the email local part.
-        let (owner, token) = registry.signup(&format!("{name}@example.com"), password).unwrap();
+        let (owner, token, _code) = registry.signup(&format!("{name}@example.com"), password).unwrap();
         assert_eq!(owner.name, *name);
         registry.verify_email(&token).unwrap();
     }
@@ -1056,7 +1056,7 @@ async fn admin_owner_sees_network_but_user_does_not() {
     // Signup flow (email + verify) so email-based login works, matching
     // start_server's setup.
     for (name, password) in [("alice", "alice-password-1"), ("bob", "bob-password-1")] {
-        let (owner, token) = registry.signup(&format!("{name}@example.com"), password).unwrap();
+        let (owner, token, _code) = registry.signup(&format!("{name}@example.com"), password).unwrap();
         assert_eq!(owner.name, name);
         registry.verify_email(&token).unwrap();
     }

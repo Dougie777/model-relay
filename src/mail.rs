@@ -63,10 +63,10 @@ impl Mailer {
         Ok(())
     }
 
-    /// Email a verification link.
-    pub async fn send_verification(&self, to: &str, _name: &str, link: &str) -> Result<(), String> {
+    /// Email a verification link + 6-digit code.
+    pub async fn send_verification(&self, to: &str, _name: &str, link: &str, code: &str) -> Result<(), String> {
         let text = format!(
-            "Welcome to OpenMyToken!\n\nConfirm your email address to activate your account:\n\n{link}\n\n\\\n             This link expires in 24 hours. If you did not create an OpenMyToken account, you can ignore this email.\n"
+            "Welcome to OpenMyToken!\n\nConfirm your email address to activate your account:\n\n{link}\n\nYour verification code (valid 1 hour, in case you are signing up through an AI agent): {code}\n\n             This link expires in 24 hours. If you did not create an OpenMyToken account, you can ignore this email.\n"
         );
         self.send(to, "Verify your OpenMyToken email", &text).await
     }

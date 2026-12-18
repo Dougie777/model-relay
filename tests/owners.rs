@@ -59,7 +59,7 @@ fn signup_verify_and_email_login() {
     let path = temp_path("signup");
     let registry = Registry::open(&path).unwrap();
     // Email signup: unverified, no session yet.
-    let (owner, token) = registry.signup("Test.User@example.com", "signup-pass-123").unwrap();
+    let (owner, token, _code) = registry.signup("Test.User@example.com", "signup-pass-123").unwrap();
     assert_eq!(owner.email.as_deref(), Some("test.user@example.com"));
     assert_eq!(owner.email_verified, Some(false));
     assert_eq!(owner.name, "test.user");
@@ -87,7 +87,7 @@ fn signup_verify_and_email_login() {
 fn forgot_password_flow() {
     let path = temp_path("forgot");
     let registry = Registry::open(&path).unwrap();
-    let (owner, token) = registry.signup("frank@example.com", "frank-pass-1234").unwrap();
+    let (owner, token, _code) = registry.signup("frank@example.com", "frank-pass-1234").unwrap();
     registry.verify_email(&token).unwrap();
     // Issue a reset token.
     let (reset_token, mail) = registry.issue_password_reset("frank@example.com").unwrap();
@@ -118,5 +118,51 @@ fn legacy_accounts_unaffected_by_verification() {
     // account has none, so email login fails cleanly (no panic, no lockout
     // of the master dashboard password path).
     assert!(registry.login("doug@example.com", "legacy-pass-1234").is_none());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn agent_code_verification_flow() {
+    let path = temp_path("agent-code");
+    let registry = Registry::open(&path).unwrap();
+    // Signup returns token + 6-digit code.
+    let (owner, token, code) = registry.signup("Agent.User@example.com", "agent-pass-123").unwrap();
+    assert_eq!(code.len(), 6);
+    assert!(code.chars().all(|c| c.is_ascii_digit()));
+    // Malformed codes rejected without touching the attempt counter.
+    assert!(registry.verify_email_code("agent.user@example.com", "12345").is_err());
+    assert!(registry.verify_email_code("agent.user@example.com", "12345a").is_err());
+    // Unknown email behaves like a bad code (anti-enumeration).
+    assert!(registry.verify_email_code("ghost@example.com", code.as_str()).is_err());
+    // Wrong code rejected; each wrong guess counts.
+    assert!(registry.verify_email_code("agent.user@example.com", "000000").is_err());
+    // Right code verifies, is one-shot, and login now works.
+    let verified = registry.verify_email_code("agent.user@example.com", code.as_str()).unwrap();
+    assert_eq!(verified.name, owner.name);
+    assert_eq!(verified.email_verified, Some(true));
+    assert!(registry.verify_email_code("agent.user@example.com", code.as_str()).is_err());
+    assert!(registry.login("agent.user@example.com", "agent-pass-123").is_some());
+    // The emailed LINK is still usable after code verification (one-shot).
+    let by_link = registry.verify_email(&token).unwrap();
+    assert_eq!(by_link.email_verified, Some(true));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn agent_code_attempt_limit() {
+    let path = temp_path("agent-attempts");
+    let registry = Registry::open(&path).unwrap();
+    let (_, _, code) = registry.signup("Brute@example.com", "brute-pass-123").unwrap();
+    // Five wrong codes exhaust the attempt budget...
+    for i in 0..5 {
+        let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + i + 1) % 1_000_000);
+        assert!(registry.verify_email_code("brute@example.com", &wrong).is_err());
+    }
+    // ...so even the RIGHT code is now dead: request a new email instead.
+    assert!(registry.verify_email_code("brute@example.com", &code).is_err());
+    // A resend mints a fresh code and resets the counter.
+    let (_, new_code, _) = registry.resend_verification("brute").unwrap();
+    assert_ne!(new_code, code);
+    assert!(registry.verify_email_code("brute@example.com", &new_code).is_ok());
     let _ = std::fs::remove_file(&path);
 }

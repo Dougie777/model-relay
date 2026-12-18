@@ -15,6 +15,11 @@ const ROUNDS: u32 = 600_000;
 const DIGEST_LEN: usize = 32;
 /// How long an email-verification or password-reset token stays valid.
 pub const TOKEN_TTL_SECS: f64 = 24.0 * 60.0 * 60.0;
+/// How long a 6-digit verification CODE stays valid (agent-first flow).
+/// Doug: no less than 1 hour.
+pub const CODE_TTL_SECS: f64 = 60.0 * 60.0;
+/// Failed code attempts before the code is invalidated (anti brute-force).
+pub const MAX_CODE_ATTEMPTS: u32 = 5;
 /// The two founding operator accounts: full admin, immune to the
 /// self-signup cap and deletable only by another admin via the API.
 pub const ADMIN_NAMES: [&str; 2] = ["doug", "aaron"];
@@ -65,6 +70,18 @@ struct Record {
     reset_token_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reset_token_expire: Option<f64>,
+    /// SHA-256 of the pending 6-digit verification CODE (agent-first flow).
+    /// Cleared on verify. Separate from the link token so a code entry does
+    /// not spend the emailed link and vice versa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify_code_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify_code_expire: Option<f64>,
+    /// Failed verification-code attempts (anti brute-force). Cleared on
+    /// success; after MAX_CODE_ATTEMPTS the code is dead and a new one
+    /// must be requested via resend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify_code_attempts: Option<u32>,
 }
 
 impl Record {
@@ -170,6 +187,15 @@ fn valid_email(raw: &str) -> Option<String> {
         return None;
     }
     Some(email)
+}
+
+/// Generate a random 6-digit verification code. Uses a fresh UUID as the
+/// entropy source (uuid v4 is 122 random bits) — 48 bits of it are plenty
+/// for a short-lived code that is attempt-limited.
+fn generate_code() -> String {
+    let uuid = Uuid::new_v4().simple().to_string();
+    let n = u64::from_str_radix(&uuid[..12], 16).unwrap_or(0);
+    format!("{:06}", n % 1_000_000)
 }
 
 #[derive(Default)]
@@ -295,6 +321,7 @@ impl Registry {
             salt, digest, created_at, session_hash: None, email: email.clone(),
             email_verified: None, verify_token_hash: None, verify_token_expire: None,
             reset_token_hash: None, reset_token_expire: None,
+            verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
         });
         self.save(&inner)?;
         Ok(Owner { name, created_at, email, email_verified: None })
@@ -303,10 +330,11 @@ impl Registry {
     /// Self-signup: email + password (Doug, Dec 16: "every site i know uses
     /// email and password"). The owner name is derived from the email local
     /// part (sanitized); a taken/sanitized-collision name gets a numeric
-    /// suffix. A verification token is generated and returned so the caller
-    /// can email the verify link. No session is issued until the email is
-    /// verified (unverified accounts cannot log in).
-    pub fn signup(&self, raw_email: &str, raw_password: &str) -> Result<(Owner, String), RegistryError> {
+    /// suffix. A verification token AND a 6-digit code are generated and
+    /// returned so the caller can email the verify link + code. No session
+    /// is issued until the email is verified (unverified accounts cannot
+    /// log in).
+    pub fn signup(&self, raw_email: &str, raw_password: &str) -> Result<(Owner, String, String), RegistryError> {
         let email = valid_email(raw_email).ok_or_else(|| RegistryError::Invalid(
             "that email address does not look right".to_string()))?;
         let password = valid_password(raw_password).ok_or_else(|| RegistryError::Invalid(format!(
@@ -333,14 +361,61 @@ impl Registry {
         let created_at = now();
         let token = Uuid::new_v4().simple().to_string();
         let verify_token_hash = sha256_hex(&token);
+        let code = generate_code();
         inner.records.insert(name.clone(), Record {
             salt, digest, created_at, session_hash: None, email: Some(email.clone()),
             email_verified: Some(false), verify_token_hash: Some(verify_token_hash),
             verify_token_expire: Some(now() + TOKEN_TTL_SECS),
             reset_token_hash: None, reset_token_expire: None,
+            verify_code_hash: Some(sha256_hex(&code)), verify_code_expire: Some(now() + CODE_TTL_SECS),
+            verify_code_attempts: Some(0),
         });
         self.save(&inner)?;
-        Ok((Owner { name, created_at, email: Some(email), email_verified: Some(false) }, token))
+        Ok((Owner { name, created_at, email: Some(email), email_verified: Some(false) }, token, code))
+    }
+
+    /// Verify an email with the 6-digit code (agent-first flow). On success
+    /// the email is marked verified and the code is cleared. Wrong codes
+    /// increment the attempt counter; after MAX_CODE_ATTEMPTS the code is
+    /// dead. Returns the owner.
+    pub fn verify_email_code(&self, raw_email: &str, code: &str) -> Result<Owner, RegistryError> {
+        let email = valid_email(raw_email).ok_or_else(|| RegistryError::Invalid(
+            "that email address does not look right".to_string()))?;
+        if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+            return Err(RegistryError::Invalid("that verification code is not valid".into()));
+        }
+        let hash = sha256_hex(code);
+        let mut inner = self.lock();
+        let Some((name, record)) = inner.records.iter_mut()
+            .find(|(_, record)| record.email.as_deref() == Some(email.as_str()))
+        else {
+            // Anti-enumeration: unknown email behaves like a bad code.
+            return Err(RegistryError::Invalid("that verification code is not valid or has expired".into()));
+        };
+        if record.email_verified == Some(true) {
+            return Err(RegistryError::Conflict("that email is already verified".into()));
+        }
+        let attempts = record.verify_code_attempts.unwrap_or(0);
+        if attempts >= MAX_CODE_ATTEMPTS {
+            return Err(RegistryError::Invalid(
+                "too many wrong codes — request a new verification email".into()));
+        }
+        let matches = record.verify_code_hash.as_deref() == Some(hash.as_str())
+            && record.verify_code_expire.is_some_and(|exp| exp > now());
+        if !matches {
+            record.verify_code_attempts = Some(attempts + 1);
+            self.save(&inner)?;
+            return Err(RegistryError::Invalid("that verification code is not valid or has expired".into()));
+        }
+        record.email_verified = Some(true);
+        record.verify_code_hash = None;
+        record.verify_code_expire = None;
+        record.verify_code_attempts = None;
+        // The emailed LINK stays usable: it is one-shot and lets the human
+        // verify via the same email if the agent path is abandoned mid-flow.
+        let (name, created_at, email) = (name.clone(), record.created_at, record.email.clone());
+        self.save(&inner)?;
+        Ok(Owner { name, created_at, email, email_verified: Some(true) })
     }
 
     /// Verify an email token: find the record whose verify hash matches and
@@ -366,9 +441,9 @@ impl Registry {
         Ok(Owner { name, created_at, email, email_verified: Some(true) })
     }
 
-    /// Issue (or reissue) a verification token for an account that has an
-    /// unverified email. Returns (token, email).
-    pub fn resend_verification(&self, name: &str) -> Result<(String, String), RegistryError> {
+    /// Issue (or reissue) a verification token + 6-digit code for an account
+    /// that has an unverified email. Returns (token, code, email).
+    pub fn resend_verification(&self, name: &str) -> Result<(String, String, String), RegistryError> {
         let mut inner = self.lock();
         let email = inner.records.get(name)
             .and_then(|record| record.email.clone())
@@ -377,12 +452,16 @@ impl Registry {
             return Err(RegistryError::Conflict("that email is already verified".into()));
         }
         let token = Uuid::new_v4().simple().to_string();
+        let code = generate_code();
         if let Some(record) = inner.records.get_mut(name) {
             record.verify_token_hash = Some(sha256_hex(&token));
             record.verify_token_expire = Some(now() + TOKEN_TTL_SECS);
+            record.verify_code_hash = Some(sha256_hex(&code));
+            record.verify_code_expire = Some(now() + CODE_TTL_SECS);
+            record.verify_code_attempts = Some(0);
         }
         self.save(&inner)?;
-        Ok((token, email))
+        Ok((token, code, email))
     }
 
     /// Forgot password: issue a reset token for the account with that email.
@@ -462,6 +541,7 @@ impl Registry {
             salt, digest, created_at, session_hash: None, email, email_verified,
             verify_token_hash: None, verify_token_expire: None,
             reset_token_hash: None, reset_token_expire: None,
+            verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
         });
         self.save(&inner)
     }

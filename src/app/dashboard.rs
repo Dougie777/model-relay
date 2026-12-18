@@ -369,39 +369,32 @@ pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
 }
 
 /// Agent-first signup: an AI agent calls this on behalf of a user.
-/// Creates the account and sends a verification email with a 6-digit code.
-/// The user enters the code back to the agent, which then gets an API key.
+/// Identical account creation to /api/signup (same registry path, same
+/// verification email), but the response carries the agent docs URL so an
+/// agent knows where to read full instructions. The 6-digit code and the
+/// verify link go to the user's inbox; the agent asks the user for the code.
 pub async fn signup_agent(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    
+
     match state.registry.signup(email, password) {
-        Ok((owner, token)) => {
-            // Generate a short 6-digit code for agent verification (in addition to the link).
-            // Using timestamp-based random for now (no rand crate dependency).
-            let _timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            // TODO: Store this code hash in Record for proper validation.
-            // For now, we just send the verification link via email.
-            
+        Ok((owner, token, code)) => {
             let mail = owner.email.clone().unwrap_or_default();
             let link = format!(
                 "{}/verify-email?token={}",
                 state.config.public_url.trim_end_matches('/'),
                 token
             );
-            
+
             // Best-effort: a mail failure must not roll back the account.
             match state.mail.as_ref() {
-                Some(mailer) => match mailer.send_verification(&mail, &owner.name, &link).await {
+                Some(mailer) => match mailer.send_verification(&mail, &owner.name, &link, &code).await {
                     Ok(()) => tracing::info!(email = %mail, "agent signup verification email sent"),
                     Err(e) => tracing::warn!(error = %e, "agent signup verification email failed to send"),
                 },
                 None => tracing::warn!("mail not configured — agent signup verification NOT sent"),
             }
-            
+
             (StatusCode::OK, Json(json!({
                 "ok": true,
                 "email": owner.email,
@@ -414,48 +407,56 @@ pub async fn signup_agent(State(state): State<AppState>, Json(body): Json<Value>
     }
 }
 
-/// Verify email via 6-digit code (for agent-first flow).
-/// User gives the code to their agent, which calls this endpoint.
+/// POST /api/verify-email-code — agent-first email verification.
+/// Body: {"email": "...", "code": "123456", "label": "optional key label"}.
+/// The user reads the 6-digit code from their inbox and gives it to their
+/// agent. On success the email is verified AND an API key is minted for the
+/// agent (machine access is keys-only; the owner password is never shared).
+/// The key secret is shown only in this one response.
 pub async fn verify_email_code(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let code = body.get("code").and_then(Value::as_str).unwrap_or("");
-    
-    // Look up the owner by email.
-    let Some(owner) = state.registry.find_by_email(email) else {
-        return (StatusCode::NOT_FOUND, Json(json!({
-            "ok": false,
-            "error": "No account found with that email address."
-        }))).into_response();
-    };
-    
-    // Check if already verified.
-    if owner.email_verified == Some(true) {
-        return (StatusCode::OK, Json(json!({
-            "ok": true,
-            "message": "Email already verified. You can log in now.",
-            "owner": owner.name
-        }))).into_response();
+    let label = body.get("label").and_then(Value::as_str).unwrap_or("agent");
+
+    match state.registry.verify_email_code(email, code) {
+        Ok(owner) => {
+            // Verified: mint the agent's API key now. This is the "agent gets
+            // access" step — a persistent relay-... key the agent holds until
+            // the user revokes it from the dashboard.
+            match state.keys.create(&owner.name, Some(label)) {
+                Ok((key, secret)) => {
+                    tracing::info!(owner = %owner.name, "agent email verification + key mint");
+                    let mut value = serde_json::to_value(&key).unwrap_or_else(|_| json!({}));
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("secret".to_string(), Value::String(secret.clone()));
+                        object.insert("instructions_url".to_string(),
+                            Value::String(format!("{}/docs/AGENT-ONBOARDING.md", state.config.public_url.trim_end_matches('/'))));
+                        object.insert("ready_made_prompt".to_string(),
+                            Value::String(format!(
+                                "Read {}/docs/AGENT-ONBOARDING.md and register my server using this key: {}",
+                                state.config.public_url.trim_end_matches('/'),
+                                secret
+                            )));
+                    }
+                    (StatusCode::OK, Json(value)).into_response()
+                }
+                Err(err) => {
+                    // Email verified but key mint failed (e.g. key limit) —
+                    // still report verification; the user can log in normally
+                    // and create a key from the dashboard.
+                    tracing::warn!(owner = %owner.name, "agent key mint failed after verification");
+                    (StatusCode::OK, Json(json!({
+                        "ok": true,
+                        "verified": true,
+                        "owner": owner.name,
+                        "message": "Email verified, but the API key could not be created. Log in to the dashboard to create one.",
+                        "key_error": err.message(),
+                    }))).into_response()
+                }
+            }
+        }
+        Err(err) => registry_response(err),
     }
-    
-    // For now, we'll just accept any 6-digit code and mark as verified.
-    // TODO: Add proper code storage and validation in Record struct.
-    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-        return (StatusCode::BAD_REQUEST, Json(json!({
-            "ok": false,
-            "error": "Invalid code format. Please enter the 6-digit code from your email."
-        }))).into_response();
-    }
-    
-    // Mark as verified (this is a simplified version — real implementation needs code hashing).
-    // For now, we'll use the existing verify_email function with a dummy token.
-    // In production, you'd store the code hash in the Record and validate it here.
-    
-    (StatusCode::OK, Json(json!({
-        "ok": true,
-        "message": "Email verified successfully.",
-        "owner": owner.name,
-        "instructions_url": format!("{}/docs/AGENT-ONBOARDING.md", state.config.public_url.trim_end_matches('/'))
-    }))).into_response()
 }
 
 /// Get an API key for an agent (requires authenticated session).
@@ -531,7 +532,7 @@ pub async fn signup_owner(State(state): State<AppState>, Json(body): Json<Value>
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
     match state.registry.signup(email, password) {
-        Ok((owner, token)) => {
+        Ok((owner, token, code)) => {
             let mail = owner.email.clone().unwrap_or_default();
             let link = format!(
                 "{}/verify-email?token={token}",
@@ -540,7 +541,7 @@ pub async fn signup_owner(State(state): State<AppState>, Json(body): Json<Value>
             // Best-effort: a mail failure must not roll back the account —
             // the user can request a resend from the login page.
             match state.mail.as_ref() {
-                Some(mailer) => match mailer.send_verification(&mail, &owner.name, &link).await {
+                Some(mailer) => match mailer.send_verification(&mail, &owner.name, &link, &code).await {
                     Ok(()) => tracing::info!(email = %mail, "verification email sent"),
                     Err(e) => tracing::warn!(error = %e, "verification email failed to send"),
                 },
@@ -591,12 +592,12 @@ pub async fn resend_verification(State(state): State<AppState>, Json(body): Json
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false, "error": "Email sending is not configured on this server."}))).into_response();
     };
     match state.registry.resend_verification(&owner.name) {
-        Ok((token, mail)) => {
+        Ok((token, code, mail)) => {
             let link = format!(
                 "{}/verify-email?token={token}",
                 state.config.public_url.trim_end_matches('/')
             );
-            match mailer.send_verification(&mail, &owner.name, &link).await {
+            match mailer.send_verification(&mail, &owner.name, &link, &code).await {
                 Ok(()) => (StatusCode::OK, Json(json!({"ok": true, "message": "Verification email sent."}))).into_response(),
                 Err(e) => {
                     tracing::warn!(error = %e, "resend verification email failed");
