@@ -83,6 +83,13 @@ textarea{resize:vertical}
 .signin-card{width:min(100%,408px);padding:32px;background:white;border:1px solid var(--line);border-radius:20px;box-shadow:0 20px 70px #21433013}
 .signin-card h1{margin:13px 0 27px}
 #login-submit{margin-top:6px}
+/* Ghost buttons inside the white signin card ("Back to sign in", "Resend
+   verification email") need light-background styling — the bare .ghost colors
+   (#d4dfd8 text) are designed for the dark sidebar and were near-invisible
+   on white. Dec 18. */
+.signin-card .ghost{margin-top:14px;width:100%;padding:10px 12px;border-radius:8px;
+  background:#fff;border:1px solid var(--line);color:var(--ink);text-align:center;font-weight:600}
+.signin-card .ghost:hover{background:#f2f5f0}
 .feedback{color:var(--rust);font-size:13px}
 .hint{color:var(--muted,#8a8f98);font-size:12px;font-weight:400}
 .signin-docs{margin-top:18px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 10px}
