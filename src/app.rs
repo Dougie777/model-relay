@@ -27,7 +27,8 @@ pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_own
                     reset_owner_password, dashboard_login, dashboard_owner_login,
                     signup_owner, dashboard_me, create_key, revoke_key,
                     verify_email, resend_verification, forgot_password, reset_password,
-                    toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision};
+                    toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision,
+                    signup_agent, verify_email_code, get_agent_key};
 pub use worker::worker_upgrade;
 
 pub fn epoch_secs() -> f64 {
@@ -193,6 +194,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/docs/HOW-TO-ADD-A-WORKER.md", get(worker_guide_doc))
         .route("/docs/HOW-TO-SETUP-A-SERVER.md", get(server_guide_doc))
         .route("/docs/STRATA-NODE-SETUP-GUIDE.md", get(strata_guide_doc))
+        .route("/docs/AGENT-ONBOARDING.md", get(agent_onboarding_doc))
         .route("/chat.html", get(chat_window))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
@@ -209,7 +211,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/me", get(dashboard_me))
         .route("/api/owners", post(create_owner))
         .route("/api/signup", post(signup_owner))
+        .route("/api/signup-agent", post(signup_agent))
         .route("/verify-email", get(verify_email))
+        .route("/api/verify-email-code", post(verify_email_code))
         .route("/reset-password", get(reset_password_page))
         .route("/api/resend-verification", post(resend_verification))
         .route("/api/forgot-password", post(forgot_password))
@@ -217,6 +221,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/owners/{name}", delete(delete_owner))
         .route("/api/owners/{name}/password", post(reset_owner_password))
         .route("/api/keys", post(create_key))
+        .route("/api/agent-key", post(get_agent_key))
         .route("/api/keys/{key_id}", delete(revoke_key))
         .route("/api/workers/{worker_id}/toggle", post(toggle_worker_pause))
         .route("/api/settings/cooldown", post(set_cooldown))
@@ -283,6 +288,7 @@ const README_MD: &str = include_str!("../README.md");
 const WORKER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-ADD-A-WORKER.md");
 const SERVER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-SETUP-A-SERVER.md");
 const STRATA_GUIDE_MD: &str = include_str!("../docs/STRATA-NODE-SETUP-GUIDE.md");
+const AGENT_ONBOARDING_MD: &str = include_str!("../docs/AGENT-ONBOARDING.md");
 
 async fn readme_doc() -> Response {
     asset(README_MD, "text/markdown; charset=utf-8")
@@ -298,4 +304,8 @@ async fn server_guide_doc() -> Response {
 
 async fn strata_guide_doc() -> Response {
     asset(STRATA_GUIDE_MD, "text/markdown; charset=utf-8")
+}
+
+async fn agent_onboarding_doc() -> Response {
+    asset(AGENT_ONBOARDING_MD, "text/markdown; charset=utf-8")
 }
