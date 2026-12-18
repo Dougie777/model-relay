@@ -53,7 +53,28 @@ async fn main() -> Result<()> {
         Ok(ledger) => Arc::new(ledger),
         Err(err) => anyhow::bail!("cannot open ledger file {ledger_file}: {err}"),
     };
-    let core = RelayCore::new(usage.clone(), ledger.clone());
+    // Contribution / exchange system (spec Dec 18 2026): rolling-window exchange
+    // ledger, rolling-window availability scores, and abuse-pattern monitor.
+    // Kept separate from the legacy permanent-credit ledger above.
+    let exchange_file = std::env::var("RELAY_EXCHANGE_FILE")
+        .unwrap_or_else(|_| "data/exchange.json".to_string());
+    let exchange = match relay::exchange::ExchangeStore::open(&exchange_file) {
+        Ok(store) => Arc::new(store),
+        Err(err) => anyhow::bail!("cannot open exchange file {exchange_file}: {err}"),
+    };
+    let availability_file = std::env::var("RELAY_AVAILABILITY_FILE")
+        .unwrap_or_else(|_| "data/availability.json".to_string());
+    let availability = match relay::availability::AvailabilityStore::open(&availability_file) {
+        Ok(store) => Arc::new(store),
+        Err(err) => anyhow::bail!("cannot open availability file {availability_file}: {err}"),
+    };
+    let abuse_file = std::env::var("RELAY_ABUSE_FILE")
+        .unwrap_or_else(|_| "data/abuse.json".to_string());
+    let abuse = match relay::abuse::AbuseMonitor::open(&abuse_file) {
+        Ok(monitor) => Arc::new(monitor),
+        Err(err) => anyhow::bail!("cannot open abuse file {abuse_file}: {err}"),
+    };
+    let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse);
     if let Ok(raw) = std::env::var("RELAY_COOLDOWN_MINUTES") {
         match raw.trim().parse::<u64>() {
             Ok(minutes) => {

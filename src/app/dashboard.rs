@@ -252,6 +252,12 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
                 "grant": state.ledger.trial_credits(),
             },
         }));
+        // Network capacity snapshot: tokens/workers available right now.
+        object.insert("capacity".to_string(),
+            serde_json::to_value(state.core.capacity()).unwrap_or_else(|_| json!({})));
+        // Contribution overview: availability scores, rolling exchange
+        // balances, and the abuse-monitor summary (frontend contract).
+        object.insert("contribution".to_string(), state.core.contribution_overview());
     }
     Json(value).into_response()
 }
@@ -350,6 +356,21 @@ fn owner_status(state: &AppState, name: &str) -> Value {
         "trial_claimed": state.ledger.trial_claimed(name),
         "bar_tps": state.ledger.bar(),
         "network_total_credits": state.ledger.total_credits(),
+    }));
+    // Contribution card (spec Dec 18 2026): rolling availability score,
+    // rolling exchange balance (7-day, both sides expire), legacy spendable.
+    let exchange_balance = state.core.exchange.balance(name);
+    object.insert("contribution".to_string(), json!({
+        "availability_score": state.core.availability.score(name),
+        "online": state.core.availability.is_online(name),
+        "exchange": {
+            "balance": exchange_balance,
+            "supplied_window": state.core.exchange.supplied_in_window(name),
+            "consumed_window": state.core.exchange.consumed_in_window(name),
+            "reserved": state.core.exchange.outstanding_reserved(name),
+            "window_secs": state.core.availability.window_secs(),
+        },
+        "legacy_spendable": state.ledger.owner(name).map(|c| c.spendable()).unwrap_or(0.0),
     }));
     value
 }

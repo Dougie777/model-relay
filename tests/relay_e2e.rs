@@ -25,6 +25,9 @@ struct Server {
     port: u16,
     path: std::path::PathBuf,
     ledger: Arc<relay::ledger::LedgerStore>,
+    exchange: Arc<relay::exchange::ExchangeStore>,
+    availability: Arc<relay::availability::AvailabilityStore>,
+    abuse: Arc<relay::abuse::AbuseMonitor>,
 }
 
 /// Log in to the dashboard and return the session cookie value.
@@ -70,9 +73,15 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path(&format!("{tag}-keys"))).unwrap());
     let usage = Arc::new(relay::usage::UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
     let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap());
+    let exchange = Arc::new(relay::exchange::ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap());
+    let availability = Arc::new(relay::availability::AvailabilityStore::open(temp_path(&format!("{tag}-availability"))).unwrap());
+    let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap());
     let server_ledger = ledger.clone();
+    let server_exchange = exchange.clone();
+    let server_availability = availability.clone();
+    let server_abuse = abuse.clone();
     let state = AppState::new(
-        RelayCore::new(usage.clone(), ledger.clone()),
+        RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse),
         registry,
         keys,
         usage,
@@ -86,7 +95,8 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
-    Server { port, path, ledger: server_ledger }
+    Server { port, path, ledger: server_ledger, exchange: server_exchange,
+             availability: server_availability, abuse: server_abuse }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -904,16 +914,17 @@ async fn zero_credit_new_owner_with_own_worker_is_never_gated() {
 
 #[tokio::test]
 async fn zero_credit_new_owner_without_own_worker_is_rejected() {
-    // With NO own worker online, a fresh owner drawing on the network still
-    // hits the surplus gate: freshness is checked first, so the distinct
-    // code is surplus_expired ("earn or come back").
+    // With NO own worker online, a fresh owner drawing on the network hits the
+    // contribution gate (spec Dec 18 2026 §13): no verified contributing node
+    // and no positive exchange balance => rejected with the distinct code
+    // no_contribution_access ("connect a node or earn credits").
     let server = start_server("surplus-new", &[("alice", "alice-password-1")]).await;
     let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     // No worker of alice's is connected; the request has nowhere to go but
     // the gate (which rejects before routing).
     let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
     assert_eq!(status, 403);
-    assert_eq!(body["error"]["code"], "surplus_expired");
+    assert_eq!(body["error"]["code"], "no_contribution_access");
     let _ = std::fs::remove_file(&server.path);
 }
 
@@ -1110,8 +1121,11 @@ async fn admin_owner_sees_network_but_user_does_not() {
     let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path("admin-keys")).unwrap());
     let usage = Arc::new(relay::usage::UsageStore::open(temp_path("admin-usage")).unwrap());
     let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path("admin-ledger")).unwrap());
+    let exchange = Arc::new(relay::exchange::ExchangeStore::open(temp_path("admin-exchange")).unwrap());
+    let availability = Arc::new(relay::availability::AvailabilityStore::open(temp_path("admin-availability")).unwrap());
+    let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path("admin-abuse")).unwrap());
     let state = AppState::new(
-        RelayCore::new(usage.clone(), ledger.clone()),
+        RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse),
         registry, keys, usage, ledger,
         Config {
             dashboard_password: "dashboard-password-123".to_string(),

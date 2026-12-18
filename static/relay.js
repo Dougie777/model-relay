@@ -85,6 +85,13 @@ function applyRole(role, owner) {
   byId('owners').hidden = !admin;
   byId('nav-ledger').hidden = !admin;
   byId('ledger').hidden = !admin;
+  // Capacity table + contribution table are admin-only panels; the owner
+  // view gets its own contribution card inside My stats instead. Hidden
+  // here on role; render() reveals them again when the payload has data.
+  byId('nav-capacity').hidden = !admin;
+  byId('capacity').hidden = !admin;
+  byId('nav-contribution').hidden = !admin;
+  byId('contribution').hidden = !admin;
   // Key owner select: scoped users create keys for themselves only.
   byId('key-owner').hidden = !admin;
   byId('identity-line').textContent = owner
@@ -196,6 +203,151 @@ function renderMyStats(stats) {
   byId('ms-own').textContent = count(stats.own_consumption_30d);
   byId('ms-allowance').textContent = count(stats.surplus_allowance);
   byId('ms-drawn-today').textContent = count(stats.surplus_drawn_today);
+}
+
+// --- Capacity + contribution panels -------------------------------------
+// Rendered from the "capacity" and "contribution" keys the admin /api/status
+// payload gained; the owner-scoped view carries a different "contribution"
+// shape. Every field is optional: missing/null data hides the panel cleanly
+// instead of crashing or printing "undefined".
+const fmtNum = (value, digits = 0) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(digits) : null;
+};
+const fmtAmount = value => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.round(n).toLocaleString() : '—';
+};
+
+function renderCapacity(capacity) {
+  const section = byId('capacity');
+  const row = byId('capacity-row');
+  if (!section || !row) return;
+  const nav = byId('nav-capacity');
+  const setVisible = visible => {
+    section.hidden = !visible;
+    if (nav) nav.hidden = !visible;
+  };
+  if (!capacity || typeof capacity !== 'object' || Array.isArray(capacity)) {
+    setVisible(false);
+    return;
+  }
+  const metrics = [
+    { label: 'Throughput', free: capacity.available_tok_s, total: capacity.total_tok_s, digits: 1, unit: 'tok/s free' },
+    { label: 'Workers', free: capacity.workers_available, total: capacity.workers_online, digits: 0, unit: 'workers idle' },
+    { label: 'Slots', free: capacity.available_slots, total: capacity.total_slots, digits: 0, unit: 'slots free' },
+  ];
+  row.replaceChildren();
+  let shown = 0;
+  for (const metric of metrics) {
+    const free = fmtNum(metric.free, metric.digits);
+    const total = fmtNum(metric.total, metric.digits);
+    if (free === null && total === null) continue;
+    const article = document.createElement('article');
+    const label = document.createElement('p');
+    label.textContent = metric.label;
+    const value = document.createElement('strong');
+    value.textContent = `${free ?? '—'} / ${total ?? '—'}`;
+    const unit = document.createElement('p');
+    unit.textContent = metric.unit;
+    article.append(label, value, unit);
+    row.append(article);
+    shown += 1;
+  }
+  setVisible(shown > 0);
+}
+
+function renderAdminContribution(contribution) {
+  const section = byId('contribution');
+  const tbody = byId('contribution-rows');
+  const abuseRow = byId('abuse-row');
+  if (!section || !tbody) return;
+  if (!contribution || typeof contribution !== 'object' || Array.isArray(contribution)) {
+    section.hidden = true;
+    const nav = byId('nav-contribution');
+    if (nav) nav.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  const nav = byId('nav-contribution');
+  if (nav) nav.hidden = false;
+  if (abuseRow) {
+    abuseRow.replaceChildren();
+    const abuse = contribution.abuse && typeof contribution.abuse === 'object' ? contribution.abuse : {};
+    let any = false;
+    for (const [key, label] of [
+      ['duplicates', 'Duplicates'],
+      ['self_service', 'Self-service'],
+      ['reciprocal_pairs', 'Reciprocal pairs'],
+      ['disposable_accounts', 'Disposable accounts'],
+    ]) {
+      const count = Number(abuse[key]);
+      if (Number.isFinite(count) && count > 0) {
+        abuseRow.append(tag(`${label}: ${count}`, 'warning'));
+        any = true;
+      }
+    }
+    for (const flag of Array.isArray(abuse.flags) ? abuse.flags : []) {
+      const text = typeof flag === 'string'
+        ? flag
+        : flag && typeof flag === 'object'
+          ? (flag.message || flag.reason || flag.detail || flag.code || null)
+          : null;
+      if (text) {
+        abuseRow.append(tag(String(text), 'muted'));
+        any = true;
+      }
+    }
+    abuseRow.hidden = !any;
+  }
+  tbody.replaceChildren();
+  const owners = Array.isArray(contribution.owners) ? contribution.owners : [];
+  if (!owners.length) {
+    tbody.append(emptyRow('No contribution data yet.', 7));
+    return;
+  }
+  for (const owner of owners) {
+    const name = document.createElement('span');
+    const dot = document.createElement('span');
+    dot.className = 'status-dot ' + (owner.online ? 'on' : 'off');
+    dot.title = owner.online ? 'Online' : 'Offline';
+    name.append(dot, document.createTextNode(String(owner.owner ?? 'unknown')));
+    tbody.append(row([
+      name,
+      fmtNum(owner.availability_score, 1) ?? '—',
+      fmtAmount(owner.exchange_balance),
+      fmtAmount(owner.supplied_window),
+      fmtAmount(owner.consumed_window),
+      fmtAmount(owner.reserved),
+      fmtAmount(owner.legacy_spendable),
+    ]));
+  }
+}
+
+function renderOwnerContribution(contribution) {
+  const group = byId('owner-contribution');
+  if (!group) return;
+  const valid = contribution && typeof contribution === 'object' && !Array.isArray(contribution)
+    && contribution.exchange && typeof contribution.exchange === 'object';
+  if (!valid) {
+    group.hidden = true;
+    return;
+  }
+  group.hidden = false;
+  const exchange = contribution.exchange;
+  setText('oc-score', fmtNum(contribution.availability_score, 1) ?? '—');
+  setText('oc-balance', fmtAmount(exchange.balance));
+  setText('oc-supplied', fmtAmount(exchange.supplied_window));
+  setText('oc-consumed', fmtAmount(exchange.consumed_window));
+  setText('oc-reserved', fmtAmount(exchange.reserved));
+  setText('oc-legacy', fmtAmount(contribution.legacy_spendable));
+  const status = byId('oc-status');
+  if (status) {
+    status.replaceChildren();
+    const dot = document.createElement('span');
+    dot.className = 'status-dot ' + (contribution.online ? 'on' : 'off');
+    status.append(dot, document.createTextNode(contribution.online ? 'Online' : 'Offline'));
+  }
 }
 
 function renderOwners(owners) {
@@ -361,6 +513,7 @@ function render(data) {
   // is presentation, not enforcement.
   if (mySession && mySession.role !== 'admin') {
     renderMyStats(data.my_stats);
+    renderOwnerContribution(data.contribution);
     // Scoped users see the workers they are USING (all of them) with their
     // own machines flagged first.
     const workers = [...(data.own_workers || []), ...(data.other_workers || [])];
@@ -392,6 +545,8 @@ function render(data) {
   renderOwners(data.owners || []);
   renderKeys(data.keys || [], data.owners || []);
   renderLedger(data.ledger);
+  renderCapacity(data.capacity);
+  renderAdminContribution(data.contribution);
   const activityRows = (data.activity || []).map(item => row([
     time.format(item.timestamp * 1000), item.model, item.preference,
     item.caller || 'guest', clientChip(item.client, item.cache_key),

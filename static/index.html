@@ -115,12 +115,14 @@
       <a class="brand" href="#overview"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
       <nav aria-label="Dashboard">
         <a href="#overview">Overview</a>
+        <a href="#capacity" id="nav-capacity" hidden>Capacity</a>
         <a href="#mystats" id="nav-mystats" hidden>My stats</a>
         <a href="#cache">Prompt cache</a>
         <a href="#workers">Workers</a>
         <a href="#owners" id="nav-owners">Owners</a>
         <a href="#keys">Keys &amp; usage</a>
         <a href="#ledger" id="nav-ledger">Contributions</a>
+        <a href="#contribution" id="nav-contribution" hidden>Exchange</a>
         <a href="#playground">Playground</a>
         <a href="#activity">Activity</a>
         <a href="/README.md" target="_blank" rel="noopener">Docs (GitHub)</a>
@@ -138,9 +140,28 @@
         <article><p>Requests served</p><strong id="succeeded">0</strong></article>
         <article><p>Preemptions</p><strong id="preempts">0</strong></article>
       </div>
+      <section id="capacity" class="panel" hidden>
+        <header class="section-header"><h2>Network capacity right now</h2><span>Live pool throughput and idle capacity</span></header>
+        <div class="capacity-row" id="capacity-row"></div>
+      </section>
       <section id="mystats" class="panel" hidden>
         <header class="section-header"><h2>My stats</h2><span>Your contribution and usage — only your data</span></header>
         <div class="stats-body">
+          <div class="stat-group" id="owner-contribution" hidden>
+            <h3>Contribution &amp; exchange</h3>
+            <div class="stat-row">
+              <article><p>Availability score</p><strong id="oc-score">—</strong></article>
+              <article><p>Exchange balance</p><strong id="oc-balance">—</strong></article>
+              <article><p>Legacy spendable</p><strong id="oc-legacy">—</strong></article>
+              <article><p>Status</p><strong id="oc-status">—</strong></article>
+            </div>
+            <div class="stat-row">
+              <article><p>Supplied (7d)</p><strong id="oc-supplied">—</strong></article>
+              <article><p>Consumed (7d)</p><strong id="oc-consumed">—</strong></article>
+              <article><p>Reserved</p><strong id="oc-reserved">—</strong></article>
+            </div>
+            <p class="explainer">Exchange balances are a 7-day rolling window — earnings and consumption expire when exchanges leave the window. Not permanent currency.</p>
+          </div>
           <div class="stat-group">
             <h3>Credits &amp; surplus</h3>
             <div class="stat-row">
@@ -233,6 +254,17 @@
         <div class="table-wrap"><table>
           <thead><tr><th>Owner</th><th>Credits</th><th>Share</th><th>Jobs</th><th>Tokens generated</th><th>Avg speed</th><th>vs bar</th><th>Last job</th></tr></thead>
           <tbody id="ledger-rows"></tbody>
+        </table></div>
+      </section>
+      <section id="contribution" class="panel" hidden>
+        <header class="section-header"><h2>Contribution &amp; exchange</h2><span>Rolling window · availability scores</span></header>
+        <div class="contribution-head">
+          <p class="explainer" id="contribution-explainer">Exchange balances are a 7-day rolling window — earnings AND consumption expire when exchanges leave the window. Not permanent currency.</p>
+          <div class="abuse-row" id="abuse-row" hidden></div>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Owner</th><th>Availability</th><th>Exchange balance</th><th>Supplied (7d)</th><th>Consumed (7d)</th><th>Reserved</th><th>Legacy spendable</th></tr></thead>
+          <tbody id="contribution-rows"></tbody>
         </table></div>
       </section>
       <div class="details">

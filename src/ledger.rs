@@ -384,6 +384,21 @@ impl LedgerStore {
         credits
     }
 
+    /// Pure valuation: the credit value of `tokens` of work completed at
+    /// `speed` tok/s under the CURRENT bar. Identical formula to record_job
+    /// (floor + cap against the bar) but records nothing. The rolling exchange
+    /// ledger uses this so exchange credit-values match legacy ledger credits
+    /// exactly. Returns 0.0 for degenerate inputs, matching record_job.
+    pub fn credit_value(&self, tokens: u64, speed: f64) -> f64 {
+        if tokens == 0 || !speed.is_finite() || speed <= 0.0 {
+            return 0.0;
+        }
+        let bar = self.bar().unwrap_or(speed);
+        let cap = bar * SPEED_CAP_MULT;
+        let s_eff = speed.clamp(MIN_CREDIT_TPS, cap.max(MIN_CREDIT_TPS));
+        tokens as f64 * (s_eff / bar)
+    }
+
     /// Current reserve ratio (fraction of earned credits locked).
     pub fn reserve_ratio(&self) -> f64 {
         self.reserve_ratio
@@ -395,6 +410,11 @@ impl LedgerStore {
 
     pub fn snapshot(&self) -> HashMap<String, OwnerCredits> {
         self.lock().data.owners.clone()
+    }
+
+    /// Names of every owner the ledger knows about (dashboard union view).
+    pub fn owner_names(&self) -> Vec<String> {
+        self.lock().data.owners.keys().cloned().collect()
     }
 
     /// Total credits across all owners (dashboard sanity check).

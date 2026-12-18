@@ -189,3 +189,20 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 .stat-row strong{font-size:24px;font-weight:630;line-height:1;letter-spacing:-.05em;font-variant-numeric:tabular-nums}
 /* Admin ledger uses .stat-row directly under a panel; give it the same breathing room */
 .panel > .stat-row{padding:16px 19px}
+
+/* ---- Capacity + contribution panels (Dec 18) ---- */
+/* Network capacity card: big live numbers, admin dashboard. */
+.capacity-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;padding:16px 19px}
+.capacity-row article{border:1px solid var(--line);border-radius:10px;background:#fbfcfa;padding:15px 17px;display:grid;gap:7px;align-content:start}
+.capacity-row p{margin:0;font-size:12px;line-height:1.35;color:var(--muted)}
+.capacity-row strong{font-size:30px;font-weight:630;line-height:1;letter-spacing:-.05em;font-variant-numeric:tabular-nums;color:var(--green)}
+/* Muted explainer above the contribution table / owner card. */
+.explainer{margin:0;padding:14px 19px 0;font-size:13px;line-height:1.5;color:var(--muted);max-width:80ch}
+/* Abuse badges (warning) + flagged accounts (muted) — only rendered when non-zero. */
+.abuse-row{display:flex;flex-wrap:wrap;gap:8px;padding:12px 19px 0}
+.abuse-row .tag{white-space:normal;overflow-wrap:anywhere}
+.tag.muted{background:#edf0ec;color:var(--muted)}
+/* Online/offline status dot (contribution table + owner card). */
+.status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;vertical-align:middle}
+.status-dot.on{background:var(--green)}
+.status-dot.off{background:#b9c3bc}

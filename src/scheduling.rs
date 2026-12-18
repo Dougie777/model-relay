@@ -14,6 +14,9 @@ use crate::protocol::{
 use crate::routing::{matching_prefix, same_scope, WorkerRecord};
 use crate::ledger::{LedgerStore, MIN_CREDIT_TPS, SPEED_CAP_MULT};
 use crate::usage::UsageStore;
+use crate::abuse::AbuseMonitor;
+use crate::availability::AvailabilityStore;
+use crate::exchange::ExchangeStore;
 
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
@@ -44,6 +47,83 @@ pub const RECORD_TTL: f64 = 30.0 * 60.0;
 /// Cap on response bytes accumulated per lease for reply assembly.
 pub const REPLY_CAP: usize = 1024 * 1024;
 
+// --- Contribution / exchange system (spec Dec 18 2026) ---------------------
+// Availability earns a basic share; actual work earns exchange credits;
+// spare capacity stays usable without credits; earned credits give bounded
+// additional access when the network is busy. See crate::availability,
+// crate::exchange, crate::abuse.
+
+/// How often the availability ticker folds worker eligibility + verified
+/// throughput into the rolling availability score. A worker's score accrues
+/// while it is eligible (connected, unpaused, not suspended); offline and
+/// paused time earns nothing.
+pub const AVAIL_TICK: Duration = Duration::from_secs(15);
+/// Default share of contended capacity reserved for availability-based
+/// sharing (the other half is the earned-credit share). Configurable via
+/// RELAY_ALLOCATION_SPLIT. Either allocation may use capacity the other does
+/// not need; the split never leaves usable capacity idle.
+pub const ALLOCATION_SPLIT_DEFAULT: f64 = 0.5;
+/// Credit estimate used to reserve before a credit-based request starts, when
+/// the caller did not send max_tokens. Reconciled against actual usage on
+/// completion (spec: reserve estimated credit, then reconcile).
+pub const CREDIT_ESTIMATE_DEFAULT: f64 = 512.0;
+/// Upper bound on the max_tokens used for a credit reservation estimate, so a
+/// request cannot reserve an absurd hold.
+pub const CREDIT_ESTIMATE_MAX_TOKENS: u64 = 4096;
+
+/// Which allocation admitted a lease (drives caller bookkeeping and which
+/// balance a completed request is metered against).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Allocation {
+    /// Not a contributing-member request (guest, probe, benchmark, or the
+    /// caller's own machine): no contribution bookkeeping.
+    #[default]
+    None,
+    /// Availability-based basic share during competition.
+    Avail,
+    /// Earned-credit share (positive exchange balance, reservation held).
+    Credit,
+    /// Legacy permanent-credit entitlement (kept separate, uncapped).
+    Legacy,
+}
+
+/// Per-caller live bookkeeping for allocation control (spec: aggregate all of
+/// a member's connections — additional connections must not raise entitlement).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallerLoad {
+    /// Active (running or queued) leases attributable to this caller.
+    pub active: usize,
+    /// Of those, how many are running/queued on the availability share.
+    pub avail: usize,
+    /// Of those, how many are credit-based (holding a reservation).
+    pub credit: usize,
+}
+
+/// Live network-capacity snapshot for the dashboard (contribution system).
+/// `available_tok_s` weights each unpaused worker's verified benchmark by its
+/// free slots, so it reflects capacity actually usable right now.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct CapacityInfo {
+    pub workers_online: usize,
+    pub workers_available: usize,
+    pub total_slots: usize,
+    pub busy_slots: usize,
+    pub available_slots: usize,
+    pub total_tok_s: f64,
+    pub available_tok_s: f64,
+}
+
+/// Availability-ticker action for one worker this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AvailTick {
+    /// Worker became eligible: open a segment at its current throughput.
+    Begin,
+    /// Worker stopped being eligible (offline/paused/suspended): close it.
+    End,
+    /// Still eligible: rebase the open segment to current throughput.
+    Rebase,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalKind {
     End,
@@ -54,6 +134,21 @@ enum TerminalKind {
 enum Choice {
     Lease(Arc<Lease>),
     Preempt(Arc<Lease>),
+    Wait,
+}
+
+/// Admission decision for a member drawing on NETWORK capacity (contribution
+/// system, spec §8-§13). Returned by RelayCore::admit while the core lock is
+/// held.
+#[derive(Debug)]
+enum Admit {
+    /// Availability-based basic share (negative balance never reduces it).
+    Avail,
+    /// Earned-credit share with a held reservation id (double-spend safe).
+    Credit(String),
+    /// Legacy permanent-credit entitlement (separate system, kept).
+    Legacy,
+    /// Capped for now: queue instead of taking a slot.
     Wait,
 }
 
@@ -162,6 +257,14 @@ pub struct Lease {
     /// the router computed for this request against this worker's record.
     /// >= 1 means the request arrived warm for this backend's KV cache.
     pub warm_score: AtomicUsize,
+    /// Which allocation admitted this lease (contribution system). Drives
+    /// caller bookkeeping on drop and which balance completion is metered
+    /// against.
+    pub allocation: Allocation,
+    /// Credit reservation held for Credit-allocated work. Settled when the
+    /// completion Stats frame arrives (record_stats) and released here if the
+    /// lease ends without stats (failure/abandon), so a hold can never leak.
+    pub reservation: Mutex<Option<String>>,
 }
 
 impl Lease {
@@ -178,6 +281,8 @@ impl Lease {
             accumulated: Mutex::new(Vec::new()),
             accumulated_too_big: AtomicBool::new(false),
             warm_score: AtomicUsize::new(0),
+            allocation: Allocation::default(),
+            reservation: Mutex::new(None),
         }
     }
 }
@@ -350,6 +455,28 @@ impl WorkerState {
             .samples.iter().copied().collect()
     }
 
+    /// Verified effective throughput for availability scoring (contribution
+    /// system). Uses the clamped effective average when chat-speed samples
+    /// exist, else the benchmark speed, else 0.0. This is the "verified
+    /// effective throughput" the availability score accrues on; it is NOT
+    /// re-benchmarked retroactively — the availability ticker snapshots the
+    /// value applicable to each interval.
+    pub fn effective_tps(&self, bar: Option<f64>) -> f64 {
+        let raw = self.raw_samples();
+        if !raw.is_empty() {
+            return effective_average(&raw, bar);
+        }
+        let (bench, _, _) = self.speed_view();
+        bench.unwrap_or(0.0)
+    }
+
+    /// Verified benchmark throughput (tok/s) for the live-capacity panel.
+    /// Returns 0.0 until a benchmark has completed.
+    pub fn benchmark_tok_s(&self) -> f64 {
+        let (bench, _, _) = self.speed_view();
+        bench.unwrap_or(0.0)
+    }
+
     fn prefill_average(&self) -> Option<f64> {
         let guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
         if guard.prefill.is_empty() {
@@ -386,6 +513,19 @@ fn effective_average(samples: &[f64], bar: Option<f64>) -> f64 {
     let cap = (bar * SPEED_CAP_MULT).max(MIN_CREDIT_TPS);
     let total: f64 = samples.iter().map(|&s| s.clamp(MIN_CREDIT_TPS, cap)).sum();
     total / samples.len() as f64
+}
+
+/// Conservative credit estimate used to reserve before a credit-based request
+/// starts (contribution system, spec §10). Uses the caller's max_tokens when
+/// present (capped so a request cannot reserve an absurd hold), else a default
+/// estimate. Valuation is ~1 credit per completion token at the bar (see
+/// LedgerStore::credit_value); the reservation is reconciled against actual
+/// usage when the completion Stats frame arrives.
+fn estimate_request_credits(session: &Session) -> f64 {
+    match session.body.get("max_tokens").and_then(serde_json::Value::as_u64) {
+        Some(tokens) => (tokens.min(CREDIT_ESTIMATE_MAX_TOKENS).max(1)) as f64,
+        None => CREDIT_ESTIMATE_DEFAULT,
+    }
 }
 
 /// Per-worker prompt-cache statistics, fed by the usage the backend reports
@@ -485,6 +625,16 @@ struct Core {
     turn: u64,
     counters: Counters,
     activity: VecDeque<Activity>,
+    /// Per-caller live allocation bookkeeping (contribution system). Aggregates
+    /// ALL of a member's connections: opening more connections never raises
+    /// entitlement (spec). Entries are removed when a caller's load returns to
+    /// zero.
+    caller_load: HashMap<String, CallerLoad>,
+    /// worker_id -> (owner, name, counting) for the availability ticker:
+    /// tracks which workers currently hold an open availability segment so
+    /// transitions (connect/pause/suspend/disconnect) can be applied exactly
+    /// once, including workers that vanish between ticks.
+    avail_counting: HashMap<String, (String, String, bool)>,
 }
 
 fn epoch() -> f64 {
@@ -509,20 +659,45 @@ pub struct RelayCore {
     pub cooldown_minutes: AtomicU64,
     usage: Arc<UsageStore>,
     ledger: Arc<LedgerStore>,
+    /// Rolling-window exchange ledger (contribution system): matched
+    /// provider/requester entries for every actual exchange, with credit
+    /// reservations. Kept SEPARATE from the legacy permanent-credit ledger.
+    pub exchange: Arc<ExchangeStore>,
+    /// Rolling-window availability scores: verified throughput x eligible
+    /// time. Earns the basic share during competition; never converted to
+    /// spendable credits.
+    pub availability: Arc<AvailabilityStore>,
+    /// Abuse-pattern monitoring (reciprocal traffic, disposable accounts,
+    /// replays, self-service). Visibility only — not enforcement.
+    pub abuse: Arc<AbuseMonitor>,
+    /// Availability share of the contended-capacity split (0..1, default 0.5).
+    allocation_split: f64,
     changed: Notify,
 }
 
 impl RelayCore {
-    pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>) -> Arc<Self> {
+    pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>,
+               exchange: Arc<ExchangeStore>, availability: Arc<AvailabilityStore>,
+               abuse: Arc<AbuseMonitor>) -> Arc<Self> {
+        let allocation_split = std::env::var("RELAY_ALLOCATION_SPLIT")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or(ALLOCATION_SPLIT_DEFAULT);
         let core = Arc::new(Self {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
             cooldown_minutes: AtomicU64::new(crate::protocol::DEFAULT_COOLDOWN_MINUTES),
             usage,
             ledger,
+            exchange,
+            availability,
+            abuse,
+            allocation_split,
             changed: Notify::new(),
         });
         tokio::spawn(core.clone().reap_task());
+        tokio::spawn(core.clone().availability_task());
         core
     }
 
@@ -607,6 +782,164 @@ impl RelayCore {
         }
     }
 
+    /// Fold worker eligibility + verified throughput into the rolling
+    /// availability score on a fixed tick (contribution system, spec §3).
+    ///
+    /// A worker accrues score only while it is ELIGIBLE: connected, not paused
+    /// (private use), and not suspended (repeatedly refusing/failing requests).
+    /// Offline, paused, and suspended time earns nothing. Each interval is
+    /// scored with the throughput applicable at that time — a new benchmark
+    /// never rewrites older segments (no retroactive re-benchmarking). New
+    /// members begin earning immediately after verification; there is no
+    /// minimum history. Availability earns the basic share during competition
+    /// and is NEVER converted into spendable credits.
+    async fn availability_task(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(AVAIL_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            // Compute the begin/end/rebase transitions under the core lock, then
+            // apply them to the availability store outside it (the store has its
+            // own mutex; we never hold both at once).
+            let actions: Vec<(String, String, f64, AvailTick)> = {
+                let mut core = self.lock();
+                let bar = self.ledger.bar();
+                let now_epoch = epoch() as u64;
+                let mut actions = Vec::new();
+                // Workers that vanished since the last tick: close their open
+                // segments so offline time stops counting immediately.
+                let gone: Vec<(String, String)> = core.avail_counting.iter()
+                    .filter(|(id, _)| !core.workers.contains_key(*id))
+                    .map(|(_, (owner, name, _))| (owner.clone(), name.clone()))
+                    .collect();
+                for (owner, name) in gone {
+                    actions.push((owner, name, 0.0, AvailTick::End));
+                }
+                core.avail_counting.retain(|id, _| core.workers.contains_key(id));
+                for (id, w) in &core.workers {
+                    let eligible = !w.closing.load(Ordering::Relaxed)
+                        && !w.paused.load(Ordering::Relaxed)
+                        && w.suspended_until.load(Ordering::Relaxed) <= now_epoch;
+                    let entry = core.avail_counting
+                        .entry(id.clone())
+                        .or_insert_with(|| (w.owner.clone(), w.name.clone(), false));
+                    entry.0 = w.owner.clone();
+                    entry.1 = w.name.clone();
+                    let counting = entry.2;
+                    let tps = w.effective_tps(bar);
+                    if eligible && !counting {
+                        entry.2 = true;
+                        actions.push((w.owner.clone(), w.name.clone(), tps, AvailTick::Begin));
+                    } else if !eligible && counting {
+                        entry.2 = false;
+                        actions.push((w.owner.clone(), w.name.clone(), 0.0, AvailTick::End));
+                    } else if eligible && counting {
+                        actions.push((w.owner.clone(), w.name.clone(), tps, AvailTick::Rebase));
+                    }
+                }
+                actions
+            };
+            let now = epoch();
+            for (owner, name, tps, action) in actions {
+                match action {
+                    AvailTick::Begin => self.availability.begin(&owner, &name, tps, now),
+                    AvailTick::End => self.availability.end(&owner, &name, now),
+                    AvailTick::Rebase => self.availability.tick(&owner, &name, tps, now),
+                }
+            }
+        }
+    }
+
+    /// True when `owner` has at least one connected (non-closing) worker. Used
+    /// by the contribution gate: an owner with their own capacity online is
+    /// always exempt from contribution-based access controls.
+    pub fn has_connected_worker(&self, owner: &str) -> bool {
+        let core = self.lock();
+        core.workers.values()
+            .any(|w| w.owner == owner && !w.closing.load(Ordering::Relaxed))
+    }
+
+    /// Live network-capacity snapshot for the dashboard (spec: "the number of
+    /// tokens available and the number of workers available at the current
+    /// time, based on the current network usage"). Throughput uses each
+    /// worker's verified benchmark (0.0 until benchmarked); paused and closing
+    /// workers are excluded from availability but still counted as online.
+    pub fn capacity(&self) -> CapacityInfo {
+        let core = self.lock();
+        let mut info = CapacityInfo::default();
+        for w in core.workers.values() {
+            if w.closing.load(Ordering::Relaxed) {
+                continue;
+            }
+            info.workers_online += 1;
+            if w.paused.load(Ordering::Relaxed) {
+                continue;
+            }
+            let slots = w.slots as usize;
+            let busy = w.job_count.load(Ordering::Relaxed).min(slots);
+            info.total_slots += slots;
+            info.busy_slots += busy;
+            let free = slots - busy;
+            if free > 0 {
+                info.workers_available += 1;
+            }
+            info.available_slots += free;
+            let tps = w.benchmark_tok_s();
+            info.total_tok_s += tps;
+            info.available_tok_s += tps * free as f64;
+        }
+        info
+    }
+
+    /// Contribution overview for the dashboard (admin view): per-owner
+    /// availability score, online status, rolling exchange balance, and the
+    /// abuse-monitor summary. Matches the frontend contract exactly.
+    pub fn contribution_overview(&self) -> serde_json::Value {
+        use serde_json::json;
+        // Union of owners known to any contribution system.
+        let mut owners: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        {
+            let core = self.lock();
+            for owner in core.caller_load.keys() {
+                owners.insert(owner.clone());
+            }
+        }
+        for owner in self.availability.scores().keys() {
+            owners.insert(owner.clone());
+        }
+        for owner in self.exchange.participants() {
+            owners.insert(owner.clone());
+        }
+        for owner in self.ledger.owner_names() {
+            owners.insert(owner.clone());
+        }
+        let now = epoch();
+        let mut owner_rows = Vec::new();
+        for owner in &owners {
+            let exchange_balance = self.exchange.balance_at(owner, now);
+            let reserved = self.exchange.outstanding_reserved(owner);
+            let legacy_spendable = self.ledger.owner(owner)
+                .map(|o| o.spendable()).unwrap_or(0.0);
+            owner_rows.push(json!({
+                "owner": owner,
+                "availability_score": self.availability.score_at(owner, now),
+                "online": self.availability.is_online_at(owner, now),
+                "exchange_balance": exchange_balance,
+                "supplied_window": self.exchange.supplied_in_window(owner),
+                "consumed_window": self.exchange.consumed_in_window(owner),
+                "reserved": reserved,
+                "legacy_spendable": legacy_spendable,
+            }));
+        }
+        let abuse = self.abuse.summary_json();
+        json!({
+            "window_secs": self.availability.window_secs() as u64,
+            "allocation_split": self.allocation_split,
+            "owners": owner_rows,
+            "abuse": abuse,
+        })
+    }
+
     pub fn attach(&self, mut worker: WorkerState) -> Result<Arc<WorkerState>, RelayError> {
         let mut core = self.lock();
         if core.workers.len() >= MAX_WORKERS {
@@ -658,13 +991,30 @@ impl RelayCore {
         core.next_client
     }
 
-    fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>, core: &mut Core) -> Arc<Lease> {
+    fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>,
+                    allocation: Allocation, reservation: Option<String>,
+                    core: &mut Core) -> Arc<Lease> {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
         worker.last_request.store(epoch() as u64, Ordering::Relaxed);
         let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        lease.allocation = allocation;
+        if reservation.is_some() {
+            *lease.reservation.lock().unwrap_or_else(|e| e.into_inner()) = reservation;
+        }
         core.jobs.insert(lease.id.clone(), lease.clone());
         worker.job_count.fetch_add(1, Ordering::Relaxed);
+        // Caller bookkeeping (contribution system): aggregate by caller so
+        // additional connections never raise entitlement.
+        if let Some(caller) = lease.session.caller.clone() {
+            let load = core.caller_load.entry(caller).or_default();
+            load.active += 1;
+            match allocation {
+                Allocation::Avail => load.avail += 1,
+                Allocation::Credit => load.credit += 1,
+                _ => {}
+            }
+        }
         if let Some(key) = lease.session.cache_key.clone() {
             let number = self.client_number_locked(&key, core);
             worker.last_client.store(number, Ordering::Relaxed);
@@ -677,6 +1027,28 @@ impl RelayCore {
         if core.jobs.remove(&lease.id).is_some() {
             if let Some(worker) = core.workers.get(&lease.worker) {
                 worker.job_count.fetch_sub(1, Ordering::Relaxed);
+            }
+            // Caller bookkeeping + reservation release (contribution system).
+            if let Some(caller) = lease.session.caller.clone() {
+                if let Some(load) = core.caller_load.get_mut(&caller) {
+                    load.active = load.active.saturating_sub(1);
+                    match lease.allocation {
+                        Allocation::Avail => load.avail = load.avail.saturating_sub(1),
+                        Allocation::Credit => load.credit = load.credit.saturating_sub(1),
+                        _ => {}
+                    }
+                    if load.active == 0 && load.avail == 0 && load.credit == 0 {
+                        core.caller_load.remove(&caller);
+                    }
+                }
+            }
+            // A credit reservation that never reached completion stats is
+            // released here, so a hold can never leak (spec: reconcile).
+            if lease.allocation == Allocation::Credit {
+                let rid = lease.reservation.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(rid) = rid {
+                    self.exchange.release(&rid);
+                }
             }
             self.changed.notify_waiters();
         }
@@ -783,6 +1155,48 @@ impl RelayCore {
                 }
             }
         }
+        // Exchange ledger (contribution system, spec §4-§6): settle any credit
+        // reservation held for this request, then record the actual exchange as
+        // a matched provider/requester pair. Valuation reuses the same
+        // bar-based pricing as the legacy ledger (credit_value), so exchange
+        // credits and legacy credits price work identically. Self-service
+        // (provider == requester) earns no net reward and is surfaced to the
+        // abuse monitor instead. Dedupe by lease id makes a re-delivered Stats
+        // frame (or replay) harmless — restart safety (spec test #14).
+        if lease.kind == JobKind::Chat && tokens > 0 && seconds.is_finite() && seconds > 0.0 {
+            if lease.allocation == Allocation::Credit {
+                let rid = lease.reservation.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(rid) = rid {
+                    // Settlement releases the hold; the exchange entry below is
+                    // the actual deduction (no double-charge, spec §10).
+                    self.exchange.settle(&rid);
+                }
+            }
+            if let Some(caller) = lease.session.caller.as_deref() {
+                let serving_owner = {
+                    let core = self.lock();
+                    core.workers.get(&lease.worker).map(|w| w.owner.clone())
+                };
+                if let Some(serving_owner) = serving_owner {
+                    let speed = tokens as f64 / seconds;
+                    let credits = self.ledger.credit_value(tokens, speed);
+                    let ts = epoch();
+                    let outcome = self.exchange.record_exchange(
+                        &serving_owner, caller, credits, &lease.id);
+                    match outcome {
+                        crate::exchange::RecordOutcome::Recorded => {
+                            self.abuse.note_exchange(&serving_owner, caller, credits, ts);
+                        }
+                        crate::exchange::RecordOutcome::Duplicate => {
+                            self.abuse.note_duplicate(&lease.id, ts);
+                        }
+                        crate::exchange::RecordOutcome::SelfService => {
+                            self.abuse.note_self_service(caller, credits, ts);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn abandon(self: &Arc<Self>, lease: &Arc<Lease>) {
@@ -876,7 +1290,8 @@ impl RelayCore {
                         .cloned();
                     match free {
                         Some(worker) => Some(Choice::Lease(
-                            self.lease_locked(session.clone(), &worker, &mut core))),
+                            self.lease_locked(session.clone(), &worker,
+                                              Allocation::None, None, &mut core))),
                         None => Some(Choice::Wait),
                     }
                 });
@@ -961,11 +1376,13 @@ impl RelayCore {
                         .find(|w| w.free())
                         .cloned();
                     if let Some(worker) = free {
-                        return Ok(self.lease_locked(session.clone(), &worker, &mut core));
+                        return Ok(self.lease_locked(session.clone(), &worker,
+                                                    Allocation::None, None, &mut core));
                     }
                 }
                 if let Some(worker) = own.iter().find(|w| w.free()) {
-                    return Ok(self.lease_locked(session.clone(), worker, &mut core));
+                    return Ok(self.lease_locked(session.clone(), worker,
+                                                Allocation::Own, None, &mut core));
                 }
                 // Owner-priority preemption (Doug, Dec 18): when an owner's
                 // request arrives and their own nodes are busy, check whether
@@ -995,17 +1412,42 @@ impl RelayCore {
                 } else {
                     None
                 };
-                if let Some(job) = victim {
+                let choice = if let Some(job) = victim {
                     Choice::Preempt(job)
                 } else if let Some(worker) = rest_free {
-                    Choice::Lease(self.lease_locked(session.clone(), worker, &mut core))
-                } else {
-                    if self.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
-                        self.waiting.fetch_sub(1, Ordering::Relaxed);
-                        return Err(RelayError::new(503, "queue_full", "The relay request queue is full."));
+                    // Admission control (contribution system, spec §8-§13): a
+                    // member drawing on NETWORK capacity is admitted through
+                    // the availability share or the earned-credit share; a
+                    // guest is uncapped (no member identity). A capped member
+                    // queues instead of taking a slot. Owners never reach here
+                    // (their own machines routed above; preemption is unchanged).
+                    match session.caller.as_deref() {
+                        None => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                Allocation::Avail, None, &mut core)),
+                        Some(caller) => match self.admit(caller, &session, &core) {
+                            Admit::Avail => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                            Allocation::Avail, None, &mut core)),
+                            Admit::Credit(rid) => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                                  Allocation::Credit, Some(rid), &mut core)),
+                            Admit::Legacy => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                             Allocation::Legacy, None, &mut core)),
+                            Admit::Wait => Choice::Wait,
+                        },
                     }
+                } else {
                     Choice::Wait
+                };
+                // Queue accounting: a Wait choice (no free slot, or capped by
+                // allocation control) bumps the waiting counter, bounded by
+                // MAX_WAITING. The paired decrement happens after the wait
+                // timeout below, so increments and decrements stay matched.
+                if matches!(choice, Choice::Wait)
+                    && self.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING
+                {
+                    self.waiting.fetch_sub(1, Ordering::Relaxed);
+                    return Err(RelayError::new(503, "queue_full", "The relay request queue is full."));
                 }
+                choice
             };
             match choice {
                 Choice::Lease(job) => return Ok(job),
@@ -1025,6 +1467,80 @@ impl RelayCore {
 
     fn fail_session(&self, session: &Arc<Session>, error: RelayError) {
         let _ = session.tx.try_send(Downstream::Failed(error));
+    }
+
+    /// Allocation control. Spare capacity (no queue / not fully consumed) and
+    /// sole requesters get everything regardless of contribution or balance
+    /// (spec §1, §7). Under competition the availability share is split by
+    /// availability score and the earned-credit share equally among positive
+    /// -balance participants; either pool may use capacity the other does not
+    /// need (spec §8-§10).
+    fn admit(&self, caller: &str, session: &Session, core: &Core) -> Admit {
+        // Active requesters = callers with live load, plus this caller if they
+        // are new (about to become active). A sole requester gets everything.
+        let mut requesters: Vec<&str> = core.caller_load.keys().map(|k| k.as_str()).collect();
+        if !core.caller_load.contains_key(caller) {
+            requesters.push(caller);
+        }
+        if requesters.len() <= 1 {
+            return Admit::Avail;
+        }
+        // Contention: queued demand, or capacity fully consumed.
+        let total_capacity: usize = core.workers.values()
+            .filter(|w| !w.closing.load(Ordering::Relaxed) && !w.paused.load(Ordering::Relaxed))
+            .map(|w| w.slots as usize)
+            .sum();
+        let contended = self.waiting.load(Ordering::Relaxed) > 0
+            || core.jobs.len() >= total_capacity;
+        if !contended {
+            return Admit::Avail;
+        }
+        // Pools (spec §8): availability share and earned-credit share.
+        let split = self.allocation_split.clamp(0.0, 1.0);
+        let capacity = total_capacity.max(1) as f64;
+        let avail_pool = (capacity * split) as usize;
+        let credit_pool = (capacity * (1.0 - split)) as usize;
+        let avail_users = core.caller_load.values().filter(|l| l.avail > 0).count();
+        let credit_users = core.caller_load.values().filter(|l| l.credit > 0).count();
+        // Never leave usable capacity idle merely to preserve the split: an
+        // unused pool's capacity is borrowed by the other.
+        let avail_pool_eff = if credit_users == 0 { total_capacity } else { avail_pool };
+        let credit_pool_eff = if avail_users == 0 { total_capacity } else { credit_pool };
+        // Availability share weight (spec §9): score / total score of active
+        // requesters. Equal weights when nobody has a verified score yet.
+        let scores = self.availability.scores();
+        let total_score: f64 = requesters.iter()
+            .map(|r| *scores.get(*r).unwrap_or(&0.0))
+            .sum();
+        let my_score = *scores.get(caller).unwrap_or(&0.0);
+        let weight = if total_score > 0.0 {
+            my_score / total_score
+        } else {
+            1.0 / requesters.len() as f64
+        };
+        let avail_cap = ((avail_pool_eff as f64 * weight).round().max(1.0)) as usize;
+        let load = core.caller_load.get(caller).copied().unwrap_or_default();
+        if load.avail < avail_cap {
+            return Admit::Avail;
+        }
+        // Earned-credit share (spec §10): equal split among participants with a
+        // positive, unreserved balance; reserve the estimate before starting so
+        // concurrent requests cannot spend the same balance.
+        let participants = credit_users.max(1);
+        let credit_cap = ((credit_pool_eff as f64 / participants as f64).round().max(1.0)) as usize;
+        if load.credit < credit_cap {
+            let est = estimate_request_credits(session);
+            if self.exchange.spendable(caller) >= est {
+                if let Ok(res) = self.exchange.reserve(caller, est) {
+                    return Admit::Credit(res.id);
+                }
+            }
+        }
+        // Legacy permanent credits stay a separate, uncapped entitlement (spec §6).
+        if self.ledger.owner(caller).map(|o| o.spendable() > 0.0).unwrap_or(false) {
+            return Admit::Legacy;
+        }
+        Admit::Wait
     }
 
     async fn wait_release(&self, lease: &Arc<Lease>) -> bool {
@@ -1420,7 +1936,7 @@ impl RelayCore {
                 Some(w) if !w.closing.load(Ordering::Relaxed) => w.clone(),
                 _ => return,
             };
-            self.lease_locked(session.clone(), &target, &mut core)
+            self.lease_locked(session.clone(), &target, Allocation::None, None, &mut core)
         };
         let command = { 
             let core = self.lock();
@@ -1947,5 +2463,258 @@ mod speed_tests {
         let last = (OWNER_SAMPLES + 5) as f64;
         assert_eq!(speed.prefill.front(), Some(&first));
         assert_eq!(speed.prefill.back(), Some(&last));
+    }
+}
+
+#[cfg(test)]
+mod contribution_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("sched-contrib-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    struct Fixture {
+        core: Arc<RelayCore>,
+        ledger: Arc<LedgerStore>,
+        exchange: Arc<ExchangeStore>,
+        availability: Arc<AvailabilityStore>,
+        abuse: Arc<AbuseMonitor>,
+    }
+
+    /// A RelayCore built directly (no spawned tasks) with fresh temp stores —
+    /// unit tests drive admit()/capacity() deterministically.
+    fn fixture(tag: &str) -> Fixture {
+        let ledger = Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap());
+        let exchange = Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap());
+        let availability = Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap());
+        let abuse = Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap());
+        let usage = Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
+        let core = Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage,
+            ledger: ledger.clone(),
+            exchange: exchange.clone(),
+            availability: availability.clone(),
+            abuse: abuse.clone(),
+            allocation_split: ALLOCATION_SPLIT_DEFAULT,
+            changed: Notify::new(),
+        });
+        Fixture { core, ledger, exchange, availability, abuse }
+    }
+
+    fn add_worker(f: &Fixture, owner: &str, name: &str, slots: u32) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let w = WorkerState::new(
+            name.to_string(), owner.to_string(), slots,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx);
+        f.core.attach(w).unwrap();
+    }
+
+    fn session(caller: &str) -> Arc<Session> {
+        let (session, _rx) = Session::new(
+            Some(caller.to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat);
+        session
+    }
+
+    fn load(avail: usize, credit: usize) -> CallerLoad {
+        CallerLoad { active: avail + credit, avail, credit }
+    }
+
+    /// Spec test #1: a sole contributing requester can use ALL compatible spare
+    /// capacity, even with a negative exchange balance. Negative balance is
+    /// not a debt — it must not restrict spare-capacity use.
+    #[test]
+    fn admit_solo_requester_gets_all_even_with_negative_balance() {
+        let f = fixture("solo");
+        add_worker(&f, "bob", "w1", 1);
+        add_worker(&f, "bob", "w2", 1);
+        // alice has consumed 1000 credit-units and supplied nothing: balance < 0.
+        f.exchange.record_exchange("bob", "alice", 1000.0, "e1");
+        assert!(f.exchange.balance("alice") < 0.0, "alice is in the red");
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        let s = session("alice");
+        // Sole requester: admitted via the availability share at any load.
+        for used in 0..4usize {
+            core.caller_load.get_mut("alice").unwrap().active = used;
+            core.caller_load.get_mut("alice").unwrap().avail = used;
+            let d = f.core.admit("alice", &s, &core);
+            assert!(matches!(d, Admit::Avail),
+                "solo requester with negative balance must be admitted (used={used})");
+        }
+    }
+
+    /// Spec test #5: equal availability scores produce equal basic shares.
+    #[test]
+    fn admit_equal_availability_scores_get_equal_share() {
+        let f = fixture("equal");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 4
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(0, 0));
+        core.caller_load.insert("bob".to_string(), load(0, 0));
+        f.core.waiting.store(1, Ordering::Relaxed); // contention
+        let sa = session("alice");
+        // Equal scores, no credit users => availability pool borrows all 4;
+        // weight 0.5 => cap 2 for each.
+        core.caller_load.get_mut("alice").unwrap().avail = 1;
+        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Avail));
+        core.caller_load.get_mut("alice").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Wait),
+            "at cap: no credit and no legacy entitlement => wait");
+        // bob (equal score) has the same cap.
+        let sb = session("bob");
+        core.caller_load.get_mut("bob").unwrap().avail = 1;
+        assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Avail));
+        core.caller_load.get_mut("bob").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Wait));
+    }
+
+    /// Spec test #6: negative balances do not reduce basic service shares.
+    #[test]
+    fn admit_negative_balance_does_not_reduce_share() {
+        let f = fixture("negative");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        // alice is deeply negative; bob is zero.
+        f.exchange.record_exchange("bob", "alice", 50_000.0, "debt1");
+        assert!(f.exchange.balance("alice") < -49_000.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        let sa = session("alice");
+        let sb = session("bob");
+        // Both have identical caps (2): alice's negative balance did not shrink hers.
+        core.caller_load.get_mut("alice").unwrap().avail = 1;
+        core.caller_load.get_mut("bob").unwrap().avail = 1;
+        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Avail));
+        assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Avail));
+        core.caller_load.get_mut("alice").unwrap().avail = 2;
+        core.caller_load.get_mut("bob").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Wait));
+        assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Wait));
+    }
+
+    /// Spec test #7: positive balances enable additional service within the
+    /// configured allocation (credit share, with a reservation held).
+    #[test]
+    fn admit_positive_balance_enables_credit_share() {
+        let f = fixture("credit");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        // alice earns 5000 credit-units (supplied work to bob).
+        f.exchange.record_exchange("alice", "bob", 5000.0, "earn1");
+        assert!(f.exchange.balance("alice") > 4999.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(2, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        let s = session("alice"); // max_tokens 100
+        let d = f.core.admit("alice", &s, &core);
+        match d {
+            Admit::Credit(rid) => {
+                assert!(f.exchange.outstanding_reserved("alice") >= 100.0,
+                    "reservation must be held before credit work starts");
+                drop(core);
+                f.exchange.release(&rid);
+                assert_eq!(f.exchange.outstanding_reserved("alice"), 0.0);
+            }
+            other => panic!("expected Admit::Credit, got {other:?}"),
+        }
+    }
+
+    /// Spec test #9: unused allocations are borrowed immediately (an unused
+    /// credit pool lifts the availability share; no capacity sits idle).
+    #[test]
+    fn admit_unused_credit_pool_is_borrowed_by_availability() {
+        let f = fixture("borrow");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 4
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(0, 0));
+        core.caller_load.insert("bob".to_string(), load(0, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        // No credit users => availability pool borrows the whole 4 -> cap 2
+        // each; without borrowing it would be 1 each (avail_pool = 4*0.5 = 2).
+        core.caller_load.get_mut("alice").unwrap().avail = 1;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Avail),
+            "credit pool unused => borrowed, so 1 slot is still under the 2-slot cap");
+    }
+
+    /// Spec test #10: additional connections do not increase a member's share.
+    #[test]
+    fn admit_additional_connections_do_not_increase_share() {
+        let f = fixture("conns");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        let mut core = f.core.lock();
+        // alice opens three connections (three active leases); bob one.
+        core.caller_load.insert("alice".to_string(), load(3, 0));
+        core.caller_load.insert("bob".to_string(), load(0, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        // alice's cap is still 2 regardless of connection count => she is over it.
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait),
+            "extra connections must not raise entitlement");
+        // bob (one identity, zero connections yet) still gets his share.
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail));
+    }
+
+    /// Spec test #15 (decision level): a new requester gets served under
+    /// contention — admitted via the availability share at the next request
+    /// boundary, with no ahead-of-history catch-up penalty.
+    #[test]
+    fn admit_new_requester_is_served_under_contention() {
+        let f = fixture("newcomer");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        // carol is new (not in caller_load, no availability score yet).
+        let d = f.core.admit("carol", &session("carol"), &core);
+        assert!(matches!(d, Admit::Avail), "newcomer is admitted (basic share floor >= 1)");
+    }
+
+    /// Dashboard contract: capacity() reports live workers/slots/tok/s.
+    #[test]
+    fn capacity_reflects_workers_slots_and_benchmarks() {
+        let f = fixture("capacity");
+        add_worker(&f, "alice", "w1", 2);
+        add_worker(&f, "bob", "w2", 1);
+        {
+            let core = f.core.lock();
+            for w in core.workers.values() {
+                w.record(JobKind::Benchmark, 40.0);
+            }
+        }
+        let cap = f.core.capacity();
+        assert_eq!(cap.workers_online, 2);
+        assert_eq!(cap.workers_available, 2);
+        assert_eq!(cap.total_slots, 3);
+        assert_eq!(cap.available_slots, 3);
+        assert!((cap.total_tok_s - 80.0).abs() < 1e-9, "total={}", cap.total_tok_s);
+        assert!((cap.available_tok_s - 120.0).abs() < 1e-9,
+            "available={} (40*2 + 40*1)", cap.available_tok_s);
     }
 }
