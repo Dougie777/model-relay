@@ -601,6 +601,21 @@ byId('login').addEventListener('submit', async event => {
   }
 });
 
+// Password visibility toggle (eye icon): one delegated handler for every
+// .pw-toggle button; flips its input between password/text and keeps the
+// ARIA state in sync. Works on the signin card (relay.js page) — the reset
+// page carries its own copy of this handler since it doesn't load relay.js.
+document.addEventListener('click', event => {
+  const button = event.target.closest('.pw-toggle');
+  if (!button) return;
+  const input = button.parentElement.querySelector('input');
+  if (!input) return;
+  const reveal = input.type === 'password';
+  input.type = reveal ? 'text' : 'password';
+  button.setAttribute('aria-pressed', String(reveal));
+  button.setAttribute('aria-label', reveal ? 'Hide password' : 'Show password');
+});
+
 // Resend verification: re-uses the email typed on the login form.
 byId('resend-verify')?.addEventListener('click', async event => {
   const button = event.target;

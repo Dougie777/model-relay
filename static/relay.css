@@ -58,6 +58,15 @@ form,label{display:grid;gap:7px}
 label{color:#394740;font-size:13px;font-weight:600}
 .form-row{display:grid;grid-template-columns:minmax(95px,1fr) minmax(0,2fr);gap:10px;margin-bottom:6px}
 input,textarea,select{display:block;width:100%;min-width:0;border:1px solid #cfd9d1;border-radius:8px;background:#fff;padding:9px 10px;color:var(--ink);font-weight:400}
+/* Password visibility toggle (eye icon) — Dec 18 */
+.pw-wrap{position:relative}
+.pw-wrap>input{padding-right:44px}
+.pw-toggle{position:absolute;right:5px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;padding:0;border:0;border-radius:7px;background:none;color:#5c6b63;cursor:pointer}
+.pw-toggle:hover{background:#eef2ec;color:var(--ink)}
+.pw-toggle svg{width:18px;height:18px;display:block}
+.pw-toggle .pw-icon-off{display:none}
+.pw-toggle[aria-pressed="true"] .pw-icon-on{display:none}
+.pw-toggle[aria-pressed="true"] .pw-icon-off{display:block}
 textarea{resize:vertical}
 .actions{display:flex;gap:9px;margin-top:5px}
 .primary,.secondary{padding:8px 12px;border-radius:8px;font-weight:630;border:1px solid transparent}
@@ -73,7 +82,7 @@ textarea{resize:vertical}
 .signin{min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse at 50% 30%,#e1f0e5,var(--bg) 65%)}
 .signin-card{width:min(100%,408px);padding:32px;background:white;border:1px solid var(--line);border-radius:20px;box-shadow:0 20px 70px #21433013}
 .signin-card h1{margin:13px 0 27px}
-.signin-card button{margin-top:6px}
+#login-submit{margin-top:6px}
 .feedback{color:var(--rust);font-size:13px}
 .hint{color:var(--muted,#8a8f98);font-size:12px;font-weight:400}
 .signin-docs{margin-top:18px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 10px}
