@@ -138,9 +138,10 @@ impl OwnerCredits {
 struct DayBucket {
     /// Total completion tokens served network-wide that day.
     tokens: u64,
-    /// Total generation seconds network-wide that day (RAW speeds).
+    /// Total backend job seconds network-wide that day (FULL work time:
+    /// prefill + cache + inference; RAW, unclamped speeds).
     seconds: f64,
-    /// Generation seconds those tokens would have taken at EFFECTIVE speed:
+    /// Full-work seconds those tokens would have taken at EFFECTIVE speed:
     /// sum of tokens / s_eff per job, where s_eff = clamp(job speed, floor,
     /// 3x pre-job bar). The bar aggregates THIS, so numerator and denominator
     /// use the same kind of speed (Doug, Dec 19). 0.0 on records written
@@ -302,7 +303,7 @@ impl LedgerStore {
 
     /// Current bar: token-weighted mean of daily EFFECTIVE network speeds
     /// over the trailing window (each day contributes raw tokens over the
-    /// day's effective generation seconds; legacy days without effective
+    /// day's effective full-work seconds; legacy days without effective
     /// data fall back to raw seconds). Day 1 = that day's average;
     /// day N = mean of last min(N, 30) days.
     /// Returns None when no jobs have been recorded yet.
@@ -339,46 +340,43 @@ impl LedgerStore {
         Some(tokens as f64 / seconds)
     }
 
-    /// Record one completed chat job. `speed` is the job's tok/s; the credit
-    /// multiplier is derived from the current bar (floor + cap applied).
-    /// `ttft` is time-to-first-token in seconds (None for non-streaming or old workers).
+    /// Record one completed chat job. `speed` is the job's FULL query work
+    /// speed (tokens / backend seconds = prefill + cache + inference, per
+    /// Doug's decision Dec 19); the credit multiplier is derived from the
+    /// current bar (floor + cap applied). `ttft` is time-to-first-token in
+    /// seconds (None for non-streaming or old workers); kept in the signature
+    /// for call-site compatibility but no longer used in the bar math.
     /// Returns the credits earned (for tests/logging).
     pub fn record_job(&self, owner: &str, tokens: u64, seconds: f64, speed: f64, ttft: Option<f64>) -> f64 {
         if tokens == 0 || !speed.is_finite() || speed <= 0.0 {
             return 0.0;
         }
+        let _ = ttft;
         let entry_key = owner.to_string();
         let mut inner = self.lock();
-        // Generation-only throughput (Doug, Dec 19): subtract time-to-first-token
-        // so speed measures actual token generation, not wall-clock elapsed. The
-        // passed-in `seconds` includes prefill/TTFT and network overhead, which
-        // depressed the bar to ~45 tok/s. `gen_speed` now drives BOTH the credit
-        // speed (s_eff) and the bar denominator (eff_seconds) — and the owner's
-        // avg_speed display — so numerator and denominator are apples-to-apples.
-        // Falls back to wall-clock speed when TTFT is unavailable (non-streaming
-        // jobs, old workers), so pre-TTFT ledgers behave exactly as before.
-        let gen_seconds = ttft.map(|t| (seconds - t).max(0.0)).unwrap_or(seconds);
-        let gen_speed = if gen_seconds > 0.0 && gen_seconds.is_finite() {
-            tokens as f64 / gen_seconds
-        } else {
-            speed
-        };
+        // Full query work time (Doug, Dec 19): the bar, the credit speed and
+        // the owner avg_speed display all use the worker's FULL job time —
+        // prefill + cache + inference — via the passed-in `seconds` and
+        // speed = tokens/seconds. Relay-side allocation/connect transit is
+        // NOT in the worker clock and is measured separately. This supersedes
+        // the earlier generation-only approach (seconds − TTFT): Doug wants
+        // the honest full-cost metric, defensible for a future crypto release.
         // Score against the bar BEFORE this job's tokens land in today's
         // bucket: a job must not move the bar it is credited against
         // (otherwise the first job of a new day sets its own multiplier).
-        let bar = Self::bar_from(&inner.data).unwrap_or(gen_speed);
+        let bar = Self::bar_from(&inner.data).unwrap_or(speed);
         let cap = bar * SPEED_CAP_MULT;
-        let s_eff = gen_speed.clamp(MIN_CREDIT_TPS, cap.max(MIN_CREDIT_TPS));
+        let s_eff = speed.clamp(MIN_CREDIT_TPS, cap.max(MIN_CREDIT_TPS));
         let credits = tokens as f64 * (s_eff / bar);
 
         let day = day_key(now());
         let bucket = inner.data.days.entry(day.clone()).or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
-        bucket.seconds += gen_seconds;
+        bucket.seconds += seconds;
         // Apples-to-apples bar: this job counts toward the network bar at its
-        // EFFECTIVE generation speed s_eff — the same clamped value its credits
-        // are paid on — not its raw wall-clock speed. s_eff was scored against
-        // the bar BEFORE this job landed (see above), so a job's bar contribution
+        // EFFECTIVE full-work speed s_eff — the same clamped value its credits
+        // are paid on — not its raw speed. s_eff was scored against the bar
+        // BEFORE this job landed (see above), so a job's bar contribution
         // never references itself: the 3x-bar cap is relative to the pre-job bar.
         bucket.eff_seconds += tokens as f64 / s_eff;
 
@@ -394,9 +392,9 @@ impl LedgerStore {
             entry.locked += owner_lock;
             entry.jobs = entry.jobs.saturating_add(1);
             entry.completion_tokens = entry.completion_tokens.saturating_add(tokens);
-            // Owner avg_speed display is rebased onto generation speed too, so
-            // it stays apples-to-apples with the generation-based network bar.
-            entry.speed_weighted += gen_speed * tokens as f64;
+            // Owner avg_speed display uses full-work speed too, so it stays
+            // apples-to-apples with the full-work-time network bar.
+            entry.speed_weighted += speed * tokens as f64;
             entry.last_job_at = stamp;
             // Contribution clock (surplus freshness).
             entry.last_contribution_at = stamp;
@@ -868,31 +866,39 @@ mod tests {
     }
 
     #[test]
-    fn bar_uses_generation_time_not_wall_clock() {
-        // Doug's denominator fix (Dec 19): the bar must divide tokens by
-        // GENERATION time (seconds minus time-to-first-token), not wall-clock
-        // elapsed. A streaming job whose prefill ate a big chunk of its wall
-        // time must still score at its true generation throughput.
-        let store = temp_store("gentime");
-        // Streaming job: 1000 tokens, 20s wall-clock, first token at 5s.
-        // Wall speed = 50 tok/s; generation speed = 1000 / 15 = 66.7 tok/s.
+    fn bar_uses_full_work_time_ignoring_ttft() {
+        // Doug's full-work-time decision (Dec 19): the bar divides tokens by
+        // the worker's FULL backend job time (prefill + cache + inference).
+        // TTFT is NOT subtracted — this supersedes the earlier generation-only
+        // approach, which Doug rejected in favor of the honest full-cost
+        // metric (relay transit is measured separately, not priced here).
+        let store = temp_store("fullwork");
+        // Streaming job: 1000 tokens, 20s of backend work, first token at 5s.
+        // Full-work speed = 1000 / 20 = 50 tok/s (ttft ignored entirely).
         store.record_job("alice", 1000, 20.0, 50.0, Some(5.0));
         let bar = store.bar().unwrap();
-        // First job seeds the bar at its own generation speed: 1000 / 15.
-        assert!((bar - 1000.0 / 15.0).abs() < 0.5, "bar={bar}");
-        // The bar must clearly exceed the wall-clock speed (50), proving TTFT
-        // was subtracted. The inert pre-fix code left this pinned at 50.
-        assert!(bar > 55.0, "bar must reflect generation time, got {bar}");
+        // First job seeds the bar at its own full-work speed: 1000 / 20.
+        assert!((bar - 1000.0 / 20.0).abs() < 0.5, "bar={bar}");
+        // The bar must NOT exceed the full-work speed (50): if TTFT were
+        // still subtracted it would sit at 1000 / 15 ≈ 66.7.
+        assert!(bar < 55.0, "bar must use full work time, got {bar}");
     }
 
     #[test]
-    fn ttft_none_falls_back_to_wall_clock_speed() {
-        // Non-streaming jobs (no TTFT) must behave exactly as before: the bar
-        // is tokens / wall-clock seconds, unchanged by the generation fix.
-        let store = temp_store("gentime-fallback");
-        store.record_job("alice", 1000, 20.0, 50.0, None);
-        let bar = store.bar().unwrap();
-        assert!((bar - 50.0).abs() < 0.01, "bar={bar}");
+    fn ttft_does_not_affect_the_bar() {
+        // TTFT is now irrelevant to the bar: the same job recorded with no
+        // TTFT sample, a small TTFT, and a large TTFT must all seed the
+        // identical bar (tokens / full-work seconds).
+        let a = temp_store("ttft-none");
+        let b = temp_store("ttft-some");
+        let c = temp_store("ttft-big");
+        a.record_job("alice", 1000, 20.0, 50.0, None);
+        b.record_job("alice", 1000, 20.0, 50.0, Some(5.0));
+        c.record_job("alice", 1000, 20.0, 50.0, Some(15.0));
+        for (name, store) in [("none", &a), ("5s", &b), ("15s", &c)] {
+            let bar = store.bar().unwrap();
+            assert!((bar - 50.0).abs() < 0.01, "ttft={name} bar={bar}");
+        }
     }
 
     #[test]
