@@ -798,10 +798,13 @@ async fn prefill_and_effective_speeds_reported_per_worker() {
     assert!((raw - 10.0).abs() < 0.01, "raw_avg={raw}");
     let prefill = worker["prefill_avg"].as_f64().unwrap();
     assert!((prefill - 20.0).abs() < 0.01, "prefill_avg={prefill}");
-    // Ledger bar after this one job: 10 tok / 1.0 s = 10 tok/s. Raw 10 clamped
-    // to [10, 30] stays 10 => effective equals raw here.
+    // Ledger bar after this one job is GENERATION-based (Doug, Dec 19): the
+    // job produced 10 tokens over 0.75s of generation time (1.0s wall minus
+    // 0.25s TTFT), so the bar = 10 / 0.75 = 13.33 tok/s — not the 10 tok/s
+    // wall-clock figure. Raw 10 clamped to [10, bar*3=40] stays 10, so
+    // effective still equals raw here.
     let bar = worker["bar"].as_f64().unwrap();
-    assert!((bar - 10.0).abs() < 0.01, "bar={bar}");
+    assert!((bar - 10.0 / 0.75).abs() < 0.01, "bar={bar}");
     let effective = worker["effective_avg"].as_f64().unwrap();
     assert!((effective - 10.0).abs() < 0.01, "effective_avg={effective}");
     let _ = std::fs::remove_file(&server.path);
