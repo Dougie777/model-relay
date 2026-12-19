@@ -199,8 +199,22 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                 };
                 let cached_report: Option<u64> = content.strip_prefix("cache:")
                     .and_then(|rest| rest.parse().ok());
-                let ttft_report: Option<f64> = content.strip_prefix("ttft:")
+                // "slow:MS" => hold the job MS milliseconds before answering
+                // and report that real elapsed time as the backend job
+                // seconds (ttft = a third of it). Exercises the relay-side
+                // lifecycle reconciliation with a realistic A >= B split.
+                let slow_ms: Option<u64> = content.strip_prefix("slow:")
                     .and_then(|rest| rest.parse().ok());
+                if let Some(ms) = slow_ms {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                let seconds_report = match slow_ms {
+                    Some(ms) => ms as f64 / 1000.0,
+                    None => 1.0,
+                };
+                let ttft_report: Option<f64> = content.strip_prefix("ttft:")
+                    .and_then(|rest| rest.parse().ok())
+                    .or_else(|| slow_ms.map(|ms| ms as f64 / 3000.0));
                 let completion = serde_json::json!({
                     "id": format!("chatcmpl-{id}"),
                     "model": body.get("model").cloned().unwrap_or(serde_json::Value::Null),
@@ -213,7 +227,7 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                     WorkerFrame::Headers { id: id.clone(), status: 200,
                         content_type: "application/json".to_string() },
                     WorkerFrame::Chunk { id: id.clone(), data: STANDARD.encode(payload.as_bytes()) },
-                    WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: 1.0,
+                    WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: seconds_report,
                                          prompt_tokens: Some(5), cached_tokens: cached_report,
                                          ttft_secs: ttft_report },
                     WorkerFrame::End { id: id.clone() },
@@ -808,6 +822,143 @@ async fn prefill_and_effective_speeds_reported_per_worker() {
     assert!((bar - 10.0).abs() < 0.01, "bar={bar}");
     let effective = worker["effective_avg"].as_f64().unwrap();
     assert!((effective - 10.0).abs() < 0.01, "effective_avg={effective}");
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn owner_time_allocation_reported_per_owner_and_per_worker() {
+    let server = start_server("timealloc",
+        &[("alice", "alice-password-123"), ("bob", "bob-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    // Alice's worker reports 0.25s time-to-first-token per job (5 prompt
+    // tokens, 10 completion tokens, 1.0s wall clock => 25% prefill / 75%
+    // generation).
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["timealloc-model".to_string()], HashMap::new(), "ttft:0.25".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+    // Bob's worker connects too, so scoping can be asserted.
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _bob_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        bob_key.clone(), "bob".to_string(), "bob-gpu".to_string(),
+        vec!["timealloc-model".to_string()], HashMap::new(), "ttft:0.5".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({"model": "timealloc-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+
+    // Alice's scoped dashboard carries her time allocation: one measured job,
+    // 0.25s prefill + 0.75s generation.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let alloc = &status["time_allocation"];
+    assert_eq!(alloc["jobs"], 1);
+    assert!((alloc["prefill_secs"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((alloc["generation_secs"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    assert!((alloc["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((alloc["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    // 5 prompt tokens / 0.25s prefill; 10 completion tokens / 0.75s generation.
+    assert!((alloc["prefill_tok_s"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!((alloc["generation_tok_s"].as_f64().unwrap() - 10.0 / 0.75).abs() < 1e-6);
+    // Scoping: bob's worker is NOT in alice's breakdown.
+    let rows = alloc["workers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "alice-gpu");
+    // Per-worker timing is on the worker entry too (admin/owner worker list).
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("alice's worker listed");
+    assert!((worker["timing"]["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((worker["timing"]["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+
+    // Bob's view has his own worker but zero measured jobs: nulls, not NaN,
+    // and no alice data leaking in.
+    let bob_cookie = owner_cookie(server.port, "bob", "bob-password-1").await;
+    let bob_status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(bob_status["time_allocation"]["jobs"], 0);
+    assert!(bob_status["time_allocation"]["prefill_pct"].is_null());
+    assert!(bob_status["time_allocation"]["generation_pct"].is_null());
+    let bob_rows = bob_status["time_allocation"]["workers"].as_array().unwrap();
+    assert_eq!(bob_rows.len(), 1);
+    assert_eq!(bob_rows[0]["name"], "bob-gpu");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn lifecycle_reconciliation_reports_work_vs_overhead() {
+    let server = start_server("lifecycle", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    // The worker holds each job 150ms and reports that real elapsed time as
+    // the backend job seconds (ttft = 50ms of it). The relay-side full
+    // request time must therefore contain the backend job plus the relay's
+    // own allocation/connection/transfer overhead — measured, not guessed.
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["lifecycle-model".to_string()], HashMap::new(), "slow:150".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({"model": "lifecycle-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+    let body: Value = turn.json().await.unwrap();
+    assert!(body.get("choices").is_some(), "response delivered end-to-end");
+
+    // The reconciliation lands when the lease completes cleanly, which races
+    // the client observing the response end: poll briefly for it.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
+    let mut status: Value = Value::Null;
+    for _ in 0..50 {
+        status = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+            .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        if status["time_allocation"]["relay_jobs"].as_u64().unwrap_or(0) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let alloc = &status["time_allocation"];
+    assert_eq!(alloc["relay_jobs"], 1, "the completed job reconciled");
+    let backend = alloc["backend_secs"].as_f64().unwrap();
+    let relay = alloc["relay_secs"].as_f64().unwrap();
+    let overhead = alloc["overhead_secs"].as_f64().unwrap();
+    assert!((backend - 0.15).abs() < 1e-6, "backend_secs={backend}");
+    assert!(relay >= backend, "the full request time must contain the backend job");
+    assert!((overhead - (relay - backend)).abs() < 1e-9, "overhead = relay - backend");
+    assert!(overhead > 0.0, "relay-side overhead between request and worker is real");
+    // The breakdown adds up: work + overhead = 100% of request time.
+    let work_pct = alloc["work_pct"].as_f64().unwrap();
+    let overhead_pct = alloc["overhead_pct"].as_f64().unwrap();
+    assert!((work_pct + overhead_pct - 1.0).abs() < 1e-9);
+    assert!(work_pct > 0.0 && overhead_pct > 0.0);
+    // Averages per reconciled request.
+    assert!((alloc["avg_overhead_secs"].as_f64().unwrap() - overhead).abs() < 1e-9);
+    assert!((alloc["avg_relay_secs"].as_f64().unwrap() - relay).abs() < 1e-9);
+    // The per-worker block carries the same reconciliation.
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("worker listed");
+    assert_eq!(worker["timing"]["relay_jobs"], 1);
+    assert!((worker["timing"]["overhead_secs"].as_f64().unwrap() - overhead).abs() < 1e-9);
+
     let _ = std::fs::remove_file(&server.path);
 }
 
