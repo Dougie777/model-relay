@@ -355,18 +355,19 @@ spendable grants, not reserve-locked.
 | `RELAY_MAX_SURPLUS_TPS` | 50 | per-owner token rate on surplus (v2 enforcement) |
 | `RELAY_MAX_SURPLUS_DAILY` | 50000 | per-owner daily surplus cap |
 
-## Contribution & credit system (Dec 18 2026)
+## Contribution & credit system (Dec 18 2026; corrected Dec 19 2026)
 
-The network tracks two independent kinds of contribution, both measured over
-a configurable rolling window (default 7 days):
+The network tracks two separate things for every member:
 
-| Measurement | What it represents | What it provides |
+| Concept | What it represents | What it provides |
 |---|---|---|
-| **Availability score** | Verified compute capacity offered over time (effective throughput × eligible time) | A basic share during competition |
-| **Exchange balance** | Actual work supplied minus actual work consumed | Additional access during competition when positive |
+| **Earned Credits** (exchange balance) | Actual work supplied minus actual work consumed, in a **permanent** ledger | An owned, spendable balance that **never expires**; counts toward the access gate |
+| **Capacity Allowance** (availability score) | Verified compute capacity offered over time (effective throughput × eligible time) over a rolling 7-day window | **Permission** to use compute capacity, proportional to contribution potential — not currency: not transferable, not withdrawable |
 
-Availability is NEVER converted into spendable credits. All of a member's
-nodes, requests, and connections are aggregated — opening additional
+Earned Credits are owned and spendable; Capacity Allowance is permission, not
+money. The two are never mixed: the allowance measure is NEVER converted into
+spendable credits, and earned credits do not buy extra allowance. All of a
+member's nodes, requests, and connections are aggregated — opening additional
 connections never raises entitlement.
 
 ### Exchange accounting
@@ -380,32 +381,40 @@ When one member's node performs verified work for another:
 - Self-service work (your node serving your own requests) earns nothing.
 - Each completed request is recorded exactly once (dedupe by lease id).
 
-Both sides of every exchange expire when they leave the rolling window:
-**earned credits do not roll over permanently.** Only the availability score
-rolls (recomputed continuously from verified uptime and throughput; new
-members earn immediately, no 7-day wait).
+Earned credits are **permanent**: both the supplied (+) and consumed (−)
+sides accumulate in a permanent ledger and **never expire**. A balance is the
+running total of supplies minus consumptions. The audit history of individual
+exchanges is capped for storage, but pruning old audit entries never changes
+a balance. Only the availability score rolls (recomputed continuously from
+verified uptime and throughput; new members earn immediately, no 7-day wait).
 
 Negative balances are allowed and are NOT a cash debt: they neither block
-use of spare capacity nor reduce the basic availability share. They only mean
-"no earned balance to spend for additional priority right now." Supplying
-work again increases the balance.
+use of spare capacity nor reduce the capacity-allowance share. They only mean
+"you have consumed more than you supplied so far." Supplying work again
+increases the balance.
 
 ### Scheduling
 
 - **Sole requester:** can use all otherwise-unused capacity, even with a
   negative balance.
-- **Contention** (queued demand or capacity fully consumed): capacity splits
-  into an availability pool and a credit pool (`RELAY_ALLOCATION_SPLIT`,
-  default 50/50):
-  - The availability share is weighted by availability score (equal weights
-    when no verified scores exist yet); every member keeps a floor of at
-    least one slot.
-  - The credit share is divided equally among participants with a positive
-    balance. Each credit request holds a reservation of its estimated cost,
-    settled on completion or released on failure — balances can never be
-    double-spent.
-  - An unused pool's capacity is borrowed immediately by the other pool —
-    spare capacity is never left idle.
+- **Contention** (queued demand or capacity fully consumed): capacity is
+  shared by **contribution weight**. Each active requester's entitlement is
+  its availability score (the Capacity Allowance measure) divided by the
+  total score of all *active* requesters (equal weights when no verified
+  scores exist yet). Entitlements are not hard limits: an active requester
+  can absorb unused shares other active requesters are not using, and any
+  remainder is passed on — spare capacity is never left idle. Members who
+  are not requesting hold no capacity (they reserve nothing). Extra
+  connections never raise a share; all of a member's load is aggregated per
+  member.
+  - **Credit-paid requests:** the reservation mechanism is unchanged — each
+    request holds a reservation of its estimated cost, settled on completion
+    or released on failure, so balances can never be double-spent. With the
+    fixed pool split gone, a credit draw is sourced from capacity not covered
+    by active requesters' entitlements; under steady contention the
+    entitlement shares cover capacity, so contribution weight — not balance —
+    governs sharing. Genuinely free capacity remains usable without any
+    balance (allowance is permission, not currency).
 - **Owner's own machines** are always free and exempt from all of the above;
   an owner can preemptively reclaim their own node from a borrower only when
   no other network slot can backfill.
@@ -445,10 +454,13 @@ ids. Flags surface on the admin dashboard; nothing is auto-blocked.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RELAY_AVAILABILITY_WINDOW_SECS` | 604800 | Availability-score rolling window (7 days) |
+| `RELAY_AVAILABILITY_WINDOW_SECS` | 604800 | Availability-score (Capacity Allowance) rolling window (7 days) |
 | `RELAY_DISCONNECT_GRACE_SECS` | 300 | Grace before a disconnect stops earning |
-| `RELAY_EXCHANGE_WINDOW_SECS` | 604800 | Exchange-entry rolling window, both sides (7 days) |
-| `RELAY_ALLOCATION_SPLIT` | 0.5 | Availability/credit pool split during contention |
+
+`RELAY_EXCHANGE_WINDOW_SECS` (formerly the 7-day exchange expiry) and
+`RELAY_ALLOCATION_SPLIT` (formerly the fixed 50/50 pool split) were removed by
+the Dec 19 2026 correction: earned credits are permanent and admission is
+proportional with redistribution.
 
 ## Development
 

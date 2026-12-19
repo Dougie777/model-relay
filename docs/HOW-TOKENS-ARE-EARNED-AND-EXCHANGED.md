@@ -8,14 +8,14 @@ OpenMyToken is an open network for sharing AI compute. As a member you can use:
 
 - **Your own machines, always.** A node you connect is yours to use freely. No credits, no limits, no gate.
 - **Other people's machines, when the network has room.** Any member in good standing can use spare network capacity.
-- **Other people's machines, when the network is busy.** Then access is shared out fairly, based on two rolling measurements described below.
+- **Other people's machines, when the network is busy.** Then access is shared out fairly, based on contribution as described below.
 
-Two things are measured for every member. **Both look back over a rolling 7-day window.**
+Two different things are tracked for every member:
 
-1. **Availability score** — how reliably your machines have been ready to serve lately.
-2. **Exchange balance** — the work your machines supplied to the network, minus the work the network supplied to you.
+1. **Earned credits (exchange balance)** — the work your machines supplied to the network, minus the work the network supplied to you. This is an **owned, spendable balance and it never expires**.
+2. **Capacity allowance (availability score)** — how reliably your machines have been ready to serve lately, over a rolling 7-day window. This is **permission to use computing capacity**, not money: it is not transferable and not withdrawable.
 
-They are related but never mixed: **availability never turns into spendable credits**, and exchange credits never boost your availability share.
+They are related but never mixed: **capacity allowance never turns into spendable credits**, and earned credits never boost your allowance share.
 
 ## How much can you use, and when?
 
@@ -25,11 +25,13 @@ Plenty of spare capacity and little demand: **you can use all of the unused spar
 
 ### When the network is busy
 
-If there is a queue, or every slot is filled, capacity is split into two pools, **50/50 by default**:
+If there is a queue, or every slot is filled, capacity is shared among the members who are **actively requesting it**, in proportion to their contribution:
 
-- **The availability pool** goes to members by availability score. Your share is proportional to your score; if nobody has a score yet, everyone gets an equal share. Every member keeps at least one slot.
-- **The credit pool** is divided equally among members with a positive exchange balance. Each request reserves what it is likely to spend, so two requests can never spend the same balance.
-- **Nothing sits idle.** If one pool has no users, its capacity is lent to the other.
+- **Your share follows your availability score** (verified speed × time ready, over the last 7 days). A member offering twice the contribution potential gets roughly twice the capacity of a member offering one.
+- **Your share is not a hard cap.** If another active requester cannot use all of theirs, you can use the rest. If you cannot use all of yours, the others can.
+- **If you are the only one requesting, you can use all available capacity** — even with a negative balance.
+- **Members who are not requesting hold no capacity.** They do not reserve anything.
+- **Extra connections do not raise your share.** All of a member's nodes and requests count together.
 
 Members with **legacy credits** (from the old system) hold a separate, uncapped entitlement. Those credits still work and are never converted into anything else.
 
@@ -50,7 +52,7 @@ availability score = verified speed × time ready   (over the last 7 days)
 - A short disconnect does not wipe your standing: you still count as online for **5 minutes** after your node's last active moment.
 - A new speed measurement never rewrites older stretches — each moment is scored at the speed it actually ran at.
 
-**What it earns you:** your share of the availability pool when the network is busy, and the right to draw on network capacity at all (see "Your first day" below). **What it never becomes:** spendable credits.
+**What it earns you:** your Capacity Allowance — your proportional share of capacity when the network is busy, and the right to draw on network capacity at all (see "Your first day" below). **What it never becomes:** spendable credits. It is permission, not currency: it cannot be transferred or withdrawn.
 
 ### Exchange balance — "what have you given, and what have you taken?"
 
@@ -59,7 +61,7 @@ Every completed job writes a matched pair of entries:
 - The **provider** — the member whose machine served the job — gets **+credits**.
 - The **requester** — the member who sent the request — gets **−credits**.
 
-Your balance is the sum of everything from the last 7 days: **supplied − consumed**. It can go negative. A negative balance is **not a debt**: it is never collected, it does not block your use of spare capacity, and it does not reduce your availability share. It simply means you have taken more than you gave lately.
+Your balance is the running total of everything ever recorded: **supplied − consumed**. **Earned credits never expire** — both sides of every exchange stay in your permanent ledger. It can go negative. A negative balance is **not a debt**: it is never collected, it does not block your use of spare capacity, and it does not reduce your allowance share. It simply means you have taken more than you gave so far.
 
 **Serving yourself earns nothing:** if your own machine serves your own request, no credits move.
 
@@ -117,21 +119,21 @@ To grow your exchange balance you must **supply work**: your node has to generat
 
 **Worked example:** a node sustaining 20 tokens per second supplies 72,000 tokens per hour. If it runs at bar speed, that is **72,000 credit-units per hour** — and consuming is priced the same way, so it covers a lot of your own requests too.
 
-Two catches:
+Two things to know:
 
-- **Credits do not roll over permanently.** Both sides of every exchange — the + and the − — expire when they leave the 7-day window. Your balance today is everything from the last 7 days. Use what you earn while it is fresh.
-- **Consumption counts against you.** Supply 10,000 and consume 4,000 in the window, and your balance is +6,000.
+- **Earned credits are permanent.** Both sides of every exchange — the + and the − — stay in your ledger forever; nothing expires. There is no deadline to spend what you earn.
+- **Consumption counts against you.** Supply 10,000 and consume 4,000 overall, and your balance is +6,000.
 
-What keeps rolling is your **availability**: as long as your node stays verified and ready, your score keeps accruing. But it too only looks back 7 days, so a long pause lowers it. Neither measurement is a permanent bank — the design keeps everyone working in the present.
+Your **availability** is what keeps rolling: as long as your node stays verified and ready, your score keeps accruing, but it only looks back 7 days, so a long pause lowers your Capacity Allowance. Your earned credits are a permanent bank; your allowance reflects what you are offering right now.
 
 ## Where to see your own numbers
 
-Your dashboard's **My stats → Contribution & exchange** card shows your live availability score, online status, exchange balance (with 7-day supplied/consumed breakdown), reserved amounts, and legacy spendable balance. Admins also get a network-wide capacity panel and a contribution table.
+Your dashboard's **My stats → Contribution & exchange** card shows your live availability score, online status, exchange balance (with all-time supplied/consumed totals), reserved amounts, and legacy spendable balance. Admins also get a network-wide capacity panel and a contribution table.
 
 ## FAQ / edge cases
 
 **My balance is negative. Am I in debt?**
-No. Negative just means you consumed more than you supplied in the last 7 days. Nothing is collected, spare-capacity use is not blocked, and your availability share is untouched.
+No. Negative just means you have consumed more than you supplied so far. Nothing is collected, spare-capacity use is not blocked, and your allowance share is untouched.
 
 **My node dropped offline for a minute. Did I lose my standing?**
 You still count as online for 5 minutes after your node's last active moment. Reconnect and counting resumes.
@@ -143,28 +145,28 @@ Paused time earns nothing — capacity reserved for private use does not count. 
 The owner can reclaim their own node, but only when no other slot in the network can back the running job. The rest of the network is always tried first.
 
 **How are newcomers treated when everyone is busy?**
-New requesters get equal weight in the availability pool when nobody has scores yet, and at least one slot in each pool they qualify for. Shares recompute at request boundaries; running jobs are never cancelled for a newcomer, and the worst-case wait is bounded by the 300-second per-request limit.
+New requesters get equal weight with everyone else when nobody has scores yet, and can use any share that active requesters are not using. Shares recompute at request boundaries; running jobs are never cancelled for a newcomer, and the worst-case wait is bounded by the 300-second per-request limit.
 
 **Is anyone automatically blocked for gaming the system?**
 Nothing is auto-blocked. An abuse monitor only *flags* patterns — reciprocal traffic rings between accounts, disposable accounts, replayed completion records — for human review.
 
 **Can I farm credits by having accounts exchange work with each other?**
-Self-service (your machine serving your own requests) earns nothing, and reciprocal patterns get flagged. Either way there is no permanent bank: everything expires after 7 days.
+Self-service (your machine serving your own requests) earns nothing, and reciprocal patterns get flagged. Either way, a large balance does not buy extra capacity when the network is busy — sharing is proportional to verified contribution, not to credits held.
 
 **Do old purchased or earned credits still work?**
 Yes. Legacy credits are a separate, permanent entitlement. They are still honored at the gate and in scheduling, and they are never converted into exchange credits.
 
 **Are these numbers fixed?**
-The defaults are: 7-day windows for both measurements, a 50/50 busy-network split, a 5-minute disconnect grace, and a 300-second per-request limit. Admins can tune the window lengths and the split; this page describes the defaults.
+The defaults are: a 7-day rolling availability window, permanent earned credits, a 5-minute disconnect grace, and a 300-second per-request limit. Admins can tune the availability window and the grace period; this page describes the defaults.
 
 ## Defaults at a glance
 
 | Setting | Default |
 |---|---|
 | Availability window | 7 days (rolling) |
-| Exchange window | 7 days (rolling) |
+| Earned credits | Permanent (never expire) |
 | Disconnect grace | 5 minutes |
-| Busy-network split | 50% availability / 50% credits |
+| Busy-network sharing | Proportional to contribution (availability score); unused shares redistributed |
 | Credit valuation floor | 10 tokens/second |
 | Credit valuation cap | 3× the network bar speed |
 | Speed bar window | 30 days |

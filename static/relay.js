@@ -316,8 +316,8 @@ function renderAdminContribution(contribution) {
       name,
       fmtNum(owner.availability_score, 1) ?? '—',
       fmtAmount(owner.exchange_balance),
-      fmtAmount(owner.supplied_window),
-      fmtAmount(owner.consumed_window),
+      fmtAmount(owner.supplied_total),
+      fmtAmount(owner.consumed_total),
       fmtAmount(owner.reserved),
       fmtAmount(owner.legacy_spendable),
     ]));
@@ -337,8 +337,8 @@ function renderOwnerContribution(contribution) {
   const exchange = contribution.exchange;
   setText('oc-score', fmtNum(contribution.availability_score, 1) ?? '—');
   setText('oc-balance', fmtAmount(exchange.balance));
-  setText('oc-supplied', fmtAmount(exchange.supplied_window));
-  setText('oc-consumed', fmtAmount(exchange.consumed_window));
+  setText('oc-supplied', fmtAmount(exchange.supplied_total));
+  setText('oc-consumed', fmtAmount(exchange.consumed_total));
   setText('oc-reserved', fmtAmount(exchange.reserved));
   setText('oc-legacy', fmtAmount(contribution.legacy_spendable));
   const status = byId('oc-status');

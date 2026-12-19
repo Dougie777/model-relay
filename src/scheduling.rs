@@ -47,10 +47,13 @@ pub const RECORD_TTL: f64 = 30.0 * 60.0;
 /// Cap on response bytes accumulated per lease for reply assembly.
 pub const REPLY_CAP: usize = 1024 * 1024;
 
-// --- Contribution / exchange system (spec Dec 18 2026) ---------------------
-// Availability earns a basic share; actual work earns exchange credits;
-// spare capacity stays usable without credits; earned credits give bounded
-// additional access when the network is busy. See crate::availability,
+// --- Contribution / exchange system (spec Dec 18 2026, corrected Dec 19) --
+// Earned credits are a PERMANENT owned balance (they never expire). Capacity
+// Allowance is a separate PERMISSION to use compute capacity, proportional
+// to each member's contribution potential — not currency, not transferable,
+// not withdrawable. Under contention, active requesters share capacity by
+// contribution weight, and unused shares redistribute among them; a sole
+// requester uses all compatible spare capacity. See crate::availability,
 // crate::exchange, crate::abuse.
 
 /// How often the availability ticker folds worker eligibility + verified
@@ -58,11 +61,6 @@ pub const REPLY_CAP: usize = 1024 * 1024;
 /// while it is eligible (connected, unpaused, not suspended); offline and
 /// paused time earns nothing.
 pub const AVAIL_TICK: Duration = Duration::from_secs(15);
-/// Default share of contended capacity reserved for availability-based
-/// sharing (the other half is the earned-credit share). Configurable via
-/// RELAY_ALLOCATION_SPLIT. Either allocation may use capacity the other does
-/// not need; the split never leaves usable capacity idle.
-pub const ALLOCATION_SPLIT_DEFAULT: f64 = 0.5;
 /// Credit estimate used to reserve before a credit-based request starts, when
 /// the caller did not send max_tokens. Reconciled against actual usage on
 /// completion (spec: reserve estimated credit, then reconcile).
@@ -142,9 +140,11 @@ enum Choice {
 /// held.
 #[derive(Debug)]
 enum Admit {
-    /// Availability-based basic share (negative balance never reduces it).
+    /// Capacity Allowance share (contribution-weighted, with unused-share
+    /// redistribution; negative balance never reduces it).
     Avail,
-    /// Earned-credit share with a held reservation id (double-spend safe).
+    /// Credit-paid draw on surplus capacity with a held reservation id
+    /// (double-spend safe).
     Credit(String),
     /// Legacy permanent-credit entitlement (separate system, kept).
     Legacy,
@@ -659,19 +659,19 @@ pub struct RelayCore {
     pub cooldown_minutes: AtomicU64,
     usage: Arc<UsageStore>,
     ledger: Arc<LedgerStore>,
-    /// Rolling-window exchange ledger (contribution system): matched
-    /// provider/requester entries for every actual exchange, with credit
-    /// reservations. Kept SEPARATE from the legacy permanent-credit ledger.
+    /// Permanent earned-credit exchange ledger (contribution system):
+    /// matched provider/requester entries for every actual exchange, with
+    /// credit reservations. Balances never expire. Kept SEPARATE from the
+    /// legacy permanent-credit ledger.
     pub exchange: Arc<ExchangeStore>,
     /// Rolling-window availability scores: verified throughput x eligible
-    /// time. Earns the basic share during competition; never converted to
-    /// spendable credits.
+    /// time. This IS the Capacity Allowance measure: permission to use
+    /// compute capacity, proportional to contribution potential. Never
+    /// converted to spendable credits.
     pub availability: Arc<AvailabilityStore>,
     /// Abuse-pattern monitoring (reciprocal traffic, disposable accounts,
     /// replays, self-service). Visibility only — not enforcement.
     pub abuse: Arc<AbuseMonitor>,
-    /// Availability share of the contended-capacity split (0..1, default 0.5).
-    allocation_split: f64,
     changed: Notify,
 }
 
@@ -679,11 +679,6 @@ impl RelayCore {
     pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>,
                exchange: Arc<ExchangeStore>, availability: Arc<AvailabilityStore>,
                abuse: Arc<AbuseMonitor>) -> Arc<Self> {
-        let allocation_split = std::env::var("RELAY_ALLOCATION_SPLIT")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| (0.0..=1.0).contains(v))
-            .unwrap_or(ALLOCATION_SPLIT_DEFAULT);
         let core = Arc::new(Self {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
@@ -693,7 +688,6 @@ impl RelayCore {
             exchange,
             availability,
             abuse,
-            allocation_split,
             changed: Notify::new(),
         });
         tokio::spawn(core.clone().reap_task());
@@ -900,8 +894,9 @@ impl RelayCore {
     }
 
     /// Contribution overview for the dashboard (admin view): per-owner
-    /// availability score, online status, rolling exchange balance, and the
-    /// abuse-monitor summary. Matches the frontend contract exactly.
+    /// availability score (the Capacity Allowance measure), online status,
+    /// PERMANENT earned-credit balance, and the abuse-monitor summary.
+    /// Matches the frontend contract exactly.
     pub fn contribution_overview(&self) -> serde_json::Value {
         use serde_json::json;
         // Union of owners known to any contribution system.
@@ -933,8 +928,8 @@ impl RelayCore {
                 "availability_score": self.availability.score_at(owner, now),
                 "online": self.availability.is_online_at(owner, now),
                 "exchange_balance": exchange_balance,
-                "supplied_window": self.exchange.supplied_in_window(owner),
-                "consumed_window": self.exchange.consumed_in_window(owner),
+                "supplied_total": self.exchange.supplied_total(owner),
+                "consumed_total": self.exchange.consumed_total(owner),
                 "reserved": reserved,
                 "legacy_spendable": legacy_spendable,
             }));
@@ -942,7 +937,6 @@ impl RelayCore {
         let abuse = self.abuse.summary_json();
         json!({
             "window_secs": self.availability.window_secs() as u64,
-            "allocation_split": self.allocation_split,
             "owners": owner_rows,
             "abuse": abuse,
         })
@@ -1479,17 +1473,29 @@ impl RelayCore {
         let _ = session.tx.try_send(Downstream::Failed(error));
     }
 
-    /// Allocation control. Spare capacity (no queue / not fully consumed) and
-    /// sole requesters get everything regardless of contribution or balance
-    /// (spec §1, §7). Under competition the availability share is split by
-    /// availability score and the earned-credit share equally among positive
-    /// -balance participants; either pool may use capacity the other does not
-    /// need (spec §8-§10).
+    /// Allocation control (corrected spec Dec 19 2026). Spare capacity (no
+    /// queue / not fully consumed) and sole requesters get everything
+    /// regardless of contribution or balance. Under competition, capacity is
+    /// shared by CONTRIBUTION WEIGHT: each active requester's entitlement is
+    /// its availability score (the Capacity Allowance measure: member
+    /// potential = verified effective throughput x eligible time) divided by
+    /// the total score of all ACTIVE requesters — equal weights when nobody
+    /// has a verified score yet. Entitlements are not hard limits: unused
+    /// shares redistribute among active requesters, and earlier use of
+    /// surplus capacity never reduces future entitlement (the computation is
+    /// fresh at every lease boundary). Members not requesting hold no
+    /// capacity: drop_lease removes their caller_load entry when their load
+    /// returns to zero, and the active>0 filter below keeps idle members out
+    /// of the weight denominator.
     fn admit(&self, caller: &str, session: &Session, core: &Core) -> Admit {
-        // Active requesters = callers with live load, plus this caller if they
-        // are new (about to become active). A sole requester gets everything.
-        let mut requesters: Vec<&str> = core.caller_load.keys().map(|k| k.as_str()).collect();
-        if !core.caller_load.contains_key(caller) {
+        // Active requesters = callers with live leases, plus this caller
+        // (they are becoming active right now). A sole requester gets
+        // everything.
+        let mut requesters: Vec<&str> = core.caller_load.iter()
+            .filter(|(_, load)| load.active > 0)
+            .map(|(member, _)| member.as_str())
+            .collect();
+        if !requesters.contains(&caller) {
             requesters.push(caller);
         }
         if requesters.len() <= 1 {
@@ -1505,40 +1511,52 @@ impl RelayCore {
         if !contended {
             return Admit::Avail;
         }
-        // Pools (spec §8): availability share and earned-credit share.
-        let split = self.allocation_split.clamp(0.0, 1.0);
-        let capacity = total_capacity.max(1) as f64;
-        let avail_pool = (capacity * split) as usize;
-        let credit_pool = (capacity * (1.0 - split)) as usize;
-        let avail_users = core.caller_load.values().filter(|l| l.avail > 0).count();
-        let credit_users = core.caller_load.values().filter(|l| l.credit > 0).count();
-        // Never leave usable capacity idle merely to preserve the split: an
-        // unused pool's capacity is borrowed by the other.
-        let avail_pool_eff = if credit_users == 0 { total_capacity } else { avail_pool };
-        let credit_pool_eff = if avail_users == 0 { total_capacity } else { credit_pool };
-        // Availability share weight (spec §9): score / total score of active
-        // requesters. Equal weights when nobody has a verified score yet.
+        // Contribution weights: availability score / total score of ACTIVE
+        // requesters (equal weights when nobody has a verified score yet).
+        // caller_load aggregates all of a member's connections, so extra
+        // connections never raise a share.
         let scores = self.availability.scores();
         let total_score: f64 = requesters.iter()
-            .map(|r| *scores.get(*r).unwrap_or(&0.0))
+            .map(|r| scores.get(*r).copied().unwrap_or(0.0))
             .sum();
-        let my_score = *scores.get(caller).unwrap_or(&0.0);
-        let weight = if total_score > 0.0 {
-            my_score / total_score
-        } else {
-            1.0 / requesters.len() as f64
+        let weight = |member: &str| -> f64 {
+            if total_score > 0.0 {
+                scores.get(member).copied().unwrap_or(0.0) / total_score
+            } else {
+                1.0 / requesters.len() as f64
+            }
         };
-        let avail_cap = ((avail_pool_eff as f64 * weight).round().max(1.0)) as usize;
+        let capacity = total_capacity.max(1) as f64;
+        let entitlement = |member: &str| weight(member) * capacity;
+        // Redistribution: my effective cap is my entitlement PLUS every
+        // other active requester's unused entitlement. A baseline share is a
+        // floor for sharing, not a hard limit; unused shares are never left
+        // idle, and past surplus use never erodes future entitlement.
+        let mut effective = entitlement(caller);
+        for member in requesters.iter().filter(|m| **m != caller) {
+            let load = core.caller_load.get(*member).copied().unwrap_or_default();
+            effective += (entitlement(member) - load.avail as f64).max(0.0);
+        }
         let load = core.caller_load.get(caller).copied().unwrap_or_default();
-        if load.avail < avail_cap {
+        if (load.avail as f64) < effective {
             return Admit::Avail;
         }
-        // Earned-credit share (spec §10): equal split among participants with a
-        // positive, unreserved balance; reserve the estimate before starting so
-        // concurrent requests cannot spend the same balance.
-        let participants = credit_users.max(1);
-        let credit_cap = ((credit_pool_eff as f64 / participants as f64).round().max(1.0)) as usize;
-        if load.credit < credit_cap {
+        // Credit-paid path (mechanism unchanged: spendable check, reserve,
+        // settle-on-stats, release-on-drop). With the fixed pool split gone,
+        // credit-paid work draws from capacity NOT covered by active
+        // requesters' entitlements (the surplus), still bounded by the
+        // caller's spendable balance and the held reservation. Interpretation
+        // note: entitlements are proportional shares of the SAME total
+        // capacity, so they tile it — under steady contention this surplus is
+        // empty and earned credits no longer buy busy-network slots beyond
+        // contribution-weighted allowance (the correction: contribution
+        // weights, not balances, govern sharing). The path remains for
+        // capacity entitlements do not cover, and the allowance path above
+        // stays open to everyone: allowance is permission, not currency, so
+        // genuinely free capacity is usable without any balance.
+        let covered: f64 = requesters.iter().map(|m| entitlement(m)).sum();
+        let surplus = (capacity - covered).max(0.0);
+        if (load.credit as f64) < surplus {
             let est = estimate_request_credits(session);
             if self.exchange.spendable(caller) >= est {
                 if let Ok(res) = self.exchange.reserve(caller, est) {
@@ -2510,7 +2528,6 @@ mod contribution_tests {
             exchange: exchange.clone(),
             availability: availability.clone(),
             abuse,
-            allocation_split: ALLOCATION_SPLIT_DEFAULT,
             changed: Notify::new(),
         });
         Fixture { core, exchange, availability }
@@ -2568,23 +2585,22 @@ mod contribution_tests {
         f.availability.begin("alice", "a1", 100.0, now - 100.0);
         f.availability.begin("bob", "b1", 100.0, now - 100.0);
         let mut core = f.core.lock();
-        core.caller_load.insert("alice".to_string(), load(0, 0));
-        core.caller_load.insert("bob".to_string(), load(0, 0));
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
         f.core.waiting.store(1, Ordering::Relaxed); // contention
         let sa = session("alice");
-        // Equal scores, no credit users => availability pool borrows all 4;
-        // weight 0.5 => cap 2 for each.
+        // Equal scores, both active => equal entitlement (2 of 4 each). At
+        // their own entitlement neither leaves a surplus: both wait.
+        core.caller_load.get_mut("alice").unwrap().avail = 2;
+        core.caller_load.get_mut("bob").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Wait),
+            "at entitlement: no surplus and no legacy entitlement => wait");
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Wait));
+        // One below entitlement => admitted.
         core.caller_load.get_mut("alice").unwrap().avail = 1;
         assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Avail));
-        core.caller_load.get_mut("alice").unwrap().avail = 2;
-        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Wait),
-            "at cap: no credit and no legacy entitlement => wait");
-        // bob (equal score) has the same cap.
-        let sb = session("bob");
         core.caller_load.get_mut("bob").unwrap().avail = 1;
-        assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Avail));
-        core.caller_load.get_mut("bob").unwrap().avail = 2;
-        assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Wait));
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail));
     }
 
     /// Spec test #6: negative balances do not reduce basic service shares.
@@ -2616,10 +2632,13 @@ mod contribution_tests {
         assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Wait));
     }
 
-    /// Spec test #7: positive balances enable additional service within the
-    /// configured allocation (credit share, with a reservation held).
+    /// Correction (Dec 19 2026): earned-credit balances do NOT buy scheduling
+    /// slots under contention. Contribution weight governs allowance; a member
+    /// with a large balance who is over their effective cap still waits.
+    /// (The reservation mechanism itself — spendable check, reserve, settle,
+    /// release — is unchanged and remains wired into the credit path.)
     #[test]
-    fn admit_positive_balance_enables_credit_share() {
+    fn admit_balance_does_not_buy_slots_under_contention() {
         let f = fixture("credit");
         for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
         let now = epoch();
@@ -2629,41 +2648,69 @@ mod contribution_tests {
         f.exchange.record_exchange("alice", "bob", 5000.0, "earn1");
         assert!(f.exchange.balance("alice") > 4999.0);
         let mut core = f.core.lock();
+        // Both active at their equal entitlement (2 of 4 each): no surplus.
         core.caller_load.insert("alice".to_string(), load(2, 0));
-        core.caller_load.insert("bob".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(2, 0));
         f.core.waiting.store(1, Ordering::Relaxed);
-        let s = session("alice"); // max_tokens 100
-        let d = f.core.admit("alice", &s, &core);
-        match d {
-            Admit::Credit(rid) => {
-                assert!(f.exchange.outstanding_reserved("alice") >= 100.0,
-                    "reservation must be held before credit work starts");
-                drop(core);
-                f.exchange.release(&rid);
-                assert_eq!(f.exchange.outstanding_reserved("alice"), 0.0);
-            }
-            other => panic!("expected Admit::Credit, got {other:?}"),
-        }
+        let d = f.core.admit("alice", &session("alice"), &core);
+        assert!(matches!(d, Admit::Wait),
+            "a positive balance must not buy slots beyond contribution-weighted allowance, got {d:?}");
     }
 
-    /// Spec test #9: unused allocations are borrowed immediately (an unused
-    /// credit pool lifts the availability share; no capacity sits idle).
+    /// Acceptance (correction Dec 19 2026): unused shares redistribute among
+    /// active requesters. A and B are active with contribution weights 1/3
+    /// and 2/3 (entitlements 3 and 6 of 9); when one is idle the other's
+    /// effective cap exceeds their own baseline share.
     #[test]
-    fn admit_unused_credit_pool_is_borrowed_by_availability() {
-        let f = fixture("borrow");
-        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 4
+    fn admit_unused_share_redistributes_to_active_requester() {
+        let f = fixture("redistrib");
+        for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
         let now = epoch();
-        f.availability.begin("alice", "a1", 100.0, now - 100.0);
-        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        f.availability.begin("alice", "a1", 100.0, now - 100.0); // weight 1/3 => 3
+        f.availability.begin("bob", "b1", 200.0, now - 100.0);   // weight 2/3 => 6
         let mut core = f.core.lock();
-        core.caller_load.insert("alice".to_string(), load(0, 0));
-        core.caller_load.insert("bob".to_string(), load(0, 0));
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
         f.core.waiting.store(1, Ordering::Relaxed);
-        // No credit users => availability pool borrows the whole 4 -> cap 2
-        // each; without borrowing it would be 1 each (avail_pool = 4*0.5 = 2).
-        core.caller_load.get_mut("alice").unwrap().avail = 1;
+        // alice is active but idle (using 0 of her 3); bob requesting beyond
+        // his 2/3 baseline share (avail 7 > entitlement 6).
+        core.caller_load.get_mut("alice").unwrap().avail = 0;
+        core.caller_load.get_mut("bob").unwrap().avail = 7;
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail),
+            "bob absorbs alice's unused 1/3 share (effective cap 9 > 6)");
+        // Symmetrically: bob idle, alice requesting beyond her 1/3 share.
+        core.caller_load.get_mut("bob").unwrap().avail = 0;
+        core.caller_load.get_mut("alice").unwrap().avail = 5;
         assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Avail),
-            "credit pool unused => borrowed, so 1 slot is still under the 2-slot cap");
+            "alice absorbs bob's unused 2/3 share (effective cap 9 > 3)");
+    }
+
+    /// Acceptance (correction Dec 19 2026): a 1:2 contribution ratio yields
+    /// roughly 1:2 service when both members are active under contention.
+    /// Scores s and 2s on capacity 9 => entitlements 3 and 6.
+    #[test]
+    fn admit_contribution_ratio_two_to_one_gets_two_to_one_service() {
+        let f = fixture("ratio");
+        for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0); // score s
+        f.availability.begin("bob", "b1", 200.0, now - 100.0);   // score 2s
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        // Both at their entitlement: each waits (no surplus).
+        core.caller_load.get_mut("alice").unwrap().avail = 3;
+        core.caller_load.get_mut("bob").unwrap().avail = 6;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait),
+            "alice caps at 1/3 of 9 = 3");
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Wait),
+            "bob caps at 2/3 of 9 = 6");
+        // One below entitlement: admitted.
+        core.caller_load.get_mut("alice").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Avail));
+        core.caller_load.get_mut("bob").unwrap().avail = 5;
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail));
     }
 
     /// Spec test #10: additional connections do not increase a member's share.
@@ -2675,14 +2722,16 @@ mod contribution_tests {
         f.availability.begin("alice", "a1", 100.0, now - 100.0);
         f.availability.begin("bob", "b1", 100.0, now - 100.0);
         let mut core = f.core.lock();
-        // alice opens three connections (three active leases); bob one.
+        // alice opens three connections (three active leases); bob is active
+        // with one connection, using 1 of his 2-slot entitlement.
         core.caller_load.insert("alice".to_string(), load(3, 0));
-        core.caller_load.insert("bob".to_string(), load(0, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
         f.core.waiting.store(1, Ordering::Relaxed);
-        // alice's cap is still 2 regardless of connection count => she is over it.
+        // bob's unused share is 1, so alice's effective cap is 2 + 1 = 3; her
+        // three connections do not raise it beyond that.
         assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait),
-            "extra connections must not raise entitlement");
-        // bob (one identity, zero connections yet) still gets his share.
+            "extra connections must not raise entitlement (3 active == effective cap 3)");
+        // bob keeps his share.
         assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail));
     }
 

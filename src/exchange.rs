@@ -1,6 +1,7 @@
 //! Contribution exchange ledger: records every ACTUAL member-to-member
-//! exchange and computes rolling-window balances (Doug's contribution-system
-//! spec, Dec 18 2026).
+//! exchange and computes each owner's PERMANENT earned-credit balance
+//! (Doug's contribution-system spec, Dec 18 2026; correction Dec 19 2026:
+//! actual earnings never expire).
 //!
 //! When one member's node performs verified work for another, the provider's
 //! balance increases by the work's credit value and the requester's balance
@@ -9,28 +10,30 @@
 //! # Model
 //!
 //! ```text
-//! balance(owner) = (credit value supplied as provider in window)
-//!                - (credit value consumed as requester in window)
+//! balance(owner) = supplied_total(owner) - consumed_total(owner)
 //! ```
 //!
-//! - The window is rolling (default 7 days, configurable via env
-//!   RELAY_EXCHANGE_WINDOW_SECS or `open_with_config`). An entry that leaves
-//!   the window stops contributing for BOTH its provider and its requester.
-//!   Entries exactly at the window boundary still count (`>=`).
-//! - Balances may be NEGATIVE (consumed more than supplied recently).
+//! - Earned credits NEVER expire. Balances come from per-owner running
+//!   totals (updated on every recorded exchange, persisted, and immune to
+//!   audit-entry pruning), so spending does not disappear with age either.
+//!   The old rolling-window rule is gone: time no longer affects
+//!   earned-credit balances (RELAY_EXCHANGE_WINDOW_SECS is deprecated and
+//!   no longer read).
+//! - Balances may be NEGATIVE (consumed more than supplied so far).
 //!   Negative is not a debt: it just means there is no earned balance to
 //!   spend for extra priority, and recording continues.
 //! - Permanent transaction history is kept for auditing (capped at
-//!   EXCHANGE_MAX_ENTRIES, pruned oldest-first). The CURRENT balance is
-//!   always computed from entries inside the window; `recent` is the audit
-//!   view and includes entries that fell out of the window.
+//!   EXCHANGE_MAX_ENTRIES, pruned oldest-first). Pruning bounds the audit
+//!   log only — it NEVER affects balances, because totals are maintained
+//!   independently of entries. `recent` is the audit view.
 //! - Legacy purchased/permanent credits are a SEPARATE system and are
 //!   deliberately not referenced, converted, or merged here.
 //!
 //! Each completed exchange is stored as TWO entries sharing one
 //! `exchange_id` (the relay lease id): a provider-side entry and a
-//! requester-side entry, with equal credit values. Balance queries dedupe by
-//! `exchange_id` per side, so one exchange counts exactly once on each side.
+//! requester-side entry, with equal credit values. Every recorded exchange
+//! updates each side's totals exactly once (the entry pair dedupes by
+//! `exchange_id`), so one exchange counts exactly once per side.
 //!
 //! # Reservations
 //!
@@ -52,9 +55,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Default rolling window for balance computation: 7 days, in seconds.
-pub const EXCHANGE_WINDOW_SECS_DEFAULT: f64 = 604_800.0;
-/// Audit-history cap: entries beyond this are pruned oldest-first.
+/// Audit-history cap: entries beyond this are pruned oldest-first. The cap
+/// bounds storage only — balances come from per-owner totals that survive
+/// pruning, so earned credits never expire.
 pub const EXCHANGE_MAX_ENTRIES: usize = 250_000;
 /// Reservations older than this many seconds are considered abandoned and
 /// pruned on `open()` and on every `reserve()`. Relay jobs are capped at
@@ -76,6 +79,18 @@ pub struct ExchangeEntry {
     pub credits: f64,
     /// Dedupe key (the relay lease id).
     pub exchange_id: String,
+}
+
+/// Per-owner cumulative totals: the PERMANENT source of truth for earned
+/// balances. Updated on every recorded exchange, persisted, and immune to
+/// audit-entry pruning — earned credits survive the passage of time.
+/// Balance = supplied_total - consumed_total.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct OwnerTotals {
+    /// Credit value supplied as provider, all time.
+    pub supplied_total: f64,
+    /// Credit value consumed as requester, all time.
+    pub consumed_total: f64,
 }
 
 /// A pre-work hold on a member's spendable balance (double-spend guard).
@@ -124,6 +139,11 @@ pub struct ExchangeStats {
 struct ExchangeData {
     #[serde(default)]
     entries: Vec<ExchangeEntry>,
+    /// Permanent per-owner totals (balance source of truth). `#[serde(default)]`
+    /// so legacy files without totals load; open() rebuilds them from the
+    /// surviving entries when missing.
+    #[serde(default)]
+    totals: HashMap<String, OwnerTotals>,
     /// Keyed by reservation id (atomic release/settle by id).
     #[serde(default)]
     reservations: HashMap<String, Reservation>,
@@ -157,35 +177,27 @@ fn now() -> f64 {
 
 pub struct ExchangeStore {
     path: PathBuf,
-    window_secs: f64,
     max_entries: usize,
     inner: Mutex<Inner>,
 }
 
 impl ExchangeStore {
-    /// Open (or create) the ledger at `path`. The rolling window is taken
-    /// from env RELAY_EXCHANGE_WINDOW_SECS when it parses as f64 > 0,
-    /// otherwise EXCHANGE_WINDOW_SECS_DEFAULT. Reservations older than
-    /// RESERVATION_TTL_SECS and entries over the audit cap are pruned.
+    /// Open (or create) the ledger at `path`. Earned-credit balances are
+    /// PERMANENT: per-owner running totals, no rolling window. Reservations
+    /// older than RESERVATION_TTL_SECS and entries over the audit cap are
+    /// pruned; pruning never affects balances.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
-        let window_secs = std::env::var("RELAY_EXCHANGE_WINDOW_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(EXCHANGE_WINDOW_SECS_DEFAULT);
-        Self::open_with_config(path, window_secs, EXCHANGE_MAX_ENTRIES)
+        Self::open_with_config(path, EXCHANGE_MAX_ENTRIES)
     }
 
     /// Explicit configuration (test hook): no env lookup.
     pub fn open_with_config(
         path: impl AsRef<Path>,
-        window_secs: f64,
         max_entries: usize,
     ) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
         let store = Self {
             path: path.clone(),
-            window_secs,
             max_entries,
             inner: Mutex::new(Inner::default()),
         };
@@ -200,9 +212,20 @@ impl ExchangeStore {
             if data.reservations.len() != before {
                 pruned = true;
             }
-            // Audit-history cap: drop oldest entries beyond the cap.
+            // Audit-history cap: drop oldest entries beyond the cap. This
+            // bounds the audit log only; balances come from totals and are
+            // unaffected (earned credits survive the passage of time).
             if data.entries.len() > max_entries {
                 Self::prune_entries(&mut data.entries, max_entries);
+                pruned = true;
+            }
+            // Migration: pre-totals files carry entries but no totals.
+            // Rebuild totals from the surviving entries (each exchange
+            // counted once per side, deduped by exchange id). Files written
+            // by this version always persist totals, so later pruning of the
+            // audit log can never erase earned balances.
+            if data.totals.is_empty() && !data.entries.is_empty() {
+                data.totals = Self::totals_from_entries(&data.entries);
                 pruned = true;
             }
             // The dedupe index is rebuilt from surviving entries (not persisted).
@@ -256,62 +279,50 @@ impl ExchangeStore {
         entries.drain(..excess);
     }
 
-    /// Window sums for one owner: entries with `ts >= now - window_secs`
-    /// count. Each exchange contributes once per side (dedupe by exchange
-    /// id), so supply and consumption never double-count.
-    fn window_sums(&self, entries: &[ExchangeEntry], owner: &str, now: f64) -> (f64, f64) {
-        let cutoff = now - self.window_secs;
-        let mut supplied = 0.0;
-        let mut consumed = 0.0;
+    /// Rebuild per-owner totals from audit entries (legacy-file migration).
+    fn totals_from_entries(entries: &[ExchangeEntry]) -> HashMap<String, OwnerTotals> {
+        let mut totals: HashMap<String, OwnerTotals> = HashMap::new();
         let mut supplied_seen: HashSet<&str> = HashSet::new();
         let mut consumed_seen: HashSet<&str> = HashSet::new();
         for e in entries {
-            if e.ts < cutoff {
-                continue;
+            if supplied_seen.insert(e.exchange_id.as_str()) {
+                totals.entry(e.provider.clone()).or_default().supplied_total += e.credits;
             }
-            if e.provider == owner && supplied_seen.insert(e.exchange_id.as_str()) {
-                supplied += e.credits;
-            }
-            if e.requester == owner && consumed_seen.insert(e.exchange_id.as_str()) {
-                consumed += e.credits;
+            if consumed_seen.insert(e.exchange_id.as_str()) {
+                totals.entry(e.requester.clone()).or_default().consumed_total += e.credits;
             }
         }
-        (supplied, consumed)
+        totals
     }
 
-    /// Rolling window length in seconds used for balance math.
-    pub fn window_secs(&self) -> f64 {
-        self.window_secs
-    }
-
-    /// Net balance for `owner` inside the rolling window: supplied - consumed.
-    /// May be negative (see module docs); never treated as a debt.
+    /// Net balance for `owner`: supplied_total - consumed_total. Earned
+    /// credits never expire, so the balance is permanent. May be negative
+    /// (see module docs); never treated as a debt.
     pub fn balance(&self, owner: &str) -> f64 {
-        let now = now();
         let inner = self.lock();
-        let (supplied, consumed) = self.window_sums(&inner.data.entries, owner, now);
-        supplied - consumed
+        match inner.data.totals.get(owner) {
+            Some(t) => t.supplied_total - t.consumed_total,
+            None => 0.0,
+        }
     }
 
-    /// Balance as of an explicit `now` (tests / historical queries).
-    pub fn balance_at(&self, owner: &str, now: f64) -> f64 {
-        let inner = self.lock();
-        let (supplied, consumed) = self.window_sums(&inner.data.entries, owner, now);
-        supplied - consumed
+    /// Balance as of an explicit `now`. Earned credits never expire, so the
+    /// value does not depend on `now`; the parameter is kept for call-site
+    /// and test compatibility (historical reconstruction lives in `recent`).
+    pub fn balance_at(&self, owner: &str, _now: f64) -> f64 {
+        self.balance(owner)
     }
 
-    /// Credit value of work this owner's nodes supplied, inside the window.
-    pub fn supplied_in_window(&self, owner: &str) -> f64 {
-        let now = now();
+    /// All-time credit value this owner's nodes supplied as provider.
+    pub fn supplied_total(&self, owner: &str) -> f64 {
         let inner = self.lock();
-        self.window_sums(&inner.data.entries, owner, now).0
+        inner.data.totals.get(owner).map(|t| t.supplied_total).unwrap_or(0.0)
     }
 
-    /// Credit value of work this owner consumed, inside the window.
-    pub fn consumed_in_window(&self, owner: &str) -> f64 {
-        let now = now();
+    /// All-time credit value this owner consumed as requester.
+    pub fn consumed_total(&self, owner: &str) -> f64 {
         let inner = self.lock();
-        self.window_sums(&inner.data.entries, owner, now).1
+        inner.data.totals.get(owner).map(|t| t.consumed_total).unwrap_or(0.0)
     }
 
     /// Record one completed exchange: the provider's balance goes up by
@@ -373,6 +384,10 @@ impl ExchangeStore {
                 exchange_id: exchange_id.to_string(),
             });
         }
+        // Running totals are the permanent balance source: updated once per
+        // Recorded exchange, independent of the audit-entry pruning below.
+        inner.data.totals.entry(provider.to_string()).or_default().supplied_total += credits;
+        inner.data.totals.entry(requester.to_string()).or_default().consumed_total += credits;
         Self::prune_entries(&mut inner.data.entries, self.max_entries);
         inner.seen_ids.insert(exchange_id.to_string());
         // Bound the dedupe set: ids are bounded by entries (two per id), so
@@ -411,7 +426,10 @@ impl ExchangeStore {
             .data
             .reservations
             .retain(|_, r| r.ts >= now - RESERVATION_TTL_SECS);
-        let (supplied, consumed) = self.window_sums(&inner.data.entries, owner, now);
+        let balance = match inner.data.totals.get(owner) {
+            Some(t) => t.supplied_total - t.consumed_total,
+            None => 0.0,
+        };
         let outstanding: f64 = inner
             .data
             .reservations
@@ -420,7 +438,7 @@ impl ExchangeStore {
             .map(|r| r.credits)
             .sum();
         // Epsilon: float sums of clean credit values can drift by ~1e-13.
-        if credits > supplied - consumed - outstanding + 1e-9 {
+        if credits > balance - outstanding + 1e-9 {
             return Err("insufficient_balance");
         }
         let reservation = Reservation {
@@ -475,7 +493,10 @@ impl ExchangeStore {
     pub fn spendable(&self, owner: &str) -> f64 {
         let now = now();
         let inner = self.lock();
-        let (supplied, consumed) = self.window_sums(&inner.data.entries, owner, now);
+        let balance = match inner.data.totals.get(owner) {
+            Some(t) => t.supplied_total - t.consumed_total,
+            None => 0.0,
+        };
         let outstanding: f64 = inner
             .data
             .reservations
@@ -483,7 +504,7 @@ impl ExchangeStore {
             .filter(|r| r.owner == owner && r.ts >= now - RESERVATION_TTL_SECS)
             .map(|r| r.credits)
             .sum();
-        supplied - consumed - outstanding
+        balance - outstanding
     }
 
     /// Owners with spendable balance > 0 (credit-allocation participants).
@@ -492,6 +513,11 @@ impl ExchangeStore {
         let reservation_cutoff = now - RESERVATION_TTL_SECS;
         let inner = self.lock();
         let mut candidates: HashSet<String> = HashSet::new();
+        // Totals are the source of truth: any owner with a nonzero balance
+        // participates even if their audit entries were pruned.
+        for owner in inner.data.totals.keys() {
+            candidates.insert(owner.clone());
+        }
         for e in &inner.data.entries {
             candidates.insert(e.provider.clone());
             candidates.insert(e.requester.clone());
@@ -502,7 +528,10 @@ impl ExchangeStore {
         let mut out: Vec<String> = candidates.into_iter().collect();
         out.sort();
         out.retain(|owner| {
-            let (supplied, consumed) = self.window_sums(&inner.data.entries, owner, now);
+            let balance = match inner.data.totals.get(owner) {
+                Some(t) => t.supplied_total - t.consumed_total,
+                None => 0.0,
+            };
             let outstanding: f64 = inner
                 .data
                 .reservations
@@ -510,13 +539,14 @@ impl ExchangeStore {
                 .filter(|r| r.owner == *owner && r.ts >= reservation_cutoff)
                 .map(|r| r.credits)
                 .sum();
-            supplied - consumed - outstanding > 0.0
+            balance - outstanding > 0.0
         });
         out
     }
 
     /// Recent entries for `owner` (either side), newest-first, capped at
-    /// `limit`. Audit view: includes entries that fell out of the window.
+    /// `limit`. Audit view only: pruning entries here never affects
+    /// balances (those come from the permanent totals).
     pub fn recent(&self, owner: &str, limit: usize) -> Vec<ExchangeEntry> {
         let inner = self.lock();
         inner
@@ -602,8 +632,8 @@ mod tests {
         store.record_exchange("alice", "bob", 1000.0, "d1");
         assert!((store.balance("alice") - 1000.0).abs() < 1e-9);
         assert!((store.balance("bob") + 1000.0).abs() < 1e-9);
-        assert!((store.supplied_in_window("alice") - 1000.0).abs() < 1e-9);
-        assert!((store.consumed_in_window("bob") - 1000.0).abs() < 1e-9);
+        assert!((store.supplied_total("alice") - 1000.0).abs() < 1e-9);
+        assert!((store.consumed_total("bob") - 1000.0).abs() < 1e-9);
     }
 
     #[test]
@@ -647,29 +677,24 @@ mod tests {
     }
 
     #[test]
-    fn window_expiry_drops_both_sides_consistently() {
-        // open_with_config pins the default window so a concurrent env-var
-        // override in another test cannot skew the boundary assertions.
-        let path = temp_path("window");
-        let store =
-            ExchangeStore::open_with_config(&path, EXCHANGE_WINDOW_SECS_DEFAULT, EXCHANGE_MAX_ENTRIES)
-                .unwrap();
-        let t0 = now();
-        let eight_days_ago = t0 - 8.0 * 86400.0;
-        store.record_exchange_at("alice", "bob", 100.0, "old-1", eight_days_ago);
-        // Default 7-day window: gone for BOTH sides.
-        assert_eq!(store.balance_at("alice", t0), 0.0);
-        assert_eq!(store.balance_at("bob", t0), 0.0);
-        assert_eq!(store.supplied_in_window("alice"), 0.0);
-        assert_eq!(store.consumed_in_window("bob"), 0.0);
-        // Boundary: exactly at the cutoff still counts (>=).
-        let boundary = eight_days_ago + EXCHANGE_WINDOW_SECS_DEFAULT;
-        assert_eq!(store.balance_at("alice", boundary), 100.0);
-        assert_eq!(store.balance_at("bob", boundary), -100.0);
-        // One second past the boundary: gone.
-        assert_eq!(store.balance_at("alice", boundary + 1.0), 0.0);
-        assert_eq!(store.balance_at("bob", boundary + 1.0), 0.0);
-        // Audit history is retained regardless of the window.
+    fn earned_credits_survive_passage_of_time() {
+        // Acceptance test for the permanent-ledger correction: an exchange
+        // recorded at t0 still counts 9 days later — earned credits never
+        // expire, and spending does not disappear with age either.
+        let path = temp_path("permanent");
+        let store = ExchangeStore::open(&path).unwrap();
+        let t0 = now() - 8.0 * 86400.0;
+        store.record_exchange_at("alice", "bob", 100.0, "old-1", t0);
+        let later = t0 + 9.0 * 86400.0;
+        assert_eq!(store.balance_at("alice", later), 100.0);
+        assert_eq!(store.balance_at("bob", later), -100.0);
+        // Current balances agree: permanent, not windowed.
+        assert_eq!(store.balance("alice"), 100.0);
+        assert_eq!(store.balance("bob"), -100.0);
+        // All-time totals are unaffected by elapsed time.
+        assert_eq!(store.supplied_total("alice"), 100.0);
+        assert_eq!(store.consumed_total("bob"), 100.0);
+        // Audit history is retained.
         let recent = store.recent("alice", 10);
         assert_eq!(recent.len(), 2);
         assert!(recent.iter().all(|e| e.exchange_id == "old-1"));
@@ -831,10 +856,9 @@ mod tests {
     }
 
     #[test]
-    fn entry_cap_prunes_oldest() {
+    fn entry_cap_prunes_oldest_but_balances_survive() {
         let path = temp_path("cap");
-        let store =
-            ExchangeStore::open_with_config(&path, EXCHANGE_WINDOW_SECS_DEFAULT, 10).unwrap();
+        let store = ExchangeStore::open_with_config(&path, 10).unwrap();
         let base = 1_000_000.0;
         for i in 0..15u32 {
             let ts = base + f64::from(i) * 10.0;
@@ -848,14 +872,21 @@ mod tests {
         }
         // 15 exchanges * 2 entries = 30; the cap keeps the newest 10 (5 exchanges).
         assert_eq!(store.stats().entries, 10);
-        // Oldest exchanges are fully pruned; newest survive.
+        // Oldest audit entries are fully pruned; newest survive.
         assert!(store.recent("p0", 100).is_empty());
         assert_eq!(store.recent("p14", 100).len(), 2);
-        // Window math stays consistent on the surviving set.
+        // Balances come from totals and SURVIVE pruning: earned credits
+        // outlive the audit entries they came from.
+        assert_eq!(store.supplied_total("p0"), 1.0);
+        assert_eq!(store.consumed_total("r0"), 1.0);
+        assert_eq!(store.balance("p0"), 1.0);
+        assert_eq!(store.balance("r0"), -1.0);
+        assert_eq!(store.balance("p14"), 1.0);
+        assert_eq!(store.balance("r10"), -1.0);
+        // Time-independence: balance_at agrees regardless of `as_of`.
         let as_of = 1_000_150.0;
-        assert_eq!(store.balance_at("p14", as_of), 1.0);
+        assert_eq!(store.balance_at("p0", as_of), 1.0);
         assert_eq!(store.balance_at("r10", as_of), -1.0);
-        assert_eq!(store.balance_at("p0", as_of), 0.0);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -883,17 +914,20 @@ mod tests {
     }
 
     #[test]
-    fn window_env_override() {
+    fn exchange_window_env_is_ignored() {
+        // RELAY_EXCHANGE_WINDOW_SECS no longer drives balances (the
+        // permanent-ledger correction removed the rolling window). Even a
+        // tiny value must not expire anything.
         // SAFETY: serialized by env_lock() against other tests mutating
         // process env vars (cargo test runs tests in parallel).
         let _guard = env_lock();
         let path = temp_path("window-env");
-        unsafe { std::env::set_var("RELAY_EXCHANGE_WINDOW_SECS", "3600") };
+        unsafe { std::env::set_var("RELAY_EXCHANGE_WINDOW_SECS", "0.001") };
         let store = ExchangeStore::open(&path).unwrap();
-        assert!((store.window_secs() - 3600.0).abs() < 1e-9);
-        unsafe { std::env::set_var("RELAY_EXCHANGE_WINDOW_SECS", "not-a-number") };
-        let store = ExchangeStore::open(&path).unwrap();
-        assert!((store.window_secs() - EXCHANGE_WINDOW_SECS_DEFAULT).abs() < 1e-9);
+        let t0 = now();
+        store.record_exchange_at("alice", "bob", 50.0, "w1", t0 - 3600.0);
+        assert_eq!(store.balance("alice"), 50.0);
+        assert_eq!(store.balance("bob"), -50.0);
         unsafe { std::env::remove_var("RELAY_EXCHANGE_WINDOW_SECS") };
         let _ = std::fs::remove_file(&path);
     }

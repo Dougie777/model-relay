@@ -1021,7 +1021,7 @@ async fn exchange_recorded_matched_pair_for_cross_owner_service() {
     assert!(credits > 0.0, "serving work earns the provider");
     // Matched: bob consumed exactly what alice earned; balances move by the
     // same amount in opposite directions.
-    assert!((server.exchange.consumed_in_window("bob") - credits).abs() < 1e-6,
+    assert!((server.exchange.consumed_total("bob") - credits).abs() < 1e-6,
         "requester consumed the same amount the provider earned");
     assert!((server.exchange.balance("bob") - (1_000.0 - credits)).abs() < 1e-6);
     assert!((server.exchange.balance("alice") - (-1_000.0 + credits)).abs() < 1e-6);
