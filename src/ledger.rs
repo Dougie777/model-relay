@@ -5,8 +5,15 @@
 //! Formula per completed chat job:
 //!   s        = completion_tokens / seconds        (job speed, tok/s)
 //!   s_eff    = clamp(s, MIN_CREDIT_TPS, 3 * bar)
-//!   bar      = mean of daily network speeds over trailing min(days, 30) window
+//!   bar      = token-weighted mean of daily EFFECTIVE (clamped) network
+//!              speeds over trailing min(days, 30) window
 //!   credits  = completion_tokens * (s_eff / bar)
+//!
+//! The bar is built from the SAME clamped speeds credits are paid on (Doug,
+//! Dec 19: effective speed in BOTH numerator and denominator — no mixed
+//! raw-vs-clamped comparison). Each job contributes tokens / s_eff seconds
+//! to its day bucket, scored against the bar BEFORE the job landed, so the
+//! 3x-bar cap never references itself.
 //!
 //! A machine at exactly the bar earns 1 credit per completion token; twice
 //! the bar earns 2x. Below the floor it still earns (at floor/bar at best).
@@ -131,8 +138,16 @@ impl OwnerCredits {
 struct DayBucket {
     /// Total completion tokens served network-wide that day.
     tokens: u64,
-    /// Total generation seconds network-wide that day.
+    /// Total generation seconds network-wide that day (RAW speeds).
     seconds: f64,
+    /// Generation seconds those tokens would have taken at EFFECTIVE speed:
+    /// sum of tokens / s_eff per job, where s_eff = clamp(job speed, floor,
+    /// 3x pre-job bar). The bar aggregates THIS, so numerator and denominator
+    /// use the same kind of speed (Doug, Dec 19). 0.0 on records written
+    /// before this field existed; bar_from falls back to raw `seconds` for
+    /// those legacy days until they age out of the window.
+    #[serde(default)]
+    eff_seconds: f64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -285,8 +300,11 @@ impl LedgerStore {
         Ok(())
     }
 
-    /// Current bar: mean network-wide daily speed over the trailing window.
-    /// Day 1 = that day's average; day N = mean of last min(N, 30) days.
+    /// Current bar: token-weighted mean of daily EFFECTIVE network speeds
+    /// over the trailing window (each day contributes raw tokens over the
+    /// day's effective generation seconds; legacy days without effective
+    /// data fall back to raw seconds). Day 1 = that day's average;
+    /// day N = mean of last min(N, 30) days.
     /// Returns None when no jobs have been recorded yet.
     pub fn bar(&self) -> Option<f64> {
         let inner = self.lock();
@@ -302,7 +320,19 @@ impl LedgerStore {
         let take = days.len().min(WINDOW_DAYS);
         let window = &days[days.len() - take..];
         let tokens: u64 = window.iter().map(|(_, b)| b.tokens).sum();
-        let seconds: f64 = window.iter().map(|(_, b)| b.seconds).sum();
+        // Effective seconds where recorded; day buckets written before
+        // eff_seconds existed fall back to their raw seconds so a
+        // pre-upgrade ledger keeps producing a bar until those days age out.
+        let seconds: f64 = window
+            .iter()
+            .map(|(_, b)| {
+                if b.eff_seconds > 0.0 {
+                    b.eff_seconds
+                } else {
+                    b.seconds
+                }
+            })
+            .sum();
         if seconds <= 0.0 {
             return None;
         }
@@ -330,6 +360,13 @@ impl LedgerStore {
         let bucket = inner.data.days.entry(day.clone()).or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
         bucket.seconds += seconds;
+        // Apples-to-apples bar (Doug, Dec 19): this job counts toward the
+        // network bar at its EFFECTIVE speed s_eff — the same clamped value
+        // its credits are paid on — not its raw speed. s_eff was scored
+        // against the bar BEFORE this job landed (see above), so a job's
+        // bar contribution never references itself: the 3x-bar cap is
+        // relative to the pre-job bar, by design.
+        bucket.eff_seconds += tokens as f64 / s_eff;
 
         let stamp = now();
         // Reserve accounting (spec v1): the trial slice is carved out BEFORE
@@ -792,6 +829,67 @@ mod tests {
         // 200 tok/s = 4x bar, capped at 3x -> 3 credits per token.
         let credits = store.record_job("alice", 1000, 5.0, 200.0);
         assert!((credits - 3000.0).abs() < 3.0, "credits={credits}");
+    }
+
+    #[test]
+    fn bar_uses_effective_speeds_not_raw() {
+        // Doug's apples-to-apples requirement (Dec 19): the bar must be built
+        // from the same clamped (effective) speeds credits are paid on. A
+        // sub-floor job must NOT drag the network bar down to its raw speed.
+        let store = temp_store("effbar-floor");
+        // Seed the bar at 50 tok/s (500 tok / 10 eff-seconds).
+        store.record_job("seed", 500, 10.0, 50.0);
+        // 1000 tokens at 5 tok/s = 200 raw seconds; s_eff floors to 10.
+        let credits = store.record_job("alice", 1000, 200.0, 5.0);
+        assert!((credits - 200.0).abs() < 1.0, "credits={credits}");
+        // Effective bar: 1500 tok / (10 + 1000/10) eff-seconds = 13.64 tok/s.
+        // The RAW bar would be 1500 / 210 = 7.14 tok/s — the old code let one
+        // slow job drag the whole network average to its own pace, which is
+        // the mixed raw-vs-clamped comparison this test pins down.
+        let bar = store.bar().unwrap();
+        assert!((bar - 1500.0 / 110.0).abs() < 0.01, "bar={bar}");
+        assert!(bar > 1500.0 / 210.0 + 1.0, "bar must not follow raw speed");
+    }
+
+    #[test]
+    fn bar_effective_and_credits_bounded_at_cap() {
+        // A job above the 3x-bar cap earns at most SPEED_CAP_MULT credits per
+        // token, and counts toward the bar at the CAP, not its raw speed.
+        let store = temp_store("effbar-cap");
+        store.record_job("seed", 500, 10.0, 50.0);
+        // 1000 tokens at 500 tok/s = 2 raw seconds; s_eff caps at 150.
+        let credits = store.record_job("alice", 1000, 2.0, 500.0);
+        assert!((credits - 3000.0).abs() < 3.0, "credits={credits}");
+        assert!(credits <= SPEED_CAP_MULT * 1000.0 + 1e-6, "credits bounded");
+        // Effective bar: 1500 tok / (10 + 1000/150) eff-seconds = 90.0 tok/s.
+        // The RAW bar would be 1500 / 12 = 125 — the old code let a 500 tok/s
+        // spike inflate the denominator every slower machine is scored against.
+        let bar = store.bar().unwrap();
+        assert!((bar - 90.0).abs() < 0.01, "bar={bar}");
+    }
+
+    #[test]
+    fn legacy_day_buckets_fall_back_to_raw_seconds() {
+        // A ledger written before eff_seconds existed must still produce a
+        // bar (from raw tokens/seconds), and new records blend on top.
+        let path = std::env::temp_dir()
+            .join(format!("ledger-legacy-{}.json", now() as u64));
+        let legacy = serde_json::json!({
+            "owners": {},
+            "days": {
+                "2026-12-15": { "tokens": 1000, "seconds": 20.0 }
+            }
+        });
+        std::fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+        let store = LedgerStore::open(&path).unwrap();
+        let bar = store.bar().unwrap();
+        assert!((bar - 50.0).abs() < 0.01, "legacy bar={bar}");
+        // A new job at 50 tok/s (no clamping): today contributes 500 tok /
+        // 10 eff-seconds. Blended bar = 1500 / (20 + 10) = 50.
+        store.record_job("alice", 500, 10.0, 50.0);
+        let bar = store.bar().unwrap();
+        assert!((bar - 50.0).abs() < 0.01, "blended bar={bar}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
