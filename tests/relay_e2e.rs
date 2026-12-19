@@ -1108,6 +1108,27 @@ async fn owner_login_and_scoped_status() {
     assert!(keys.iter().all(|k| k["owner"] == "alice"),
         "scoped users only see their own keys");
 
+    // Capacity estimate block (Dec 19 2026): scoped owners get the network's
+    // live capacity plus their own proportional estimate. With no workers
+    // connected and no availability history yet, the share and estimates are
+    // zero — but the shape must be present and correctly typed.
+    let capacity = status["capacity"].as_object().expect("scoped status carries capacity");
+    let network = capacity["network"].as_object().expect("capacity.network block");
+    for field in ["workers_online", "workers_available", "total_slots", "busy_slots", "available_slots"] {
+        assert!(network[field].is_u64(), "capacity.network.{field} is a count");
+    }
+    assert!(network["total_tok_s"].is_number(), "capacity.network.total_tok_s is numeric");
+    assert!(network["available_tok_s"].is_number(), "capacity.network.available_tok_s is numeric");
+    let owner_cap = capacity["owner"].as_object().expect("capacity.owner estimate block");
+    assert!(owner_cap["availability_score"].is_number());
+    assert!(owner_cap["network_availability_total"].is_number());
+    let share = owner_cap["share"].as_f64().expect("share is numeric");
+    assert!((0.0..=1.0).contains(&share), "share stays within [0, 1]");
+    assert_eq!(share, 0.0, "no availability history yet -> zero share");
+    assert_eq!(owner_cap["estimated_available_tok_s"].as_f64(), Some(0.0));
+    assert_eq!(owner_cap["estimated_workers_available"].as_f64(), Some(0.0));
+    assert_eq!(owner_cap["estimated_available_slots"].as_f64(), Some(0.0));
+
     // Alice cannot create a key for bob: scoped owners are blocked from
     // creating keys for anyone but themselves (Doug, Dec 16).
     let response = client.post(format!("{base}/api/keys"))

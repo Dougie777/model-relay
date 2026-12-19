@@ -153,21 +153,31 @@
             <h3>Contribution &amp; exchange</h3>
             <div class="stat-row">
               <article><p>Availability score</p><strong id="oc-score">—</strong></article>
-              <article><p>Exchange balance</p><strong id="oc-balance">—</strong></article>
-              <article><p>Legacy spendable</p><strong id="oc-legacy">—</strong></article>
+              <article title="Your 7-day availability score ÷ every owner's scores — your proportional slice of network capacity."><p>Your share</p><strong id="oc-share">—</strong></article>
+              <article title="Permanent earned credits from the exchange ledger (supplied − consumed). Speed-weighted; never expires."><p>Exchange balance</p><strong id="oc-balance">—</strong></article>
               <article><p>Status</p><strong id="oc-status">—</strong></article>
             </div>
-            <div class="stat-row">
+            <div class="stat-row" style="margin-top:12px">
+              <article><p>Legacy spendable</p><strong id="oc-legacy">—</strong></article>
               <article><p>Supplied (total)</p><strong id="oc-supplied">—</strong></article>
               <article><p>Consumed (total)</p><strong id="oc-consumed">—</strong></article>
               <article><p>Reserved</p><strong id="oc-reserved">—</strong></article>
             </div>
-            <p class="explainer">Earned credits are permanent — earnings and spending accumulate and never expire. The availability score (7-day rolling) measures contribution potential and sets your Capacity Allowance: permission to use capacity, not currency — not transferable, not withdrawable. <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
+            <div id="oc-capacity-estimate" hidden>
+              <h3 style="margin:18px 0 12px">Your capacity right now (estimate)</h3>
+              <div class="stat-row">
+                <article title="Your share × the network's currently-idle throughput (free slots × verified benchmark speeds). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity</p><strong id="oc-est-tok">—</strong></article>
+                <article title="Your share × the workers with a free slot right now. Estimate only."><p>Estimated workers</p><strong id="oc-est-workers">—</strong></article>
+                <article title="Your share × the free slots across the network right now. Estimate only."><p>Estimated slots</p><strong id="oc-est-slots">—</strong></article>
+              </div>
+              <p class="my-stats-note">Estimate, not a reservation: your availability share of the network's idle capacity at this moment. Your own machines are always available to you on top of this.</p>
+            </div>
+            <p class="explainer" style="padding-left:0;padding-right:0">Earned credits are permanent — earnings and spending accumulate and never expire. The availability score (7-day rolling) measures contribution potential and sets your Capacity Allowance: permission to use capacity, not currency — not transferable, not withdrawable. <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
           </div>
           <div class="stat-group">
             <h3>Credits &amp; surplus</h3>
             <div class="stat-row">
-              <article><p>Credits banked</p><strong id="ms-credits">0</strong></article>
+              <article title="Speed-weighted credits banked from your machines' contribution — not a raw token count."><p>Banked Token Credits</p><strong id="ms-credits">0</strong></article>
               <article><p>Surplus allowance</p><strong id="ms-allowance">0</strong></article>
               <article><p>Surplus drawn today</p><strong id="ms-drawn-today">0</strong></article>
             </div>
@@ -178,6 +188,8 @@
               <article><p>Tokens contributed (all-time)</p><strong id="ms-generated">0</strong></article>
               <article><p>Contributed (30d)</p><strong id="ms-contributed">0</strong></article>
               <article><p>Jobs served</p><strong id="ms-jobs">0</strong></article>
+            </div>
+            <div class="stat-row" style="margin-top:12px">
               <article><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
               <article><p>Network bar (30d)</p><strong id="ms-bar">—</strong></article>
               <article><p>Contribution rights</p><strong id="ms-fresh">—</strong></article>
@@ -249,7 +261,7 @@
         <header class="section-header"><h2>Token contributions</h2><span>Speed-weighted credits: machines at the network average earn 1 credit per token generated; faster machines earn more</span></header>
         <div class="stat-row">
           <article><p>Network speed bar (30-day avg)</p><strong id="ledger-bar">—</strong></article>
-          <article><p>Total credits banked</p><strong id="ledger-total">0</strong></article>
+          <article title="Speed-weighted credits banked across the whole network — not a raw token count."><p>Total Banked Token Credits</p><strong id="ledger-total">0</strong></article>
           <article><p>Surplus drawn / generated</p><strong id="ledger-surplus">—</strong></article>
           <article><p>Trial pool</p><strong id="ledger-trial">—</strong></article>
         </div>

@@ -273,6 +273,27 @@ pub async fn dashboard_logout(State(state): State<AppState>, headers: HeaderMap)
     (StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
 }
 
+/// Proportional capacity estimate for one owner (see `owner_status`). Pure
+/// math, split out for testability: the owner's share of total network
+/// availability scales the network's currently-idle capacity. `share` is 0.0
+/// when the network has no availability history yet (never NaN), and clamped
+/// to 1.0 defensively even though a subset of the total cannot exceed it.
+fn capacity_estimate(owner_score: f64, network_availability_total: f64,
+                     available_tok_s: f64, workers_available: usize,
+                     available_slots: usize) -> (f64, f64, f64, f64) {
+    let share = if network_availability_total > 0.0 {
+        (owner_score / network_availability_total).min(1.0)
+    } else {
+        0.0
+    };
+    (
+        share,
+        share * available_tok_s,
+        share * workers_available as f64,
+        share * available_slots as f64,
+    )
+}
+
 /// Build the full scoped dashboard payload for one owner: their keys +
 /// usage, their ledger/contribution stats (contributed vs withdrawn,
 /// own-server vs other-server split), their workers, and their activity.
@@ -372,6 +393,38 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "reserved": state.core.exchange.outstanding_reserved(name),
         },
         "legacy_spendable": state.ledger.owner(name).map(|c| c.spendable()).unwrap_or(0.0),
+    }));
+    // Real-time capacity estimate (Dec 19 2026): "how many tokens and how
+    // many workers are available to me right now". This is an ESTIMATE, not a
+    // reservation: the owner's proportional share of the network's currently
+    // idle capacity, mirroring the Capacity Allowance rule that share follows
+    // the 7-day availability score. Actual access is still governed by the
+    // contribution gate and scheduler.
+    let capacity = state.core.capacity();
+    let owner_score = state.core.availability.score(name);
+    let network_availability: f64 = state.core.availability.scores().values().sum();
+    let (share, est_tok_s, est_workers, est_slots) = capacity_estimate(
+        owner_score, network_availability, capacity.available_tok_s,
+        capacity.workers_available, capacity.available_slots,
+    );
+    object.insert("capacity".to_string(), json!({
+        "network": {
+            "workers_online": capacity.workers_online,
+            "workers_available": capacity.workers_available,
+            "total_slots": capacity.total_slots,
+            "busy_slots": capacity.busy_slots,
+            "available_slots": capacity.available_slots,
+            "total_tok_s": capacity.total_tok_s,
+            "available_tok_s": capacity.available_tok_s,
+        },
+        "owner": {
+            "availability_score": owner_score,
+            "network_availability_total": network_availability,
+            "share": share,
+            "estimated_available_tok_s": est_tok_s,
+            "estimated_workers_available": est_workers,
+            "estimated_available_slots": est_slots,
+        },
     }));
     value
 }
@@ -800,4 +853,63 @@ pub async fn set_cooldown(State(state): State<AppState>, headers: HeaderMap,
     };
     state.core.cooldown_minutes.store(minutes, std::sync::atomic::Ordering::Relaxed);
     (StatusCode::OK, Json(json!({"ok": true, "cooldown_minutes": minutes}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capacity_estimate;
+
+    #[test]
+    fn capacity_estimate_splits_idle_capacity_proportionally() {
+        // Two equal sharers (10 of 20 total availability) each see half of
+        // the network's idle capacity: Doug's "10 workers, sharing with one
+        // other person -> ~5 workers" case.
+        let (share, tok_s, workers, slots) = capacity_estimate(10.0, 20.0, 100.0, 10, 20);
+        assert!((share - 0.5).abs() < 1e-9, "share is the availability fraction");
+        assert!((tok_s - 50.0).abs() < 1e-9);
+        assert!((workers - 5.0).abs() < 1e-9);
+        assert!((slots - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn capacity_estimate_without_availability_history_is_zero_not_nan() {
+        // Nobody has scored yet (fresh network): the dashboard must show
+        // zeros / "—", never NaN.
+        let (share, tok_s, workers, slots) = capacity_estimate(0.0, 0.0, 0.0, 0, 0);
+        assert_eq!(share, 0.0);
+        assert_eq!(tok_s, 0.0);
+        assert_eq!(workers, 0.0);
+        assert_eq!(slots, 0.0);
+    }
+
+    #[test]
+    fn capacity_estimate_sole_contributor_sees_everything() {
+        let (share, tok_s, workers, slots) = capacity_estimate(7.5, 7.5, 40.0, 4, 8);
+        assert!((share - 1.0).abs() < 1e-9);
+        assert!((tok_s - 40.0).abs() < 1e-9);
+        assert!((workers - 4.0).abs() < 1e-9);
+        assert!((slots - 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn capacity_estimate_share_never_exceeds_one() {
+        // Defensive clamp: even a stale/short total cannot inflate the
+        // estimate past the full idle capacity.
+        let (share, tok_s, workers, slots) = capacity_estimate(5.0, 2.0, 10.0, 2, 4);
+        assert!(share <= 1.0);
+        assert!(tok_s <= 10.0);
+        assert!(workers <= 2.0);
+        assert!(slots <= 4.0);
+    }
+
+    #[test]
+    fn capacity_estimate_unscored_owner_in_scored_network_gets_zero() {
+        // Owner has no availability history while others do: no share,
+        // no estimate (the contribution gate decides actual access).
+        let (share, tok_s, workers, slots) = capacity_estimate(0.0, 30.0, 60.0, 6, 12);
+        assert_eq!(share, 0.0);
+        assert_eq!(tok_s, 0.0);
+        assert_eq!(workers, 0.0);
+        assert_eq!(slots, 0.0);
+    }
 }

@@ -350,6 +350,35 @@ function renderOwnerContribution(contribution) {
   }
 }
 
+// Owner capacity estimate (Dec 19 2026): Doug's "how many tokens and how many
+// workers are available to me right now" question. The server computes a
+// proportional estimate from the owner's 7-day availability share of total
+// network availability (share x idle network capacity); this only renders it.
+// Missing data or zero availability history shows "—" instead of guessing.
+function renderOwnerCapacity(capacity) {
+  const block = byId('oc-capacity-estimate');
+  if (!block) return;
+  const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
+  const owner = isObject(capacity) && isObject(capacity.owner) ? capacity.owner : null;
+  if (!owner) {
+    block.hidden = true;
+    return;
+  }
+  block.hidden = false;
+  // Share is only meaningful once there is availability history to divide.
+  const total = Number(owner.network_availability_total);
+  const share = Number(owner.share);
+  setText('oc-share', Number.isFinite(total) && total > 0 && Number.isFinite(share)
+    ? `${(share * 100).toFixed(1)}%` : '—');
+  const estTok = Number(owner.estimated_available_tok_s);
+  setText('oc-est-tok', Number.isFinite(estTok)
+    ? `~${Math.round(estTok).toLocaleString()} tok/s` : '—');
+  const estWorkers = Number(owner.estimated_workers_available);
+  setText('oc-est-workers', Number.isFinite(estWorkers) ? `~${estWorkers.toFixed(1)}` : '—');
+  const estSlots = Number(owner.estimated_available_slots);
+  setText('oc-est-slots', Number.isFinite(estSlots) ? `~${estSlots.toFixed(1)}` : '—');
+}
+
 function renderOwners(owners) {
   const rows = owners.map(owner => {
     const reset = document.createElement('button');
@@ -514,6 +543,7 @@ function render(data) {
   if (mySession && mySession.role !== 'admin') {
     renderMyStats(data.my_stats);
     renderOwnerContribution(data.contribution);
+    renderOwnerCapacity(data.capacity);
     // Scoped users see the workers they are USING (all of them) with their
     // own machines flagged first.
     const workers = [...(data.own_workers || []), ...(data.other_workers || [])];
