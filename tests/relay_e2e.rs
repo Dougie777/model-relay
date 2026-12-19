@@ -634,7 +634,7 @@ async fn docs_endpoints_serve_embedded_readme() {
 
 #[tokio::test]
 async fn suspension_backoff_ladder_and_reset() {
-    use relay::protocol::{ServerFrame, WorkerFrame};
+    use relay::protocol::ServerFrame;
     use relay::scheduling::{WorkerState, BAD_STRIKES, SUSPEND_MAX_SECS, SUSPEND_SECS};
     let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel::<ServerFrame>();
     let worker = Arc::new(WorkerState::new(
