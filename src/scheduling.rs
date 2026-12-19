@@ -12,7 +12,7 @@ use crate::protocol::{
     WorkerFrame,
 };
 use crate::routing::{matching_prefix, same_scope, WorkerRecord};
-use crate::ledger::{LedgerStore, MIN_CREDIT_TPS, SPEED_CAP_MULT};
+use crate::ledger::{effective_speed, LedgerStore, MIN_CREDIT_TPS, SPEED_CAP_MULT};
 use crate::usage::UsageStore;
 use crate::abuse::AbuseMonitor;
 use crate::availability::AvailabilityStore;
@@ -1079,15 +1079,22 @@ impl RelayCore {
 
     pub fn record_stats(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64,
                         prompt: Option<u64>, cached: Option<u64>, ttft: Option<f64>) {
+        // Core level: the canonical effective speed for this call, computed
+        // ONCE from the per-call core elements (tokens / FULL backend work
+        // time = prefill + cache + inference). Every consumer downstream —
+        // the worker-table samples, the credit ledger, the exchange
+        // valuation — draws from this single measurement, so the network bar
+        // and each job's s_eff are built from the same elements and are
+        // apples-to-apples by construction (Doug, Dec 19).
+        let core_speed = effective_speed(tokens, seconds);
         if tokens > 0 && seconds.is_finite() && seconds > 0.0 && seconds <= JOB.as_secs_f64() {
             let worker = {
                 let core = self.lock();
                 core.workers.get(&lease.worker).cloned()
             };
             if let Some(worker) = worker {
-                let value = tokens as f64 / seconds;
-                worker.record(lease.kind, value);
-                if lease.kind == JobKind::Benchmark && value.is_finite() && value > 0.0 && value <= MAX_SPEED {
+                worker.record(lease.kind, core_speed);
+                if lease.kind == JobKind::Benchmark && core_speed.is_finite() && core_speed > 0.0 && core_speed <= MAX_SPEED {
                     let mut core = self.lock();
                     core.counters.benchmarks += 1;
                 }
@@ -1135,8 +1142,7 @@ impl RelayCore {
                 let core = self.lock();
                 core.workers.get(&lease.worker).map(|w| w.owner.clone())
             } {
-                let speed = tokens as f64 / seconds;
-                self.ledger.record_job(&owner, tokens, seconds, speed, ttft);
+                self.ledger.record_job(&owner, tokens, seconds, core_speed, ttft);
             }
         }
         // Consumption tracking (Doug, Dec 16): record what the CALLER used,
@@ -1182,8 +1188,9 @@ impl RelayCore {
                     core.workers.get(&lease.worker).map(|w| w.owner.clone())
                 };
                 if let Some(serving_owner) = serving_owner {
-                    let speed = tokens as f64 / seconds;
-                    let credits = self.ledger.credit_value(tokens, speed);
+                    // Same canonical measurement as the contribution ledger:
+                    // exchange credits price work identically to ledger credits.
+                    let credits = self.ledger.credit_value(tokens, core_speed);
                     let ts = epoch();
                     let outcome = self.exchange.record_exchange(
                         &serving_owner, caller, credits, &lease.id);

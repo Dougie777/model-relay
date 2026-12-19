@@ -3,7 +3,9 @@
 //! average (SMA-style bar, per Doug's spec Dec 15 2026).
 //!
 //! Formula per completed chat job:
-//!   s        = completion_tokens / seconds        (job speed, tok/s)
+//!   s        = effective_speed(tokens, seconds)   (canonical job speed:
+//!              completion tokens / FULL work time = prefill + cache +
+//!              inference; Doug's Dec 19 one-measurement rule)
 //!   s_eff    = clamp(s, MIN_CREDIT_TPS, 3 * bar)
 //!   bar      = token-weighted mean of daily EFFECTIVE (clamped) network
 //!              speeds over trailing min(days, 30) window
@@ -88,6 +90,27 @@ fn day_key(epoch: f64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The ONE canonical effective speed: completion tokens per second of FULL
+/// query work time. `seconds` is the worker-measured backend job time —
+/// prefill + cache + inference — so TTFT/prefill and cache time are already
+/// inside it, not added to it (relay-side allocation/connect transit is NOT
+/// in the worker clock and is measured separately).
+///
+/// Doug (Dec 19): this single computation is the source of truth for the
+/// credit equation. The per-job s_eff, the bar aggregation, the worker-table
+/// speed samples, the owner avg_speed display, and the exchange valuation
+/// ALL draw from it, so both sides of `credits = tokens * (s_eff / bar)` —
+/// numerator and denominator — are built from the same core elements:
+/// apples-to-apples by construction. Unusable timings return 0.0 so callers
+/// can guard on it before crediting.
+pub fn effective_speed(tokens: u64, seconds: f64) -> f64 {
+    if seconds.is_finite() && seconds > 0.0 {
+        tokens as f64 / seconds
+    } else {
+        0.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -340,12 +363,15 @@ impl LedgerStore {
         Some(tokens as f64 / seconds)
     }
 
-    /// Record one completed chat job. `speed` is the job's FULL query work
-    /// speed (tokens / backend seconds = prefill + cache + inference, per
-    /// Doug's decision Dec 19); the credit multiplier is derived from the
-    /// current bar (floor + cap applied). `ttft` is time-to-first-token in
-    /// seconds (None for non-streaming or old workers); kept in the signature
-    /// for call-site compatibility but no longer used in the bar math.
+    /// Record one completed chat job. `speed` is the job's canonical
+    /// effective speed — callers MUST pass `effective_speed(tokens, seconds)`
+    /// (full query work time: prefill + cache + inference); both the per-job
+    /// s_eff and the bar accumulation draw from that one measurement, so
+    /// numerator and denominator are apples-to-apples by construction. The
+    /// credit multiplier is derived from the current bar (floor + cap
+    /// applied). `ttft` is time-to-first-token in seconds (None for
+    /// non-streaming or old workers); kept in the signature for call-site
+    /// compatibility but no longer used in the bar math.
     /// Returns the credits earned (for tests/logging).
     pub fn record_job(&self, owner: &str, tokens: u64, seconds: f64, speed: f64, ttft: Option<f64>) -> f64 {
         if tokens == 0 || !speed.is_finite() || speed <= 0.0 {
@@ -356,8 +382,11 @@ impl LedgerStore {
         let mut inner = self.lock();
         // Full query work time (Doug, Dec 19): the bar, the credit speed and
         // the owner avg_speed display all use the worker's FULL job time —
-        // prefill + cache + inference — via the passed-in `seconds` and
-        // speed = tokens/seconds. Relay-side allocation/connect transit is
+        // prefill + cache + inference. `speed` arrives as the ONE canonical
+        // computation, effective_speed(tokens, seconds); s_eff and the bar's
+        // eff_seconds denominator both draw from it, so numerator and
+        // denominator are built from the same core elements — apples-to-
+        // apples by construction. Relay-side allocation/connect transit is
         // NOT in the worker clock and is measured separately. This supersedes
         // the earlier generation-only approach (seconds − TTFT): Doug wants
         // the honest full-cost metric, defensible for a future crypto release.
@@ -899,6 +928,27 @@ mod tests {
             let bar = store.bar().unwrap();
             assert!((bar - 50.0).abs() < 0.01, "ttft={name} bar={bar}");
         }
+    }
+
+    #[test]
+    fn effective_speed_is_the_canonical_full_work_computation() {
+        // Doug (Dec 19): ONE canonical computation — tokens / FULL work
+        // time (prefill + cache + inference) — feeds both sides of the
+        // credit equation. Unusable timings fall back to 0.0 so callers
+        // can guard on the value.
+        assert!((effective_speed(1000, 20.0) - 50.0).abs() < 1e-9);
+        assert!((effective_speed(10, 1.0) - 10.0).abs() < 1e-9);
+        assert_eq!(effective_speed(1000, 0.0), 0.0);
+        assert_eq!(effective_speed(1000, -5.0), 0.0);
+        assert_eq!(effective_speed(1000, f64::NAN), 0.0);
+        // The ledger pays s_eff clamped FROM this same value: with no
+        // clamping in play, credits must equal tokens * (speed / bar).
+        let store = temp_store("canon");
+        store.record_job("seed", 500, 10.0, effective_speed(500, 10.0), None);
+        let bar = store.bar().unwrap();
+        let speed = effective_speed(1000, 25.0); // 40 tok/s: inside [floor, 3x bar]
+        let credits = store.record_job("alice", 1000, 25.0, speed, None);
+        assert!((credits - 1000.0 * (speed / bar)).abs() < 1e-6, "credits={credits}");
     }
 
     #[test]
