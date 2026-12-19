@@ -77,7 +77,7 @@ fn validate_register(owner: &Owner, protocol: u32, who: &str, name: &str, slots:
 
 async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
     let Some(WorkerFrame::Register { protocol, owner: who, name, slots, models, contexts,
-                                     vision }) = recv_frame(&mut socket).await
+                                     vision, version }) = recv_frame(&mut socket).await
     else {
         return;
     };
@@ -95,8 +95,10 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
         .filter(|(model, capable)| models.contains(model) && *capable)
         .collect();
     let (cmd, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let worker = match state.core.attach(WorkerState::new(
-        name, owner.name.clone(), slots, models, contexts, vision, cmd)) {
+    let mut worker_state = WorkerState::new(
+        name, owner.name.clone(), slots, models, contexts, vision, cmd);
+    worker_state.version = version.clone();
+    let worker = match state.core.attach(worker_state) {
         Ok(worker) => worker,
         Err(err) => {
             let _ = socket.send(Message::text(err.payload().to_string())).await;
@@ -104,6 +106,13 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
         }
     };
     let worker_id = worker.id.clone();
+    tracing::info!(
+        "worker {} registered (owner {}, {} slot(s), version {})",
+        worker.name,
+        worker.owner,
+        worker.slots,
+        version.as_deref().unwrap_or("unknown")
+    );
     if !send_frame(&mut socket, &ServerFrame::Registered { id: worker_id.clone() }).await {
         state.core.close_worker(&worker);
         return;

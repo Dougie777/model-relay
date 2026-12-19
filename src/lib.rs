@@ -1,5 +1,6 @@
 pub mod abuse;
 pub mod app;
+pub mod autoupdate;
 pub mod availability;
 pub mod exchange;
 pub mod images;
@@ -8,6 +9,7 @@ pub mod ledger;
 pub mod mail;
 pub mod owners;
 pub mod protocol;
+pub mod releases;
 pub mod routing;
 pub mod scheduling;
 pub mod usage;

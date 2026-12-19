@@ -174,6 +174,8 @@ and re-advertises on every connect.
 | `--slots` | `1` | Max concurrent jobs (1–8). |
 | `--models` | auto-detect | Comma-separated model IDs to advertise. |
 | `--context` | auto-detect | Declare context windows `NAME=SIZE` (e.g. `qwen4=1m`); overrides detection. |
+| `--no-auto-update` | off | Disable self-update polling (`RELAY_WORKER_AUTOUPDATE=0` also disables it). See [Worker auto-update](#worker-auto-update). |
+| `--update-interval-minutes` | `60` | Minutes between release-manifest checks (env `RELAY_WORKER_UPDATE_INTERVAL_MINUTES`). |
 
 ### 4. Call the API
 
@@ -220,6 +222,8 @@ silently under-serves. The `x-relay-preference` header still overrides the
 | `POST /slow/v1/chat/completions` | owner or guest | Same, preferring slow/leisurely workers |
 | `GET /v1/models` | owner or guest | Models currently advertised by connected workers |
 | `GET /worker` | owner | WebSocket endpoint workers dial into |
+| `GET /api/worker-release` | none | Worker release manifest (auto-generated from the releases directory) |
+| `GET /releases/{filename}` | none | Download a published worker binary listed in the manifest |
 | `GET /healthz` | none | Liveness probe |
 | `GET /` + `/static/*` | none (login page) | Embedded dashboard |
 | `POST /api/login` / `POST /api/logout` | — | Dashboard session |
@@ -241,6 +245,98 @@ derivation) — content is never stored.
   non-system message (SHA-256, system prompts skipped) — it labels requests
   with a stable dashboard client number. The hash is kept only as that label;
   no conversation content is stored.
+
+## Worker auto-update
+
+`relay-worker` updates itself from the relay: no per-machine `scp` or manual
+restart on Linux nodes.
+
+### Publishing a new worker version (operator)
+
+The relay scans its releases directory (`RELAY_RELEASES_DIR`, default
+`data/releases`; production `/opt/llm-cloud/releases`) on demand and computes
+each binary's SHA-256 automatically (cached by mtime+size). Publishing is one
+file drop — no manifest editing, no relay restart:
+
+```bash
+# 1. Build the new worker (from the branch being deployed; version comes from Cargo.toml)
+cargo build --release --bin relay-worker
+# 2. Name it relay-worker-<version>-<os>-<arch> and copy it to the releases directory
+scp target/release/relay-worker clawd@app.collinspainting.ca:/tmp/relay-worker-0.8.0-linux-x86_64
+ssh clawd@app.collinspainting.ca \
+  'sudo install -o llmcloud -g llmcloud -m 755 /tmp/relay-worker-0.8.0-linux-x86_64 \
+     /opt/llm-cloud/releases/relay-worker-0.8.0-linux-x86_64'
+# 3. Confirm the manifest advertises it (public endpoint)
+curl -s https://openmytoken.com/api/worker-release | python3 -m json.tool
+```
+
+- **The filename is the manifest**: `relay-worker-<version>-<os>-<arch>`
+  (append `.exe` for Windows). Platform key = Rust target `<os>-<arch>`:
+  `linux-x86_64`, `windows-x86_64`, `macos-aarch64`, `linux-aarch64`. Other
+  filenames in the directory are ignored.
+- The highest semver per platform is that platform's target; `latest` is the
+  highest across all platforms. Keep older builds on disk or delete them —
+  workers only ever move forward.
+- Manifest shape (`GET /api/worker-release`, public):
+  `{"schema":1,"latest":"0.8.0","protocol":2,"targets":[{"platform":"linux-x86_64","version":"0.8.0","sha256":"<64 hex>","url":"/releases/relay-worker-0.8.0-linux-x86_64","notes":"","min_protocol":2}]}`.
+  Binaries are served at `GET /releases/{filename}` (public; only files in the
+  scanned release set are servable).
+
+### How workers pick it up
+
+- Each worker polls `{relay}/api/worker-release` once at startup and then every
+  60 minutes (`--update-interval-minutes N` or env
+  `RELAY_WORKER_UPDATE_INTERVAL_MINUTES`). The URL derives from `--server`:
+  `wss://host/worker` → `https://host/api/worker-release` (plain `ws://`
+  loopback → `http://`).
+- A release is applied only when its version is **strictly newer** (numeric
+  semver: `0.10.0 > 0.9.0`), matches the worker's platform, and its
+  `min_protocol` is not above the worker's protocol.
+- **Idle gate**: the update only starts when no job is in flight (a busy
+  worker defers to the next check); the gate is re-checked after the download
+  and before the swap.
+- **Verify before anything else**: the binary streams over HTTPS into
+  `<exe>.new` while hashing; SHA-256 is compared against the manifest. On a
+  mismatch or download error the staged file is deleted, the running binary is
+  never touched, the worker logs loudly (error level), and retries with
+  exponential backoff (up to 16× the poll interval).
+- **Swap + restart**: current binary → `<exe>.prev` (rollback copy), staged →
+  `<exe>`, then on Linux/macOS the worker `exec()`s the new binary with its
+  original argv (same PID). On **Windows** a running `.exe` cannot be replaced:
+  the worker spawns the verified `<exe>.new` with the same argv and exits; the
+  new process promotes itself into the canonical path at startup.
+- The worker needs write access to the directory holding its binary; if the
+  swap fails it logs the error and keeps running the current version.
+- The worker sends its binary version in the `Register` frame (optional
+  additive field; `protocol` stays 2, old workers/relays interoperate). The
+  relay logs it and exposes it at `/api/status` → `workers[].version`; the
+  dashboard shows it next to the worker name.
+
+### Rollback
+
+One machine (manual, using the `.prev` copy kept from the last update):
+
+```bash
+mv relay-worker relay-worker.broken && mv relay-worker.prev relay-worker && chmod +x relay-worker
+# restart the worker (systemd / supervisor)
+```
+
+Auto-update is forward-only (monotonic): workers never downgrade on their own.
+To revert the fleet, publish a **higher** version number built from the old
+code (e.g. `0.8.1`).
+
+### Opt-out and tuning
+
+| Control | Effect |
+|---|---|
+| `--no-auto-update` flag | Disable self-update for this worker |
+| `RELAY_WORKER_AUTOUPDATE=0` (`false`/`off`/`no` also accepted) | Same, via environment |
+| `--update-interval-minutes N` / `RELAY_WORKER_UPDATE_INTERVAL_MINUTES=N` | Poll interval in minutes, default 60 |
+| `RELAY_RELEASES_DIR` (relay side) | Releases directory, default `data/releases` |
+
+Every check and update attempt is logged (`release check: up to date …`,
+`downloading …`, `sha256 verified`, `swapped …`, `restarting …`) with its
+result, so `journalctl -u <worker>` / the worker log tells the whole story.
 
 ## Security notes
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -52,6 +53,13 @@ struct Cli {
     /// vision support by probing the backend itself.
     #[arg(long, value_delimiter = ',')]
     vision: Vec<String>,
+    /// Disable self-update polling (also: RELAY_WORKER_AUTOUPDATE=0)
+    #[arg(long)]
+    no_auto_update: bool,
+    /// Minutes between worker-release manifest checks (default 60; env
+    /// RELAY_WORKER_UPDATE_INTERVAL_MINUTES)
+    #[arg(long)]
+    update_interval_minutes: Option<u64>,
 }
 
 fn valid_server(server: &str) -> bool {
@@ -173,6 +181,15 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
         .init();
 
+    // If an earlier update launched us from a staged `<exe>.new` copy
+    // (Windows path — a running .exe cannot be replaced in place), move the
+    // staged binary into its canonical location now.
+    if let Ok(current) = std::env::current_exe() {
+        if let Some(promoted) = relay::autoupdate::promote_pending_update(&current) {
+            tracing::info!("promoted staged update into {}", promoted.display());
+        }
+    }
+
     let client = reqwest::Client::builder()
         // Hard limits so a wedged local backend cannot hold a job forever:
         // - 10s to connect and receive response headers (llama-swap/llama.cpp
@@ -183,6 +200,35 @@ async fn main() -> Result<()> {
         .read_timeout(Duration::from_secs(60))
         .build()
         .context("cannot build the HTTP client")?;
+
+    // In-flight job counter shared with the auto-update task: updates are
+    // only applied when no job is running.
+    let busy = relay::autoupdate::BusyCounter::new();
+    if relay::autoupdate::autoupdate_enabled(cli.no_auto_update) {
+        let env_interval = std::env::var(relay::autoupdate::ENV_INTERVAL_MINUTES).ok();
+        let minutes = relay::autoupdate::resolve_interval_minutes(
+            cli.update_interval_minutes, env_interval.as_deref());
+        match (relay::autoupdate::manifest_url(&cli.server), std::env::current_exe()) {
+            (Some(manifest_url), Ok(exe)) => {
+                let cfg = relay::autoupdate::UpdateConfig {
+                    manifest_url,
+                    interval: Duration::from_secs(minutes.saturating_mul(60)),
+                    exe,
+                    args: std::env::args_os().skip(1).collect(),
+                    current_version: env!("CARGO_PKG_VERSION").to_string(),
+                };
+                tracing::info!(
+                    "auto-update enabled: polling {} every {minutes} min (current version {})",
+                    cfg.manifest_url, cfg.current_version
+                );
+                tokio::spawn(relay::autoupdate::update_loop(client.clone(), cfg, busy.clone()));
+            }
+            (None, _) => tracing::warn!("auto-update enabled but no manifest URL for --server; updates disabled"),
+            (_, Err(err)) => tracing::warn!("auto-update enabled but cannot resolve the executable path ({err}); updates disabled"),
+        }
+    } else {
+        tracing::info!("worker auto-update disabled");
+    }
     let mut models = cli.models.clone();
     if models.is_empty() {
         models = detect_models(&client, &cli.backend).await?;
@@ -244,7 +290,7 @@ async fn main() -> Result<()> {
     let mut backoff = Duration::from_secs(1);
     loop {
         match run_connection(&endpoint, &cli, &password, &name, slots, &models, &contexts,
-                             &vision, &client).await {
+                             &vision, &client, &busy).await {
             Ok(()) => {
                 tracing::warn!("disconnected from the relay; reconnecting");
                 backoff = Duration::from_secs(1);
@@ -260,7 +306,8 @@ async fn main() -> Result<()> {
 async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, slots: u32,
                         models: &[String], contexts: &HashMap<String, u64>,
                         vision: &HashMap<String, bool>,
-                        client: &reqwest::Client) -> Result<()> {
+                        client: &reqwest::Client,
+                        busy: &Arc<relay::autoupdate::BusyCounter>) -> Result<()> {
     let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert("Authorization",
         HeaderValue::from_str(&format!("Bearer {password}"))?);
@@ -278,6 +325,7 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
         models: models.to_vec(),
         contexts: contexts.clone(),
         vision: vision.clone(),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     if ws.send(Message::text(serde_json::to_string(&register)?)).await.is_err() {
         bail!("could not send the registration frame");
@@ -316,8 +364,16 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
                             Ok(ServerFrame::Job { id, body }) => {
                                 let job_id = id.clone();
                                 let tx = frame_tx.clone();
-                                let handle = tokio::spawn(proxy_job(
-                                    id, body, cli.backend.clone(), client.clone(), tx));
+                                // Hold a busy guard for the lifetime of the
+                                // job (dropped on completion or abort) so the
+                                // auto-updater knows when the worker is idle.
+                                let guard = busy.guard();
+                                let backend = cli.backend.clone();
+                                let job_client = client.clone();
+                                let handle = tokio::spawn(async move {
+                                    let _guard = guard;
+                                    proxy_job(id, body, backend, job_client, tx).await;
+                                });
                                 jobs.insert(job_id, handle);
                             }
                             Ok(ServerFrame::Cancel { id }) => {

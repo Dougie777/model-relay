@@ -21,9 +21,18 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
     path
 }
 
+fn temp_releases_dir(tag: &str) -> std::path::PathBuf {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("model-relay-e2e-releases-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 struct Server {
     port: u16,
     path: std::path::PathBuf,
+    releases: std::path::PathBuf,
     ledger: Arc<relay::ledger::LedgerStore>,
     exchange: Arc<relay::exchange::ExchangeStore>,
 }
@@ -76,12 +85,15 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap());
     let server_ledger = ledger.clone();
     let server_exchange = exchange.clone();
+    let releases_dir = temp_releases_dir(tag);
+    let releases = Arc::new(relay::releases::ReleaseStore::open(&releases_dir).unwrap());
     let state = AppState::new(
         RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse),
         registry,
         keys,
         usage,
         ledger,
+        releases,
         Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None,
             admin_owners: vec![], public_url: "http://127.0.0.1".to_string() },
         None,
@@ -91,7 +103,7 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
-    Server { port, path, ledger: server_ledger, exchange: server_exchange }
+    Server { port, path, releases: releases_dir, ledger: server_ledger, exchange: server_exchange }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -113,7 +125,8 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
     let Ok((mut ws, _response)) = connect_async(request).await else { return };
 
     let register = WorkerFrame::Register { protocol: PROTOCOL, owner, name, slots: 2, models,
-                                           contexts, vision: vision.clone() };
+                                           contexts, vision: vision.clone(),
+                                           version: Some("0.7.0-test".to_string()) };
     if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
         return;
     }
@@ -1369,6 +1382,7 @@ async fn admin_owner_sees_network_but_user_does_not() {
     let state = AppState::new(
         RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse),
         registry, keys, usage, ledger,
+        Arc::new(relay::releases::ReleaseStore::open(temp_releases_dir("admin")).unwrap()),
         Config {
             dashboard_password: "dashboard-password-123".to_string(),
             api_token: None,
@@ -1408,4 +1422,88 @@ async fn admin_owner_sees_network_but_user_does_not() {
     assert!(status["my_stats"]["owner"].as_str() == Some("bob"));
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn worker_release_manifest_and_binary_serving() {
+    let server = start_server("releases", &[]).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    // Empty releases directory: valid manifest with no targets.
+    let manifest: Value = client.get(format!("{base}/api/worker-release"))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(manifest["targets"].as_array().map(|a| a.len()), Some(0));
+    assert_eq!(manifest["schema"], 1);
+    assert_eq!(manifest["protocol"], PROTOCOL);
+
+    // Operator publishes a binary by dropping a file into the directory.
+    let payload = b"\x7fELF fake relay-worker binary payload for release tests".to_vec();
+    let name = "relay-worker-9.9.9-linux-x86_64";
+    std::fs::write(server.releases.join(name), &payload).unwrap();
+    std::fs::write(server.releases.join("relay-worker-9.9.9-windows-x86_64.exe"), b"win-payload").unwrap();
+    std::fs::write(server.releases.join("notes.txt"), b"not a release").unwrap();
+
+    let response = client.get(format!("{base}/api/worker-release")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let manifest: Value = response.json().await.unwrap();
+    assert_eq!(manifest["latest"], "9.9.9");
+    assert_eq!(manifest["protocol"], PROTOCOL);
+    let targets = manifest["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    let linux = targets.iter().find(|t| t["platform"] == "linux-x86_64").expect("linux target");
+    assert_eq!(linux["version"], "9.9.9");
+    assert_eq!(linux["sha256"], relay::releases::sha256_hex(&payload));
+    assert_eq!(linux["url"], format!("/releases/{name}"));
+    assert_eq!(linux["min_protocol"], PROTOCOL);
+    let windows = targets.iter().find(|t| t["platform"] == "windows-x86_64").expect("windows target");
+    assert_eq!(windows["url"], "/releases/relay-worker-9.9.9-windows-x86_64.exe");
+
+    // Binary download returns the exact bytes with an octet-stream type.
+    let response = client.get(format!("{base}/releases/{name}")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers().get(reqwest::header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(response.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Files outside the release set are not servable (allowlist, not a
+    // directory listing): unknown names, non-release files, traversal.
+    for bad in ["nope", "notes.txt", "relay-worker-0.0.1-linux-x86_64"] {
+        let response = client.get(format!("{base}/releases/{bad}")).send().await.unwrap();
+        assert_eq!(response.status(), 404, "{bad}");
+    }
+    let response = client.get(format!("{base}/releases/..%2Fnotes.txt")).send().await.unwrap();
+    assert_eq!(response.status(), 404);
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("not a release"));
+
+    let _ = std::fs::remove_dir_all(&server.releases);
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn worker_version_reported_in_status() {
+    let server = start_server("workerver", &[("alice", "alice-password-123")]).await;
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel(1);
+    let url = format!("ws://127.0.0.1:{}/worker", server.port);
+    tokio::spawn(fake_worker(
+        url, key, "alice".to_string(), "alice-node".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "ok".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+
+    let cookie = dashboard_cookie(server.port).await;
+    let client = reqwest::Client::new();
+    let status: Value = client
+        .get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie)
+        .send().await.unwrap().json().await.unwrap();
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-node").expect("worker listed in status");
+    assert_eq!(worker["version"], "0.7.0-test");
+
+    let _ = std::fs::remove_file(&server.path);
 }

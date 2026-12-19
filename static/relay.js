@@ -766,6 +766,13 @@ function renderWorkerTable(workers, data) {
     });
     const nameCell = document.createElement('span');
     nameCell.append(document.createTextNode(worker.name));
+    if (worker.version) {
+      const versionTag = document.createElement('span');
+      versionTag.className = 'tag muted';
+      versionTag.textContent = 'v' + worker.version;
+      versionTag.title = 'relay-worker version reported at registration';
+      nameCell.append(document.createTextNode(' '), versionTag);
+    }
     if (worker.last_client) {
       const known = (data.client_map || []).find(entry => entry.client === worker.last_client);
       const chip = clientChip(worker.last_client, known ? known.key : null);

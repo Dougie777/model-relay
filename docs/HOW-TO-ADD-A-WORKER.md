@@ -72,6 +72,15 @@ drops. Keep the terminal open for a first test, then install it as a service
 | `--name` | hostname | Friendly machine name on the dashboard |
 | `--slots` | `1` | Max simultaneous jobs (1-8) |
 | `--context` | auto-detect | Pin a context window as `NAME=SIZE` (e.g. `qwen4=1m` or `my-model=262144`); comma-separate for several. Auto-detection covers llama.cpp/llama-swap and Ollama backends |
+| `--no-auto-update` | off | Disable self-update polling (`RELAY_WORKER_AUTOUPDATE=0` also disables it) |
+| `--update-interval-minutes` | `60` | Minutes between release-manifest checks (env `RELAY_WORKER_UPDATE_INTERVAL_MINUTES`) |
+
+Once installed, the worker updates itself from the relay's release manifest
+(`GET /api/worker-release`) when a newer build is published for its platform —
+checked at startup and every 60 minutes, applied only while idle after a
+SHA-256 check, keeping the previous binary as `<exe>.prev`. See
+[Worker auto-update](../README.md#worker-auto-update) for the operator publish
+procedure, rollback, and opt-out.
 
 **Always pin `--models` on multi-model launchers.** Auto-detect reads the
 backend's `/v1/models`, which on a multi-model launcher lists *every*

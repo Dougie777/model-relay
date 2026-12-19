@@ -20,6 +20,7 @@ use crate::usage::UsageStore;
 
 mod api;
 mod dashboard;
+mod release;
 mod worker;
 
 pub use api::{chat_completions, list_models, healthz};
@@ -29,6 +30,7 @@ pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_own
                     verify_email, resend_verification, forgot_password, reset_password,
                     toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision,
                     signup_agent, verify_email_code, get_agent_key};
+pub use release::{worker_release_manifest, release_binary};
 pub use worker::worker_upgrade;
 
 pub fn epoch_secs() -> f64 {
@@ -54,6 +56,8 @@ pub struct AppState {
     pub keys: Arc<KeyRegistry>,
     pub usage: Arc<UsageStore>,
     pub ledger: Arc<crate::ledger::LedgerStore>,
+    /// Worker release directory scanner (manifest + binary downloads).
+    pub releases: Arc<crate::releases::ReleaseStore>,
     pub config: Arc<Config>,
     /// Transactional mailer (verification + reset emails). None when SMTP
     /// credentials are not configured; handlers degrade gracefully.
@@ -61,10 +65,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(core: Arc<RelayCore>, registry: Arc<Registry>, keys: Arc<KeyRegistry>,
                usage: Arc<UsageStore>, ledger: Arc<crate::ledger::LedgerStore>,
+               releases: Arc<crate::releases::ReleaseStore>,
                config: Config, mail: Option<Mailer>) -> Self {
-        Self { core, registry, keys, usage, ledger, config: Arc::new(config),
+        Self { core, registry, keys, usage, ledger, releases, config: Arc::new(config),
                mail: mail.map(Arc::new) }
     }
 }
@@ -185,6 +191,8 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/worker", get(worker_upgrade))
         .route("/healthz", get(healthz))
+        .route("/api/worker-release", get(worker_release_manifest))
+        .route("/releases/{name}", get(release_binary))
         .route("/", get(index_page))
         .route("/static/relay.css", get(relay_css))
         .route("/static/relay.js", get(relay_js))

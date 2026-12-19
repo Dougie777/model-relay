@@ -129,6 +129,10 @@ pub enum WorkerFrame {
         /// Workers that don't send this field are assumed text-only.
         #[serde(default)]
         vision: HashMap<String, bool>,
+        /// Worker binary version (semver, `CARGO_PKG_VERSION`). Optional and
+        /// additive: older workers omit it, older relays ignore it.
+        #[serde(default)]
+        version: Option<String>,
     },
     Stats {
         id: String,

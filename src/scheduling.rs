@@ -342,6 +342,9 @@ pub struct WorkerState {
     pub id: String,
     pub name: String,
     pub owner: String,
+    /// Worker binary version reported in the Register frame (None for old
+    /// workers that don't send it). Set before `attach`, read-only after.
+    pub version: Option<String>,
     pub slots: u32,
     pub models: Vec<String>,
     pub contexts: HashMap<String, u64>,
@@ -395,6 +398,7 @@ impl WorkerState {
             id: String::new(),
             name,
             owner,
+            version: None,
             slots,
             models,
             contexts,
@@ -2493,6 +2497,7 @@ impl RelayCore {
             };
             serde_json::json!({
                 "id": worker.id, "name": worker.name, "owner": worker.owner,
+                "version": worker.version,
                 "models": worker.models,
                 "vision": vision,
                 "cache": cache,

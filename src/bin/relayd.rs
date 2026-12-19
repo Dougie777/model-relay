@@ -75,6 +75,13 @@ async fn main() -> Result<()> {
         Err(err) => anyhow::bail!("cannot open abuse file {abuse_file}: {err}"),
     };
     let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse);
+    let releases_dir = std::env::var("RELAY_RELEASES_DIR")
+        .unwrap_or_else(|_| "data/releases".to_string());
+    let releases = match relay::releases::ReleaseStore::open(&releases_dir) {
+        Ok(store) => Arc::new(store),
+        Err(err) => anyhow::bail!("cannot open releases directory {releases_dir}: {err}"),
+    };
+    tracing::info!("worker releases directory: {releases_dir}");
     if let Ok(raw) = std::env::var("RELAY_COOLDOWN_MINUTES") {
         match raw.trim().parse::<u64>() {
             Ok(minutes) => {
@@ -108,6 +115,7 @@ async fn main() -> Result<()> {
         keys,
         usage,
         ledger,
+        releases,
         Config { dashboard_password, api_token, admin_owners, public_url },
         mail,
     );
