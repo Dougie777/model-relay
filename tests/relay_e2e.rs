@@ -808,6 +808,78 @@ async fn prefill_and_effective_speeds_reported_per_worker() {
 }
 
 #[tokio::test]
+async fn owner_time_allocation_reported_per_owner_and_per_worker() {
+    let server = start_server("timealloc",
+        &[("alice", "alice-password-123"), ("bob", "bob-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    // Alice's worker reports 0.25s time-to-first-token per job (5 prompt
+    // tokens, 10 completion tokens, 1.0s wall clock => 25% prefill / 75%
+    // generation).
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["timealloc-model".to_string()], HashMap::new(), "ttft:0.25".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+    // Bob's worker connects too, so scoping can be asserted.
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _bob_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        bob_key.clone(), "bob".to_string(), "bob-gpu".to_string(),
+        vec!["timealloc-model".to_string()], HashMap::new(), "ttft:0.5".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({"model": "timealloc-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+
+    // Alice's scoped dashboard carries her time allocation: one measured job,
+    // 0.25s prefill + 0.75s generation.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let alloc = &status["time_allocation"];
+    assert_eq!(alloc["jobs"], 1);
+    assert!((alloc["prefill_secs"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((alloc["generation_secs"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    assert!((alloc["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((alloc["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    // 5 prompt tokens / 0.25s prefill; 10 completion tokens / 0.75s generation.
+    assert!((alloc["prefill_tok_s"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!((alloc["generation_tok_s"].as_f64().unwrap() - 10.0 / 0.75).abs() < 1e-6);
+    // Scoping: bob's worker is NOT in alice's breakdown.
+    let rows = alloc["workers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "alice-gpu");
+    // Per-worker timing is on the worker entry too (admin/owner worker list).
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("alice's worker listed");
+    assert!((worker["timing"]["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((worker["timing"]["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+
+    // Bob's view has his own worker but zero measured jobs: nulls, not NaN,
+    // and no alice data leaking in.
+    let bob_cookie = owner_cookie(server.port, "bob", "bob-password-1").await;
+    let bob_status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(bob_status["time_allocation"]["jobs"], 0);
+    assert!(bob_status["time_allocation"]["prefill_pct"].is_null());
+    assert!(bob_status["time_allocation"]["generation_pct"].is_null());
+    let bob_rows = bob_status["time_allocation"]["workers"].as_array().unwrap();
+    assert_eq!(bob_rows.len(), 1);
+    assert_eq!(bob_rows[0]["name"], "bob-gpu");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn cookie_authenticates_openai_endpoints_without_bearer() {
     let server = start_server("cookie-auth", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);

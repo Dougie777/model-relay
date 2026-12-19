@@ -294,6 +294,81 @@ fn capacity_estimate(owner_score: f64, network_availability_total: f64,
     )
 }
 
+/// Owner-level time allocation from the per-worker timing aggregates the
+/// core status carries (see `scheduling::Timing`). Pure math over worker
+/// JSON, split out for testability: sums measured job time across the
+/// owner's own servers and derives the prefill/generation split, average
+/// speeds, and the token-weighted cache hit rate. Everything null-safe:
+/// no measured time yet => nulls, never NaN.
+///
+/// Honesty note: cache-read time is NOT measured separately — the backend
+/// reports cached-token counts but no cache timing, so cached prefill stays
+/// part of TTFT and the cache surfaces here as a hit rate, not a time slice.
+fn owner_time_allocation(workers: &[Value]) -> Value {
+    let field_u64 = |worker: &Value, group: &str, key: &str| {
+        worker.get(group).and_then(|section| section.get(key)).and_then(Value::as_u64).unwrap_or(0)
+    };
+    let field_f64 = |worker: &Value, group: &str, key: &str| {
+        worker.get(group).and_then(|section| section.get(key)).and_then(Value::as_f64).unwrap_or(0.0)
+    };
+    let field_value = |worker: &Value, group: &str, key: &str| {
+        worker.get(group).and_then(|section| section.get(key)).cloned().unwrap_or(Value::Null)
+    };
+    let mut jobs = 0u64;
+    let mut prefill_secs = 0f64;
+    let mut generation_secs = 0f64;
+    let mut prefill_tokens = 0u64;
+    let mut generation_tokens = 0u64;
+    let mut prompt_tokens = 0u64;
+    let mut cached_tokens = 0u64;
+    let mut per_worker: Vec<Value> = Vec::with_capacity(workers.len());
+    for worker in workers {
+        jobs += field_u64(worker, "timing", "jobs");
+        prefill_secs += field_f64(worker, "timing", "prefill_secs");
+        generation_secs += field_f64(worker, "timing", "generation_secs");
+        prefill_tokens += field_u64(worker, "timing", "prefill_tokens");
+        generation_tokens += field_u64(worker, "timing", "generation_tokens");
+        prompt_tokens += field_u64(worker, "cache", "prompt_tokens");
+        cached_tokens += field_u64(worker, "cache", "cached_tokens");
+        per_worker.push(json!({
+            "name": worker.get("name").and_then(Value::as_str).unwrap_or("unknown"),
+            "jobs": field_u64(worker, "timing", "jobs"),
+            "prefill_secs": field_f64(worker, "timing", "prefill_secs"),
+            "generation_secs": field_f64(worker, "timing", "generation_secs"),
+            "prefill_pct": field_value(worker, "timing", "prefill_pct"),
+            "generation_pct": field_value(worker, "timing", "generation_pct"),
+            "prefill_tok_s": field_value(worker, "timing", "prefill_tok_s"),
+            "generation_tok_s": field_value(worker, "timing", "generation_tok_s"),
+            "cache_hit_rate": field_value(worker, "cache", "hit_rate"),
+        }));
+    }
+    let total_secs = prefill_secs + generation_secs;
+    let fraction = |part: f64, whole: f64| -> Value {
+        if whole > 0.0 && part.is_finite() { json!(part / whole) } else { Value::Null }
+    };
+    let throughput = |tokens: u64, secs: f64| -> Value {
+        if tokens > 0 && secs > 0.0 && secs.is_finite() {
+            json!(tokens as f64 / secs)
+        } else {
+            Value::Null
+        }
+    };
+    json!({
+        "jobs": jobs,
+        "prefill_secs": prefill_secs,
+        "generation_secs": generation_secs,
+        "prefill_pct": fraction(prefill_secs, total_secs),
+        "generation_pct": fraction(generation_secs, total_secs),
+        // Ratio-of-sums across the owner's measured jobs (not mean-of-ratios).
+        "prefill_tok_s": throughput(prefill_tokens, prefill_secs),
+        "generation_tok_s": throughput(generation_tokens, generation_secs),
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_hit_rate": fraction(cached_tokens as f64, prompt_tokens as f64),
+        "workers": per_worker,
+    })
+}
+
 /// Build the full scoped dashboard payload for one owner: their keys +
 /// usage, their ledger/contribution stats (contributed vs withdrawn,
 /// own-server vs other-server split), their workers, and their activity.
@@ -311,9 +386,17 @@ fn owner_status(state: &AppState, name: &str) -> Value {
     let other_workers: Vec<Value> = workers.iter()
         .filter(|w| w.get("owner").and_then(Value::as_str) != Some(name))
         .cloned().collect();
-    object.insert("own_workers".to_string(), Value::Array(own_workers));
+    object.insert("own_workers".to_string(), Value::Array(own_workers.clone()));
     object.insert("other_workers".to_string(), Value::Array(other_workers));
     object.insert("workers".to_string(), Value::Array(workers));
+
+    // Server time allocation (Dec 19 2026, Doug): % of measured job time in
+    // prefill (time-to-first-token) vs generation — total across this owner's
+    // servers plus a per-server breakdown — with average prefill/generation
+    // speeds and the cache hit rate. Cache-read time is not measured
+    // separately (cached prefill is part of TTFT), so the cache appears as a
+    // hit rate, not a fabricated time slice. Only this owner's workers count.
+    object.insert("time_allocation".to_string(), owner_time_allocation(&own_workers));
 
     // Activity: only requests this owner made (as caller).
     let activity = object.get("activity").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -857,7 +940,100 @@ pub async fn set_cooldown(State(state): State<AppState>, headers: HeaderMap,
 
 #[cfg(test)]
 mod tests {
-    use super::capacity_estimate;
+    use super::{capacity_estimate, owner_time_allocation};
+    use serde_json::{json, Value};
+
+    /// Worker JSON shaped exactly like the core status payload (timing +
+    /// cache blocks), for exercising the owner aggregation offline.
+    fn worker_json(name: &str, jobs: u64, prefill_secs: f64, generation_secs: f64,
+                   prefill_tokens: u64, generation_tokens: u64,
+                   prompt_tokens: u64, cached_tokens: u64) -> Value {
+        let total = prefill_secs + generation_secs;
+        let fraction = |part: f64| if total > 0.0 { json!(part / total) } else { Value::Null };
+        let throughput = |tokens: u64, secs: f64| {
+            if tokens > 0 && secs > 0.0 { json!(tokens as f64 / secs) } else { Value::Null }
+        };
+        json!({
+            "name": name,
+            "timing": {
+                "jobs": jobs,
+                "prefill_secs": prefill_secs,
+                "generation_secs": generation_secs,
+                "prefill_tokens": prefill_tokens,
+                "generation_tokens": generation_tokens,
+                "prefill_pct": fraction(prefill_secs),
+                "generation_pct": fraction(generation_secs),
+                "prefill_tok_s": throughput(prefill_tokens, prefill_secs),
+                "generation_tok_s": throughput(generation_tokens, generation_secs),
+            },
+            "cache": {
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
+                "hit_rate": if prompt_tokens > 0 {
+                    json!(cached_tokens as f64 / prompt_tokens as f64)
+                } else { Value::Null },
+            },
+        })
+    }
+
+    #[test]
+    fn owner_time_allocation_sums_workers_and_splits_time() {
+        let workers = vec![
+            worker_json("gpu-a", 2, 1.0, 3.0, 200, 60, 400, 100),
+            worker_json("gpu-b", 1, 0.5, 1.5, 100, 20, 200, 50),
+        ];
+        let alloc = owner_time_allocation(&workers);
+        assert_eq!(alloc["jobs"], 3);
+        assert!((alloc["prefill_secs"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert!((alloc["generation_secs"].as_f64().unwrap() - 4.5).abs() < 1e-9);
+        assert!((alloc["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        assert!((alloc["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        // Ratio-of-sums: 300 prompt tokens / 1.5s prefill, 80 completion /
+        // 4.5s generation.
+        assert!((alloc["prefill_tok_s"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert!((alloc["generation_tok_s"].as_f64().unwrap() - 80.0 / 4.5).abs() < 1e-9);
+        assert_eq!(alloc["prompt_tokens"], 600);
+        assert_eq!(alloc["cached_tokens"], 150);
+        assert!((alloc["cache_hit_rate"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        // Per-worker breakdown carried alongside the totals.
+        let rows = alloc["workers"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "gpu-a");
+        assert!((rows[0]["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        assert!((rows[1]["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert!((rows[0]["cache_hit_rate"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn owner_time_allocation_without_measured_time_is_null_not_nan() {
+        // No workers at all.
+        let alloc = owner_time_allocation(&[]);
+        assert_eq!(alloc["jobs"], 0);
+        assert!(alloc["prefill_pct"].is_null());
+        assert!(alloc["generation_pct"].is_null());
+        assert!(alloc["prefill_tok_s"].is_null());
+        assert!(alloc["generation_tok_s"].is_null());
+        assert!(alloc["cache_hit_rate"].is_null());
+        assert_eq!(alloc["workers"].as_array().unwrap().len(), 0);
+
+        // Worker connected but no measured jobs yet: nulls everywhere,
+        // never NaN, never a fabricated zero-percent split.
+        let alloc = owner_time_allocation(&[worker_json("idle", 0, 0.0, 0.0, 0, 0, 0, 0)]);
+        assert!(alloc["prefill_pct"].is_null());
+        assert!(alloc["generation_pct"].is_null());
+        assert!(alloc["cache_hit_rate"].is_null());
+        let rows = alloc["workers"].as_array().unwrap();
+        assert_eq!(rows[0]["prefill_pct"], Value::Null);
+        assert_eq!(rows[0]["cache_hit_rate"], Value::Null);
+    }
+
+    #[test]
+    fn owner_time_allocation_cache_hit_rate_is_zero_not_null_with_cold_prompts() {
+        // Prompt tokens reported but nothing cached: a real 0% hit rate
+        // (null would hide the fact that caching was measured and missed).
+        let alloc = owner_time_allocation(&[worker_json("w", 1, 1.0, 1.0, 10, 10, 100, 0)]);
+        assert_eq!(alloc["cache_hit_rate"].as_f64(), Some(0.0));
+    }
 
     #[test]
     fn capacity_estimate_splits_idle_capacity_proportionally() {

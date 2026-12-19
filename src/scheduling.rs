@@ -368,6 +368,10 @@ pub struct WorkerState {
     speed: Mutex<Speed>,
     /// Prompt-cache statistics for the dashboard (see CacheStats).
     cache_stats: Mutex<CacheStats>,
+    /// Time-allocation totals (see Timing): prefill vs generation seconds
+    /// across measured jobs. Powers the owner dashboard's "where does my
+    /// compute time go" view.
+    timing: Mutex<Timing>,
 }
 
 impl WorkerState {
@@ -397,6 +401,7 @@ impl WorkerState {
             record: Mutex::new(None),
             speed: Mutex::new(Speed::default()),
             cache_stats: Mutex::new(CacheStats::default()),
+            timing: Mutex::new(Timing::default()),
         }
     }
 
@@ -496,6 +501,19 @@ impl WorkerState {
         let mut guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
         guard.record_prefill(value);
     }
+
+    /// Accumulate one measured job's time split (see Timing). `generation_secs`
+    /// is seconds − ttft; both are sanity-checked inside `Timing::record`.
+    fn record_timing(&self, ttft: f64, generation_secs: f64, prompt: Option<u64>,
+                     completion: u64) {
+        let mut guard = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record(ttft, generation_secs, prompt, completion);
+    }
+
+    /// Copy of this worker's time-allocation totals (see Timing).
+    fn timing_view(&self) -> Timing {
+        *self.timing.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Display-time effective speed: the speed credits are actually paid on.
@@ -583,6 +601,73 @@ impl CacheStats {
             }
         }
     }
+}
+
+/// Per-worker time allocation: how much measured job time went into prefill
+/// (time-to-first-token) vs generation (seconds − ttft), fed by the Stats
+/// frames newer workers send. Only jobs with a usable ttft contribute
+/// (streaming jobs whose first content token arrived before completion);
+/// non-streaming jobs cannot be split and are left out rather than guessed.
+///
+/// Cache-read time is NOT measured separately here: the local backend
+/// protocol (OpenAI-style usage) reports cached-token COUNTS but no cache
+/// timing, so cached prefill stays part of TTFT. The cache is surfaced via
+/// `CacheStats` hit rate instead of a fabricated "cache time" slice.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timing {
+    /// Chat jobs with a usable ttft measurement.
+    pub jobs: u64,
+    /// Total seconds spent in prefill (sum of ttft_secs).
+    pub prefill_secs: f64,
+    /// Total seconds spent generating (sum of seconds − ttft_secs).
+    pub generation_secs: f64,
+    /// Completion tokens produced by the measured jobs (generation-throughput
+    /// numerator, so owner-level speeds are ratio-of-sums, not mean-of-ratios).
+    pub generation_tokens: u64,
+    /// Prompt tokens processed by the measured jobs (prefill-throughput
+    /// numerator; includes cached tokens, which are prefilled inside TTFT).
+    pub prefill_tokens: u64,
+}
+
+impl Timing {
+    fn record(&mut self, ttft: f64, generation_secs: f64, prompt: Option<u64>, completion: u64) {
+        if !ttft.is_finite() || ttft <= 0.0 || !generation_secs.is_finite() || generation_secs < 0.0 {
+            return;
+        }
+        self.jobs += 1;
+        self.prefill_secs += ttft;
+        self.generation_secs += generation_secs;
+        self.generation_tokens += completion;
+        self.prefill_tokens += prompt.unwrap_or(0);
+    }
+}
+
+/// JSON view of one worker's time allocation. Percentages and speeds are
+/// null until there is measured job time (no usable ttft samples yet) —
+/// never NaN, never a guess.
+fn timing_json(timing: &Timing) -> serde_json::Value {
+    let total = timing.prefill_secs + timing.generation_secs;
+    let fraction = |part: f64| if total > 0.0 && part.is_finite() {
+        serde_json::json!(part / total)
+    } else {
+        serde_json::Value::Null
+    };
+    let throughput = |tokens: u64, secs: f64| if tokens > 0 && secs > 0.0 && secs.is_finite() {
+        serde_json::json!(tokens as f64 / secs)
+    } else {
+        serde_json::Value::Null
+    };
+    serde_json::json!({
+        "jobs": timing.jobs,
+        "prefill_secs": timing.prefill_secs,
+        "generation_secs": timing.generation_secs,
+        "prefill_tokens": timing.prefill_tokens,
+        "generation_tokens": timing.generation_tokens,
+        "prefill_pct": fraction(timing.prefill_secs),
+        "generation_pct": fraction(timing.generation_secs),
+        "prefill_tok_s": throughput(timing.prefill_tokens, timing.prefill_secs),
+        "generation_tok_s": throughput(timing.generation_tokens, timing.generation_secs),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1104,6 +1189,14 @@ impl RelayCore {
                         core.workers.get(&lease.worker).cloned()
                     } {
                         worker.record_prefill(prompt as f64 / ttft);
+                        // Time-allocation totals (owner dashboard, Dec 19
+                        // 2026): the same ttft splits this job's wall clock
+                        // into prefill (ttft) and generation (seconds − ttft).
+                        // Guarded by the job budget like the speed samples so
+                        // a wedged worker cannot poison the split.
+                        if seconds.is_finite() && seconds <= JOB.as_secs_f64() {
+                            worker.record_timing(ttft, seconds - ttft, Some(prompt), tokens);
+                        }
                     }
                 }
             }
@@ -2270,6 +2363,11 @@ impl RelayCore {
                 // speed credits are actually paid on. Nulls = no samples yet.
                 "prefill_avg": prefill_avg, "raw_avg": raw_avg,
                 "effective_avg": effective_avg, "bar": bar,
+                // Time allocation (owner dashboard, Dec 19 2026): measured
+                // prefill vs generation seconds + percentages + speeds for
+                // this worker. Cache-read time is not measured separately;
+                // see the cache.hit_rate above.
+                "timing": timing_json(&worker.timing_view()),
                 "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
@@ -2491,6 +2589,134 @@ mod speed_tests {
         let last = (OWNER_SAMPLES + 5) as f64;
         assert_eq!(speed.prefill.front(), Some(&first));
         assert_eq!(speed.prefill.back(), Some(&last));
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("sched-timing-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn timing_accumulates_prefill_and_generation() {
+        let mut timing = Timing::default();
+        timing.record(0.25, 0.75, Some(5), 10);
+        timing.record(1.0, 3.0, Some(100), 40);
+        assert_eq!(timing.jobs, 2);
+        assert!((timing.prefill_secs - 1.25).abs() < 1e-9);
+        assert!((timing.generation_secs - 3.75).abs() < 1e-9);
+        assert_eq!(timing.prefill_tokens, 105);
+        assert_eq!(timing.generation_tokens, 50);
+        // A job without usage info still splits time; token counts stay 0.
+        timing.record(0.5, 0.5, None, 7);
+        assert_eq!(timing.jobs, 3);
+        assert_eq!(timing.prefill_tokens, 105);
+        assert_eq!(timing.generation_tokens, 57);
+    }
+
+    #[test]
+    fn timing_rejects_insane_values() {
+        let mut timing = Timing::default();
+        timing.record(f64::NAN, 1.0, None, 1);
+        timing.record(0.0, 1.0, None, 1);
+        timing.record(-1.0, 1.0, None, 1);
+        timing.record(1.0, f64::INFINITY, None, 1);
+        timing.record(1.0, -1.0, None, 1);
+        assert_eq!(timing.jobs, 0, "insane splits rejected");
+        // Zero generation time is legitimate (prefill-only job); negative is
+        // not.
+        timing.record(1.0, 0.0, None, 0);
+        assert_eq!(timing.jobs, 1);
+    }
+
+    #[test]
+    fn timing_json_is_null_until_there_is_measured_time() {
+        let empty = timing_json(&Timing::default());
+        assert_eq!(empty["jobs"], 0);
+        assert!(empty["prefill_pct"].is_null(), "no measurement => null, never NaN");
+        assert!(empty["generation_pct"].is_null());
+        assert!(empty["prefill_tok_s"].is_null());
+        assert!(empty["generation_tok_s"].is_null());
+
+        let mut timing = Timing::default();
+        timing.record(0.5, 1.5, Some(100), 30);
+        let json = timing_json(&timing);
+        assert!((json["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        assert!((json["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert!((json["prefill_tok_s"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert!((json["generation_tok_s"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+    }
+
+    /// Minimal RelayCore (same shape as the contribution fixture) for driving
+    /// record_stats/status deterministically.
+    fn fixture() -> Arc<RelayCore> {
+        Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage: Arc::new(UsageStore::open(temp_path("usage")).unwrap()),
+            ledger: Arc::new(LedgerStore::open(temp_path("ledger")).unwrap()),
+            exchange: Arc::new(ExchangeStore::open(temp_path("exchange")).unwrap()),
+            availability: Arc::new(AvailabilityStore::open(temp_path("availability")).unwrap()),
+            abuse: Arc::new(AbuseMonitor::open(temp_path("abuse")).unwrap()),
+            changed: Notify::new(),
+        })
+    }
+
+    #[test]
+    fn record_stats_fills_worker_timing_and_status() {
+        let core = fixture();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat);
+        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        // 100 completion tokens in 4s, 1s to first token, 500 prompt tokens
+        // (200 cached): prefill 25% / generation 75%.
+        core.record_stats(&lease, 100, 4.0, Some(500), Some(200), Some(1.0));
+        let timing = worker.timing_view();
+        assert_eq!(timing.jobs, 1);
+        assert!((timing.prefill_secs - 1.0).abs() < 1e-9);
+        assert!((timing.generation_secs - 3.0).abs() < 1e-9);
+        assert_eq!(timing.prefill_tokens, 500);
+        assert_eq!(timing.generation_tokens, 100);
+        // Jobs without ttft (non-streaming) cannot be split: no contribution.
+        core.record_stats(&lease, 50, 2.0, Some(100), None, None);
+        assert_eq!(worker.timing_view().jobs, 1);
+        // The status JSON carries the split for this worker.
+        let status = core.status();
+        let timing = &status["workers"][0]["timing"];
+        assert!((timing["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        assert!((timing["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert!((timing["prefill_tok_s"].as_f64().unwrap() - 500.0).abs() < 1e-9);
+        assert!((timing["generation_tok_s"].as_f64().unwrap() - (100.0 / 3.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn record_stats_ignores_overbudget_and_insane_ttft() {
+        let core = fixture();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({}), JobKind::Chat);
+        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        // ttft not strictly before completion: no split.
+        core.record_stats(&lease, 10, 1.0, Some(5), None, Some(1.0));
+        // Beyond the job budget: no split.
+        core.record_stats(&lease, 10, JOB.as_secs_f64() + 1.0, Some(5), None, Some(0.5));
+        assert_eq!(worker.timing_view().jobs, 0);
     }
 }
 

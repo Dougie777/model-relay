@@ -379,6 +379,76 @@ function renderOwnerCapacity(capacity) {
   setText('oc-est-slots', Number.isFinite(estSlots) ? `~${estSlots.toFixed(1)}` : '—');
 }
 
+// Server time allocation (Dec 19 2026): Doug's "where does my compute time
+// actually go" view — % of measured job time in prefill (time-to-first-token)
+// vs generation, totaled across the owner's servers and broken out per
+// server, plus average speeds and the cache hit rate. Cache-read time is not
+// measured separately (the backend reports cached-token counts but no cache
+// timing), so the cache surfaces as a hit rate, not a time slice — the
+// tooltips say exactly that.
+function pctText(value) {
+  if (value == null) return '—';
+  const n = Number(value);
+  return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : '—';
+}
+
+function tokText(value) {
+  if (value == null) return '—';
+  const n = Number(value);
+  return Number.isFinite(n) ? `${n.toFixed(1)} tok/s` : '—';
+}
+
+function renderTimeAllocation(alloc) {
+  const group = byId('server-time');
+  if (!group) return;
+  const valid = alloc && typeof alloc === 'object' && !Array.isArray(alloc);
+  if (!valid) {
+    group.hidden = true;
+    return;
+  }
+  group.hidden = false;
+  const jobs = Number(alloc.jobs) || 0;
+  const prefillPct = Number(alloc.prefill_pct);
+  const generationPct = Number(alloc.generation_pct);
+  const bar = byId('alloc-bar');
+  if (bar) {
+    if (jobs > 0 && Number.isFinite(prefillPct) && Number.isFinite(generationPct)) {
+      bar.hidden = false;
+      byId('alloc-prefill-seg').style.width = `${(prefillPct * 100).toFixed(1)}%`;
+      byId('alloc-gen-seg').style.width = `${(generationPct * 100).toFixed(1)}%`;
+    } else {
+      bar.hidden = true;
+    }
+  }
+  setText('st-prefill-pct', pctText(alloc.prefill_pct));
+  setText('st-gen-pct', pctText(alloc.generation_pct));
+  setText('st-cache-pct', pctText(alloc.cache_hit_rate));
+  setText('st-prefill-tok', tokText(alloc.prefill_tok_s));
+  setText('st-gen-tok', tokText(alloc.generation_tok_s));
+  const tbody = byId('alloc-rows');
+  const wrap = byId('alloc-table-wrap');
+  if (!tbody || !wrap) return;
+  // Per-server rows: anything with measured job time or cache activity.
+  const rows = (Array.isArray(alloc.workers) ? alloc.workers : [])
+    .filter(worker => (Number(worker.jobs) || 0) > 0 || worker.cache_hit_rate != null)
+    .map(worker => row([
+      worker.name || '—',
+      String(Number(worker.jobs) || 0),
+      pctText(worker.prefill_pct),
+      pctText(worker.generation_pct),
+      tokText(worker.prefill_tok_s),
+      tokText(worker.generation_tok_s),
+      pctText(worker.cache_hit_rate),
+    ]));
+  if (rows.length) {
+    wrap.hidden = false;
+    tbody.replaceChildren(...rows);
+  } else {
+    wrap.hidden = true;
+    tbody.replaceChildren();
+  }
+}
+
 function renderOwners(owners) {
   const rows = owners.map(owner => {
     const reset = document.createElement('button');
@@ -544,6 +614,7 @@ function render(data) {
     renderMyStats(data.my_stats);
     renderOwnerContribution(data.contribution);
     renderOwnerCapacity(data.capacity);
+    renderTimeAllocation(data.time_allocation);
     // Scoped users see the workers they are USING (all of them) with their
     // own machines flagged first.
     const workers = [...(data.own_workers || []), ...(data.other_workers || [])];

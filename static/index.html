@@ -202,6 +202,31 @@
               <article><p>Used on others&#39; servers</p><strong id="ms-other">0</strong></article>
             </div>
           </div>
+          <div class="stat-group" id="server-time" hidden>
+            <h3>Where your servers spend their time</h3>
+            <div class="alloc-bar" id="alloc-bar" hidden aria-hidden="true">
+              <span class="alloc-seg alloc-prefill" id="alloc-prefill-seg" title="Prefill: time-to-first-token"></span>
+              <span class="alloc-seg alloc-gen" id="alloc-gen-seg" title="Generation: tokens after the first"></span>
+            </div>
+            <p class="alloc-legend">
+              <span><i class="alloc-swatch alloc-prefill"></i>Prefill (time-to-first-token)</span>
+              <span><i class="alloc-swatch alloc-gen"></i>Generation</span>
+            </p>
+            <div class="stat-row">
+              <article title="Share of measured job time spent in prefill (time-to-first-token), totaled across your servers. Measured on jobs where TTFT was captured; jobs without a TTFT measurement are left out, not guessed."><p>Prefill time</p><strong id="st-prefill-pct">—</strong></article>
+              <article title="Share of measured job time spent generating tokens (total time − time-to-first-token), totaled across your servers."><p>Generation time</p><strong id="st-gen-pct">—</strong></article>
+              <article title="Cached tokens ÷ prompt tokens across your servers. Cache-read time is NOT measured separately — the backend reports cached-token counts but no cache timing, so cached prefill happens inside time-to-first-token. This hit rate is shown instead of a fabricated cache-time slice."><p>Cache hit rate</p><strong id="st-cache-pct">—</strong></article>
+              <article title="Prompt tokens ÷ prefill seconds across measured jobs (includes cached tokens — cached prefill is part of TTFT)."><p>Avg prefill speed</p><strong id="st-prefill-tok">—</strong></article>
+              <article title="Completion tokens ÷ generation seconds (total − TTFT) across measured jobs."><p>Avg generation speed</p><strong id="st-gen-tok">—</strong></article>
+            </div>
+            <div class="table-wrap" id="alloc-table-wrap" hidden>
+              <table>
+                <thead><tr><th>Server</th><th>Jobs</th><th>Prefill</th><th>Generation</th><th>Prefill tok/s</th><th>Generation tok/s</th><th>Cache hit</th></tr></thead>
+                <tbody id="alloc-rows"></tbody>
+              </table>
+            </div>
+            <p class="my-stats-note">Measured on jobs where time-to-first-token was captured (streaming requests); totals cover your own servers only. Cache-read time isn&#39;t measured separately — cached tokens are served from the backend&#39;s prefix cache inside time-to-first-token, so the cache is shown as a hit rate, not a time slice.</p>
+          </div>
           <p class="my-stats-note">Your own servers are always available to you — no credits needed.
           Credits and surplus limits only apply when drawing on other members&#39; capacity.</p>
         </div>
