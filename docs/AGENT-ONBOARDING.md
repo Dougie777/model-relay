@@ -158,3 +158,4 @@ This ensures the agent knows exactly what to do without additional instructions.
 - Documentation: https://openmytoken.com/docs/HOW-TO-ADD-A-WORKER.md
 - Server setup: https://openmytoken.com/docs/HOW-TO-SETUP-A-SERVER.md
 - Strata nodes: https://openmytoken.com/docs/STRATA-NODE-SETUP-GUIDE.md
+- How tokens are earned & exchanged: https://openmytoken.com/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md
