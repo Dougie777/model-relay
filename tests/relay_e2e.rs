@@ -955,7 +955,7 @@ async fn credit_earners_never_hit_the_surplus_gate() {
     // utilization. Documents the tier boundary — only ZERO-credit owners
     // are subject to the surplus gate.
     let server = start_server("surplus-tier-boundary", &[("alice", "alice-password-1")]).await;
-    server.ledger.record_job("alice", 1000, 20.0, 50.0);
+    server.ledger.record_job("alice", 1000, 20.0, 50.0, None);
     server.ledger.record_consumption("alice", 3000);
     let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
@@ -1048,7 +1048,7 @@ async fn surplus_gate_freshness_expires_before_allowance_matters() {
             .unwrap().as_secs()));
     unsafe { std::env::set_var("RELAY_SURPLUS_FRESHNESS_SECS", "1") };
     let ledger = relay::ledger::LedgerStore::open(&path).unwrap();
-    ledger.record_job("alice", 1000, 20.0, 50.0);
+    ledger.record_job("alice", 1000, 20.0, 50.0, None);
     ledger.record_consumption("alice", 3000);
     assert!(ledger.is_fresh("alice"));
     assert!(ledger.surplus_allowance("alice") > 0.0);

@@ -341,8 +341,9 @@ impl LedgerStore {
 
     /// Record one completed chat job. `speed` is the job's tok/s; the credit
     /// multiplier is derived from the current bar (floor + cap applied).
+    /// `ttft` is time-to-first-token in seconds (None for non-streaming or old workers).
     /// Returns the credits earned (for tests/logging).
-    pub fn record_job(&self, owner: &str, tokens: u64, seconds: f64, speed: f64) -> f64 {
+    pub fn record_job(&self, owner: &str, tokens: u64, seconds: f64, speed: f64, ttft: Option<f64>) -> f64 {
         if tokens == 0 || !speed.is_finite() || speed <= 0.0 {
             return 0.0;
         }
@@ -359,13 +360,21 @@ impl LedgerStore {
         let day = day_key(now());
         let bucket = inner.data.days.entry(day.clone()).or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
-        bucket.seconds += seconds;
-        // Apples-to-apples bar (Doug, Dec 19): this job counts toward the
-        // network bar at its EFFECTIVE speed s_eff — the same clamped value
-        // its credits are paid on — not its raw speed. s_eff was scored
-        // against the bar BEFORE this job landed (see above), so a job's
-        // bar contribution never references itself: the 3x-bar cap is
-        // relative to the pre-job bar, by design.
+        // Generation-only time (Doug, Dec 19): the bar denominator must use
+        // the job's generation throughput, not wall-clock elapsed. The passed-in
+        // `seconds` includes queue wait, prefill/TTFT, and network overhead, so
+        // tokens/seconds is a depressed speed that drags the bar down (~45 tok/s).
+        // Subtracting TTFT isolates actual generation time (time spent producing
+        // tokens after the first one arrives), making the bar apples-to-apples
+        // with owner avg_speed and matching the 70-80 tok/s range. Falls back to
+        // wall-clock seconds when TTFT is unavailable (non-streaming, old workers).
+        let gen_seconds = ttft.map(|t| (seconds - t).max(0.0)).unwrap_or(seconds);
+        bucket.seconds += gen_seconds;
+        // Apples-to-apples bar: this job counts toward the network bar at its
+        // EFFECTIVE speed s_eff — the same clamped value its credits are paid on
+        // — not its raw speed. s_eff was scored against the bar BEFORE this job
+        // landed (see above), so a job's bar contribution never references
+        // itself: the 3x-bar cap is relative to the pre-job bar, by design.
         bucket.eff_seconds += tokens as f64 / s_eff;
 
         let stamp = now();
@@ -785,8 +794,8 @@ mod tests {
     fn day_one_bar_equals_that_days_average() {
         let store = temp_store("day1");
         // Two jobs same day: 100 tok in 10s (10 tok/s) + 100 tok in 5s (20 tok/s).
-        store.record_job("alice", 100, 10.0, 10.0);
-        store.record_job("alice", 100, 5.0, 20.0);
+        store.record_job("alice", 100, 10.0, 10.0, None);
+        store.record_job("alice", 100, 5.0, 20.0, None);
         // Token-weighted day average = 200 tok / 15 s = 13.33 tok/s.
         let bar = store.bar().unwrap();
         assert!((bar - 200.0 / 15.0).abs() < 0.01, "bar={bar}");
@@ -796,38 +805,38 @@ mod tests {
     fn median_speed_earns_one_credit_per_token() {
         let store = temp_store("median");
         // Seed the bar at 50 tok/s.
-        store.record_job("seed", 500, 10.0, 50.0);
+        store.record_job("seed", 500, 10.0, 50.0, None);
         let bar = store.bar().unwrap();
         assert!((bar - 50.0).abs() < 0.01);
         // A job at exactly the bar earns 1.0 credit per token.
-        let credits = store.record_job("alice", 1000, 20.0, 50.0);
+        let credits = store.record_job("alice", 1000, 20.0, 50.0, None);
         assert!((credits - 1000.0).abs() < 1.0, "credits={credits}");
     }
 
     #[test]
     fn double_speed_earns_double_credits() {
         let store = temp_store("double");
-        store.record_job("seed", 500, 10.0, 50.0);
+        store.record_job("seed", 500, 10.0, 50.0, None);
         // 100 tok/s = 2x the 50 tok/s bar -> 2 credits per token.
-        let credits = store.record_job("alice", 1000, 10.0, 100.0);
+        let credits = store.record_job("alice", 1000, 10.0, 100.0, None);
         assert!((credits - 2000.0).abs() < 2.0, "credits={credits}");
     }
 
     #[test]
     fn below_floor_earns_floor_multiplier() {
         let store = temp_store("floor");
-        store.record_job("seed", 500, 10.0, 50.0);
+        store.record_job("seed", 500, 10.0, 50.0, None);
         // 5 tok/s is below the 10 tok/s floor: credited at floor/bar = 0.2x.
-        let credits = store.record_job("alice", 1000, 200.0, 5.0);
+        let credits = store.record_job("alice", 1000, 200.0, 5.0, None);
         assert!((credits - 200.0).abs() < 1.0, "credits={credits}");
     }
 
     #[test]
     fn above_cap_earns_capped_multiplier() {
         let store = temp_store("cap");
-        store.record_job("seed", 500, 10.0, 50.0);
+        store.record_job("seed", 500, 10.0, 50.0, None);
         // 200 tok/s = 4x bar, capped at 3x -> 3 credits per token.
-        let credits = store.record_job("alice", 1000, 5.0, 200.0);
+        let credits = store.record_job("alice", 1000, 5.0, 200.0, None);
         assert!((credits - 3000.0).abs() < 3.0, "credits={credits}");
     }
 
@@ -838,9 +847,9 @@ mod tests {
         // sub-floor job must NOT drag the network bar down to its raw speed.
         let store = temp_store("effbar-floor");
         // Seed the bar at 50 tok/s (500 tok / 10 eff-seconds).
-        store.record_job("seed", 500, 10.0, 50.0);
+        store.record_job("seed", 500, 10.0, 50.0, None);
         // 1000 tokens at 5 tok/s = 200 raw seconds; s_eff floors to 10.
-        let credits = store.record_job("alice", 1000, 200.0, 5.0);
+        let credits = store.record_job("alice", 1000, 200.0, 5.0, None);
         assert!((credits - 200.0).abs() < 1.0, "credits={credits}");
         // Effective bar: 1500 tok / (10 + 1000/10) eff-seconds = 13.64 tok/s.
         // The RAW bar would be 1500 / 210 = 7.14 tok/s — the old code let one
@@ -856,9 +865,9 @@ mod tests {
         // A job above the 3x-bar cap earns at most SPEED_CAP_MULT credits per
         // token, and counts toward the bar at the CAP, not its raw speed.
         let store = temp_store("effbar-cap");
-        store.record_job("seed", 500, 10.0, 50.0);
+        store.record_job("seed", 500, 10.0, 50.0, None);
         // 1000 tokens at 500 tok/s = 2 raw seconds; s_eff caps at 150.
-        let credits = store.record_job("alice", 1000, 2.0, 500.0);
+        let credits = store.record_job("alice", 1000, 2.0, 500.0, None);
         assert!((credits - 3000.0).abs() < 3.0, "credits={credits}");
         assert!(credits <= SPEED_CAP_MULT * 1000.0 + 1e-6, "credits bounded");
         // Effective bar: 1500 tok / (10 + 1000/150) eff-seconds = 90.0 tok/s.
@@ -886,7 +895,7 @@ mod tests {
         assert!((bar - 50.0).abs() < 0.01, "legacy bar={bar}");
         // A new job at 50 tok/s (no clamping): today contributes 500 tok /
         // 10 eff-seconds. Blended bar = 1500 / (20 + 10) = 50.
-        store.record_job("alice", 500, 10.0, 50.0);
+        store.record_job("alice", 500, 10.0, 50.0, None);
         let bar = store.bar().unwrap();
         assert!((bar - 50.0).abs() < 0.01, "blended bar={bar}");
         let _ = std::fs::remove_file(&path);
@@ -895,9 +904,9 @@ mod tests {
     #[test]
     fn per_owner_accumulation() {
         let store = temp_store("owners");
-        store.record_job("seed", 500, 10.0, 50.0);
-        store.record_job("alice", 1000, 20.0, 50.0);
-        store.record_job("bob", 500, 5.0, 100.0);
+        store.record_job("seed", 500, 10.0, 50.0, None);
+        store.record_job("alice", 1000, 20.0, 50.0, None);
+        store.record_job("bob", 500, 5.0, 100.0, None);
         let alice = store.owner("alice").unwrap();
         let bob = store.owner("bob").unwrap();
         assert!(alice.credits > 0.0 && bob.credits > 0.0);
@@ -911,17 +920,17 @@ mod tests {
     #[test]
     fn zero_tokens_or_bad_speed_earns_nothing() {
         let store = temp_store("zero");
-        assert_eq!(store.record_job("alice", 0, 5.0, 20.0), 0.0);
-        assert_eq!(store.record_job("alice", 100, 5.0, -1.0), 0.0);
+        assert_eq!(store.record_job("alice", 0, 5.0, 20.0, None), 0.0);
+        assert_eq!(store.record_job("alice", 100, 5.0, -1.0, None), 0.0);
         assert!(store.owner("alice").is_none());
     }
 
     #[test]
     fn reserve_locks_fraction_of_earned_credits() {
         let store = temp_store("reserve");
-        store.record_job("seed", 500, 10.0, 50.0);
+        store.record_job("seed", 500, 10.0, 50.0, None);
         // Seed job also locks its own reserve; check alice's entry specifically.
-        store.record_job("alice", 1000, 20.0, 50.0);
+        store.record_job("alice", 1000, 20.0, 50.0, None);
         let alice = store.owner("alice").unwrap();
         // Default reserve 10% with 5% trial slice: owners lock
         // 1000 * 0.10 * 0.95 = 95.0; the 5.0 trial accrual funds onboarding.
@@ -940,7 +949,7 @@ mod tests {
             .join(format!("ledger-reserve-env-{}.json", now() as u64));
         let store = LedgerStore::open(&path).unwrap();
         assert!((store.reserve_ratio() - 0.5).abs() < 0.001);
-        store.record_job("alice", 1000, 20.0, 50.0);
+        store.record_job("alice", 1000, 20.0, 50.0, None);
         let alice = store.owner("alice").unwrap();
         // 50% reserve, 5% trial slice: locked = 1000 * 0.5 * 0.95 = 475.
         assert!((alice.locked - 475.0).abs() < 1.0, "locked={}", alice.locked);
@@ -954,7 +963,7 @@ mod tests {
         let o = store.owner("nobody");
         assert!(o.is_none());
         // A zero-credit owner would have spendable() == 0, never negative.
-        store.record_job("alice", 0, 5.0, 20.0);
+        store.record_job("alice", 0, 5.0, 20.0, None);
         if let Some(a) = store.owner("alice") {
             assert!(a.spendable() >= 0.0);
         }
@@ -966,7 +975,7 @@ mod tests {
             .join(format!("ledger-persist-{}.json", now() as u64));
         {
             let store = LedgerStore::open(&path).unwrap();
-            store.record_job("alice", 1000, 20.0, 50.0);
+            store.record_job("alice", 1000, 20.0, 50.0, None);
         }
         let store = LedgerStore::open(&path).unwrap();
         let alice = store.owner("alice").unwrap();
@@ -978,10 +987,10 @@ mod tests {
     #[test]
     fn contribution_sum_accumulates_per_owner() {
         let store = temp_store("contrib");
-        store.record_job("seed", 500, 10.0, 50.0);
-        store.record_job("alice", 1000, 20.0, 50.0);
-        store.record_job("alice", 500, 10.0, 50.0);
-        store.record_job("bob", 300, 6.0, 50.0);
+        store.record_job("seed", 500, 10.0, 50.0, None);
+        store.record_job("alice", 1000, 20.0, 50.0, None);
+        store.record_job("alice", 500, 10.0, 50.0, None);
+        store.record_job("bob", 300, 6.0, 50.0, None);
         assert_eq!(store.contribution_30d("alice"), 1500);
         assert_eq!(store.contribution_30d("bob"), 300);
         assert_eq!(store.contribution_30d("nobody"), 0);
@@ -992,7 +1001,7 @@ mod tests {
     #[test]
     fn freshness_true_after_contribution() {
         let store = temp_store("fresh");
-        store.record_job("alice", 100, 5.0, 20.0);
+        store.record_job("alice", 100, 5.0, 20.0, None);
         assert!(store.is_fresh("alice"));
         assert!(store.since_last_contribution("alice") < 60.0);
     }
@@ -1013,7 +1022,7 @@ mod tests {
             .join(format!("ledger-fresh-env-{}.json", now() as u64));
         let store = LedgerStore::open(&path).unwrap();
         assert!((store.freshness_secs() - 1.0).abs() < 0.001);
-        store.record_job("alice", 100, 5.0, 20.0);
+        store.record_job("alice", 100, 5.0, 20.0, None);
         assert!(store.is_fresh("alice"));
         std::thread::sleep(std::time::Duration::from_millis(1200));
         assert!(!store.is_fresh("alice"), "rights must expire after the window");
@@ -1027,7 +1036,7 @@ mod tests {
             .join(format!("ledger-ownerdays-{}.json", now() as u64));
         {
             let store = LedgerStore::open(&path).unwrap();
-            store.record_job("alice", 700, 14.0, 50.0);
+            store.record_job("alice", 700, 14.0, 50.0, None);
         }
         let store = LedgerStore::open(&path).unwrap();
         assert_eq!(store.contribution_30d("alice"), 700);
@@ -1067,7 +1076,7 @@ mod tests {
         // side of the dual bound counts OTHER-server consumption only, so
         // own-server usage neither inflates nor restricts the allowance.
         store.record_own_consumption("alice", 100_000);
-        store.record_job("alice", 600, 12.0, 50.0);
+        store.record_job("alice", 600, 12.0, 50.0, None);
         let allowance = store.surplus_allowance("alice");
         assert!(allowance.abs() < 0.01,
             "own-server consumption must not feed the demand cap, got {allowance}");
@@ -1094,7 +1103,7 @@ mod tests {
         // Supply side: 600 tokens contributed / 30 = 20/day avg.
         // demand_cap = 0.25 * 100 = 25; supply_cap = 0.50 * 20 = 10 -> min 10.
         store.record_consumption("alice", 3000);
-        store.record_job("alice", 600, 12.0, 50.0);
+        store.record_job("alice", 600, 12.0, 50.0, None);
         let allowance = store.surplus_allowance("alice");
         assert!((allowance - 10.0).abs() < 0.01, "allowance={allowance}");
     }
@@ -1123,7 +1132,7 @@ mod tests {
         // allowance is 0 even with contribution history. This is the spec's
         // "new owner must earn first" behavior — documented, not a bug.
         let store = temp_store("earner");
-        store.record_job("contributor", 1000, 20.0, 50.0);
+        store.record_job("contributor", 1000, 20.0, 50.0, None);
         assert!(store.is_fresh("contributor"));
         assert!(store.surplus_allowance("contributor").abs() < 0.01);
     }
@@ -1133,7 +1142,7 @@ mod tests {
         let store = temp_store("both");
         // Consumption + contribution both present: dual-bound min is > 0.
         store.record_consumption("alice", 3000);
-        store.record_job("alice", 600, 12.0, 50.0);
+        store.record_job("alice", 600, 12.0, 50.0, None);
         assert!(store.is_fresh("alice"));
         assert!(store.surplus_allowance("alice") > 0.0);
         let verdict = store.surplus_eligibility("alice");
@@ -1143,7 +1152,7 @@ mod tests {
     fn surplus_draw_records_and_caps_daily() {
         let store = temp_store("draw");
         // Seed generated capacity via contribution (also the solvency backing).
-        store.record_job("alice", 60_000, 1200.0, 50.0);
+        store.record_job("alice", 60_000, 1200.0, 50.0, None);
         assert!(store.surplus_draw("alice", 400).is_ok());
         assert!((store.surplus_drawn_today("alice") - 400.0).abs() < 0.01);
         // Draw up to the daily cap (50000 default): 49600 more is fine.
@@ -1161,7 +1170,7 @@ mod tests {
         // No contribution: generated = 0, any draw breaches the invariant.
         assert_eq!(store.surplus_draw("ghost", 10), Err("surplus_unavailable"));
         // After contributing 100 tokens, draws up to 100 are backed.
-        store.record_job("alice", 100, 2.0, 50.0);
+        store.record_job("alice", 100, 2.0, 50.0, None);
         assert!(store.surplus_draw("alice", 100).is_ok());
         assert_eq!(store.surplus_draw("alice", 1), Err("surplus_unavailable"));
     }
@@ -1176,7 +1185,7 @@ mod tests {
     fn trial_grant_is_one_time_per_owner() {
         // Fund the trial pool via earnings (trial slice accrues).
         let store = temp_store("trial");
-        store.record_job("seed", 100_000, 2000.0, 50.0);
+        store.record_job("seed", 100_000, 2000.0, 50.0, None);
         assert!(store.trial_pool() > 0.0);
         let grant = store.claim_trial("newbie").unwrap();
         assert!((grant - 500.0).abs() < 0.01, "grant={grant}");
@@ -1193,7 +1202,7 @@ mod tests {
         // Default reserve 10%, trial slice 5%: of 1000 earned credits,
         // owners lock 1000 * 0.10 * 0.95 = 95.0; trial pool gets 1000 *
         // 0.10 * 0.05 = 5.0.
-        store.record_job("alice", 1000, 20.0, 50.0);
+        store.record_job("alice", 1000, 20.0, 50.0, None);
         let alice = store.owner("alice").unwrap();
         assert!((alice.locked - 95.0).abs() < 0.5, "locked={}", alice.locked);
         assert!((store.trial_pool() - 5.0).abs() < 0.5, "pool={}", store.trial_pool());
@@ -1210,7 +1219,7 @@ mod tests {
     #[test]
     fn trial_credits_not_reserve_locked() {
         let store = temp_store("trial-lock");
-        store.record_job("seed", 100_000, 2000.0, 50.0);
+        store.record_job("seed", 100_000, 2000.0, 50.0, None);
         store.claim_trial("newbie").unwrap();
         let newbie = store.owner("newbie").unwrap();
         // Trial grant is spendable in full (no reserve lock on grants).

@@ -1136,7 +1136,7 @@ impl RelayCore {
                 core.workers.get(&lease.worker).map(|w| w.owner.clone())
             } {
                 let speed = tokens as f64 / seconds;
-                self.ledger.record_job(&owner, tokens, seconds, speed);
+                self.ledger.record_job(&owner, tokens, seconds, speed, ttft);
             }
         }
         // Consumption tracking (Doug, Dec 16): record what the CALLER used,
