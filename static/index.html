@@ -219,13 +219,27 @@
               <article title="Prompt tokens ÷ prefill seconds across measured jobs (includes cached tokens — cached prefill is part of TTFT)."><p>Avg prefill speed</p><strong id="st-prefill-tok">—</strong></article>
               <article title="Completion tokens ÷ generation seconds (total − TTFT) across measured jobs."><p>Avg generation speed</p><strong id="st-gen-tok">—</strong></article>
             </div>
+            <h3 id="recon-head" hidden>Request time: work vs overhead</h3>
+            <div class="alloc-bar" id="recon-bar" hidden aria-hidden="true">
+              <span class="alloc-seg alloc-work" id="recon-work-seg" title="Work: prefill + generation measured on the backend"></span>
+              <span class="alloc-seg alloc-overhead" id="recon-overhead-seg" title="Overhead: queueing, server allocation, connection setup, and response transfer — everything outside the backend job"></span>
+            </div>
+            <p class="alloc-legend" id="recon-legend" hidden>
+              <span><i class="alloc-swatch alloc-work"></i>Work (prefill + generation)</span>
+              <span><i class="alloc-swatch alloc-overhead"></i>Overhead (allocation + connection)</span>
+            </p>
+            <div class="stat-row" id="recon-stats" hidden>
+              <article title="Backend work (prefill + generation) as a share of the full relay-side request time. The relay times each completed request end-to-end — from when it begins routing it until the response has been fully relayed back — and subtracts the backend&#39;s own measured job time."><p>Work share</p><strong id="st-work-pct">—</strong></article>
+              <article title="Non-GPU overhead as a share of the full request time: queueing, server allocation, connection setup, and response transfer. Measured as (full request time − backend job time) on completed jobs; nothing is estimated."><p>Overhead share</p><strong id="st-overhead-pct">—</strong></article>
+              <article title="Average (full request time − backend job time) per completed request, in seconds: the time your requests spend outside the model — allocation, connection, queue, and transfer."><p>Avg overhead / request</p><strong id="st-overhead-avg">—</strong></article>
+            </div>
             <div class="table-wrap" id="alloc-table-wrap" hidden>
               <table>
-                <thead><tr><th>Server</th><th>Jobs</th><th>Prefill</th><th>Generation</th><th>Prefill tok/s</th><th>Generation tok/s</th><th>Cache hit</th></tr></thead>
+                <thead><tr><th>Server</th><th>Jobs</th><th>Prefill</th><th>Generation</th><th>Prefill tok/s</th><th>Generation tok/s</th><th>Cache hit</th><th>Overhead</th><th>Avg overhead</th></tr></thead>
                 <tbody id="alloc-rows"></tbody>
               </table>
             </div>
-            <p class="my-stats-note">Measured on jobs where time-to-first-token was captured (streaming requests); totals cover your own servers only. Cache-read time isn&#39;t measured separately — cached tokens are served from the backend&#39;s prefix cache inside time-to-first-token, so the cache is shown as a hit rate, not a time slice.</p>
+            <p class="my-stats-note">Measured on jobs where time-to-first-token was captured (streaming requests); totals cover your own servers only. Cache-read time isn&#39;t measured separately — cached tokens are served from the backend&#39;s prefix cache inside time-to-first-token, so the cache is shown as a hit rate, not a time slice. The work/overhead reconciliation times each completed request end-to-end at the relay (routing start → response fully relayed back) and subtracts the backend&#39;s own measured job time; the remainder is allocation, connection, queue, and transfer overhead.</p>
           </div>
           <p class="my-stats-note">Your own servers are always available to you — no credits needed.
           Credits and surplus limits only apply when drawing on other members&#39; capacity.</p>

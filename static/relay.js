@@ -398,6 +398,12 @@ function tokText(value) {
   return Number.isFinite(n) ? `${n.toFixed(1)} tok/s` : '—';
 }
 
+function secText(value) {
+  if (value == null) return '—';
+  const n = Number(value);
+  return Number.isFinite(n) ? `${n.toFixed(2)}s` : '—';
+}
+
 function renderTimeAllocation(alloc) {
   const group = byId('server-time');
   if (!group) return;
@@ -425,12 +431,39 @@ function renderTimeAllocation(alloc) {
   setText('st-cache-pct', pctText(alloc.cache_hit_rate));
   setText('st-prefill-tok', tokText(alloc.prefill_tok_s));
   setText('st-gen-tok', tokText(alloc.generation_tok_s));
+  // Work vs overhead reconciliation (Dec 19): the full relay-side request
+  // time split into backend work (prefill + generation) and non-GPU overhead
+  // (queue + allocation + connection + transfer). Measured per completed
+  // request; hidden until at least one job is reconciled — never a guess.
+  const relayJobs = Number(alloc.relay_jobs) || 0;
+  const workPct = Number(alloc.work_pct);
+  const overheadPct = Number(alloc.overhead_pct);
+  const reconReady = relayJobs > 0 && Number.isFinite(workPct) && Number.isFinite(overheadPct);
+  const reconBar = byId('recon-bar');
+  if (reconBar) {
+    if (reconReady) {
+      reconBar.hidden = false;
+      byId('recon-work-seg').style.width = `${(workPct * 100).toFixed(1)}%`;
+      byId('recon-overhead-seg').style.width = `${(overheadPct * 100).toFixed(1)}%`;
+    } else {
+      reconBar.hidden = true;
+    }
+  }
+  for (const id of ['recon-head', 'recon-legend', 'recon-stats']) {
+    const element = byId(id);
+    if (element) element.hidden = !reconReady;
+  }
+  setText('st-work-pct', pctText(alloc.work_pct));
+  setText('st-overhead-pct', pctText(alloc.overhead_pct));
+  setText('st-overhead-avg', secText(alloc.avg_overhead_secs));
   const tbody = byId('alloc-rows');
   const wrap = byId('alloc-table-wrap');
   if (!tbody || !wrap) return;
-  // Per-server rows: anything with measured job time or cache activity.
+  // Per-server rows: anything with measured job time, cache activity, or a
+  // reconciled request lifecycle.
   const rows = (Array.isArray(alloc.workers) ? alloc.workers : [])
-    .filter(worker => (Number(worker.jobs) || 0) > 0 || worker.cache_hit_rate != null)
+    .filter(worker => (Number(worker.jobs) || 0) > 0 || worker.cache_hit_rate != null
+      || (Number(worker.relay_jobs) || 0) > 0)
     .map(worker => row([
       worker.name || '—',
       String(Number(worker.jobs) || 0),
@@ -439,6 +472,8 @@ function renderTimeAllocation(alloc) {
       tokText(worker.prefill_tok_s),
       tokText(worker.generation_tok_s),
       pctText(worker.cache_hit_rate),
+      pctText(worker.overhead_pct),
+      secText(worker.avg_overhead_secs),
     ]));
   if (rows.length) {
     wrap.hidden = false;

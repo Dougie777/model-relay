@@ -298,12 +298,17 @@ fn capacity_estimate(owner_score: f64, network_availability_total: f64,
 /// core status carries (see `scheduling::Timing`). Pure math over worker
 /// JSON, split out for testability: sums measured job time across the
 /// owner's own servers and derives the prefill/generation split, average
-/// speeds, and the token-weighted cache hit rate. Everything null-safe:
+/// speeds, and the token-weighted cache hit rate. Also sums the lifecycle
+/// reconciliation (full relay-side request time vs backend job time =>
+/// work vs overhead) across the same servers. Everything null-safe:
 /// no measured time yet => nulls, never NaN.
 ///
 /// Honesty note: cache-read time is NOT measured separately — the backend
 /// reports cached-token counts but no cache timing, so cached prefill stays
 /// part of TTFT and the cache surfaces here as a hit rate, not a time slice.
+/// The overhead figure is measured, not estimated: the relay times each
+/// completed request end-to-end and subtracts the worker's own reported
+/// backend job time (see `scheduling::Timing::record_lifecycle`).
 fn owner_time_allocation(workers: &[Value]) -> Value {
     let field_u64 = |worker: &Value, group: &str, key: &str| {
         worker.get(group).and_then(|section| section.get(key)).and_then(Value::as_u64).unwrap_or(0)
@@ -321,6 +326,10 @@ fn owner_time_allocation(workers: &[Value]) -> Value {
     let mut generation_tokens = 0u64;
     let mut prompt_tokens = 0u64;
     let mut cached_tokens = 0u64;
+    let mut relay_jobs = 0u64;
+    let mut relay_secs = 0f64;
+    let mut backend_secs = 0f64;
+    let mut overhead_secs = 0f64;
     let mut per_worker: Vec<Value> = Vec::with_capacity(workers.len());
     for worker in workers {
         jobs += field_u64(worker, "timing", "jobs");
@@ -330,6 +339,10 @@ fn owner_time_allocation(workers: &[Value]) -> Value {
         generation_tokens += field_u64(worker, "timing", "generation_tokens");
         prompt_tokens += field_u64(worker, "cache", "prompt_tokens");
         cached_tokens += field_u64(worker, "cache", "cached_tokens");
+        relay_jobs += field_u64(worker, "timing", "relay_jobs");
+        relay_secs += field_f64(worker, "timing", "relay_secs");
+        backend_secs += field_f64(worker, "timing", "backend_secs");
+        overhead_secs += field_f64(worker, "timing", "overhead_secs");
         per_worker.push(json!({
             "name": worker.get("name").and_then(Value::as_str).unwrap_or("unknown"),
             "jobs": field_u64(worker, "timing", "jobs"),
@@ -340,6 +353,14 @@ fn owner_time_allocation(workers: &[Value]) -> Value {
             "prefill_tok_s": field_value(worker, "timing", "prefill_tok_s"),
             "generation_tok_s": field_value(worker, "timing", "generation_tok_s"),
             "cache_hit_rate": field_value(worker, "cache", "hit_rate"),
+            // Lifecycle reconciliation per server (Dec 19 2026).
+            "relay_jobs": field_u64(worker, "timing", "relay_jobs"),
+            "relay_secs": field_f64(worker, "timing", "relay_secs"),
+            "backend_secs": field_f64(worker, "timing", "backend_secs"),
+            "overhead_secs": field_f64(worker, "timing", "overhead_secs"),
+            "work_pct": field_value(worker, "timing", "work_pct"),
+            "overhead_pct": field_value(worker, "timing", "overhead_pct"),
+            "avg_overhead_secs": field_value(worker, "timing", "avg_overhead_secs"),
         }));
     }
     let total_secs = prefill_secs + generation_secs;
@@ -353,6 +374,9 @@ fn owner_time_allocation(workers: &[Value]) -> Value {
             Value::Null
         }
     };
+    let average = |sum: f64, count: u64| -> Value {
+        if count > 0 && sum.is_finite() { json!(sum / count as f64) } else { Value::Null }
+    };
     json!({
         "jobs": jobs,
         "prefill_secs": prefill_secs,
@@ -365,6 +389,18 @@ fn owner_time_allocation(workers: &[Value]) -> Value {
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "cache_hit_rate": fraction(cached_tokens as f64, prompt_tokens as f64),
+        // Lifecycle reconciliation (Dec 19 2026): full relay-side request
+        // time vs backend work over the same completed jobs. work = backend
+        // (prefill + generation), overhead = relay − backend (queue +
+        // allocation + connection + transfer). Nulls until reconciled.
+        "relay_jobs": relay_jobs,
+        "relay_secs": relay_secs,
+        "backend_secs": backend_secs,
+        "overhead_secs": overhead_secs,
+        "work_pct": fraction(backend_secs, relay_secs),
+        "overhead_pct": fraction(overhead_secs, relay_secs),
+        "avg_relay_secs": average(relay_secs, relay_jobs),
+        "avg_overhead_secs": average(overhead_secs, relay_jobs),
         "workers": per_worker,
     })
 }
@@ -1033,6 +1069,77 @@ mod tests {
         // (null would hide the fact that caching was measured and missed).
         let alloc = owner_time_allocation(&[worker_json("w", 1, 1.0, 1.0, 10, 10, 100, 0)]);
         assert_eq!(alloc["cache_hit_rate"].as_f64(), Some(0.0));
+    }
+
+    /// Worker JSON with a lifecycle reconciliation block merged into the
+    /// timing section, shaped like the core status payload.
+    fn worker_json_with_lifecycle(mut worker: Value, relay_jobs: u64, relay_secs: f64,
+                                  backend_secs: f64, overhead_secs: f64) -> Value {
+        let fraction = |part: f64| if relay_secs > 0.0 { json!(part / relay_secs) } else { Value::Null };
+        worker["timing"]["relay_jobs"] = json!(relay_jobs);
+        worker["timing"]["relay_secs"] = json!(relay_secs);
+        worker["timing"]["backend_secs"] = json!(backend_secs);
+        worker["timing"]["overhead_secs"] = json!(overhead_secs);
+        worker["timing"]["work_pct"] = fraction(backend_secs);
+        worker["timing"]["overhead_pct"] = fraction(overhead_secs);
+        worker["timing"]["avg_overhead_secs"] = if relay_jobs > 0 {
+            json!(overhead_secs / relay_jobs as f64)
+        } else {
+            Value::Null
+        };
+        worker
+    }
+
+    #[test]
+    fn owner_time_allocation_reconciles_work_vs_overhead() {
+        // Two servers, three reconciled jobs: 6.0s of full relay-side request
+        // time over 4.0s of backend work => 2.0s of allocation/connection/
+        // transfer overhead (one third of all request time).
+        let workers = vec![
+            worker_json_with_lifecycle(
+                worker_json("gpu-a", 2, 1.0, 3.0, 200, 60, 400, 100), 2, 4.0, 2.5, 1.5),
+            worker_json_with_lifecycle(
+                worker_json("gpu-b", 1, 0.5, 1.5, 100, 20, 200, 50), 1, 2.0, 1.5, 0.5),
+        ];
+        let alloc = owner_time_allocation(&workers);
+        assert_eq!(alloc["relay_jobs"], 3);
+        assert!((alloc["relay_secs"].as_f64().unwrap() - 6.0).abs() < 1e-9);
+        assert!((alloc["backend_secs"].as_f64().unwrap() - 4.0).abs() < 1e-9);
+        assert!((alloc["overhead_secs"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+        assert!((alloc["work_pct"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        assert!((alloc["overhead_pct"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
+        // Averages per reconciled request: 2.0s relay, 0.667s overhead.
+        assert!((alloc["avg_relay_secs"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+        assert!((alloc["avg_overhead_secs"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        // Per-server breakdown carried alongside the totals.
+        let rows = alloc["workers"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["relay_jobs"], 2);
+        assert!((rows[0]["overhead_secs"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert!((rows[0]["avg_overhead_secs"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert_eq!(rows[1]["relay_jobs"], 1);
+        assert!((rows[1]["avg_overhead_secs"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn owner_time_allocation_lifecycle_is_null_until_reconciled() {
+        // Workers without any lifecycle block (older payloads, or no
+        // reconciled jobs yet): nulls everywhere, never NaN or a fake zero.
+        let alloc = owner_time_allocation(&[worker_json("idle", 0, 0.0, 0.0, 0, 0, 0, 0)]);
+        assert_eq!(alloc["relay_jobs"], 0);
+        assert!(alloc["work_pct"].is_null());
+        assert!(alloc["overhead_pct"].is_null());
+        assert!(alloc["avg_relay_secs"].is_null());
+        assert!(alloc["avg_overhead_secs"].is_null());
+        let rows = alloc["workers"].as_array().unwrap();
+        assert_eq!(rows[0]["relay_jobs"], 0);
+        assert!(rows[0]["work_pct"].is_null());
+        assert!(rows[0]["avg_overhead_secs"].is_null());
+        // No workers at all: same null-safety.
+        let alloc = owner_time_allocation(&[]);
+        assert_eq!(alloc["relay_jobs"], 0);
+        assert!(alloc["work_pct"].is_null());
+        assert!(alloc["avg_overhead_secs"].is_null());
     }
 
     #[test]

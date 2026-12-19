@@ -199,8 +199,22 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                 };
                 let cached_report: Option<u64> = content.strip_prefix("cache:")
                     .and_then(|rest| rest.parse().ok());
-                let ttft_report: Option<f64> = content.strip_prefix("ttft:")
+                // "slow:MS" => hold the job MS milliseconds before answering
+                // and report that real elapsed time as the backend job
+                // seconds (ttft = a third of it). Exercises the relay-side
+                // lifecycle reconciliation with a realistic A >= B split.
+                let slow_ms: Option<u64> = content.strip_prefix("slow:")
                     .and_then(|rest| rest.parse().ok());
+                if let Some(ms) = slow_ms {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                let seconds_report = match slow_ms {
+                    Some(ms) => ms as f64 / 1000.0,
+                    None => 1.0,
+                };
+                let ttft_report: Option<f64> = content.strip_prefix("ttft:")
+                    .and_then(|rest| rest.parse().ok())
+                    .or_else(|| slow_ms.map(|ms| ms as f64 / 3000.0));
                 let completion = serde_json::json!({
                     "id": format!("chatcmpl-{id}"),
                     "model": body.get("model").cloned().unwrap_or(serde_json::Value::Null),
@@ -213,7 +227,7 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                     WorkerFrame::Headers { id: id.clone(), status: 200,
                         content_type: "application/json".to_string() },
                     WorkerFrame::Chunk { id: id.clone(), data: STANDARD.encode(payload.as_bytes()) },
-                    WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: 1.0,
+                    WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: seconds_report,
                                          prompt_tokens: Some(5), cached_tokens: cached_report,
                                          ttft_secs: ttft_report },
                     WorkerFrame::End { id: id.clone() },
@@ -875,6 +889,71 @@ async fn owner_time_allocation_reported_per_owner_and_per_worker() {
     let bob_rows = bob_status["time_allocation"]["workers"].as_array().unwrap();
     assert_eq!(bob_rows.len(), 1);
     assert_eq!(bob_rows[0]["name"], "bob-gpu");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn lifecycle_reconciliation_reports_work_vs_overhead() {
+    let server = start_server("lifecycle", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    // The worker holds each job 150ms and reports that real elapsed time as
+    // the backend job seconds (ttft = 50ms of it). The relay-side full
+    // request time must therefore contain the backend job plus the relay's
+    // own allocation/connection/transfer overhead — measured, not guessed.
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["lifecycle-model".to_string()], HashMap::new(), "slow:150".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({"model": "lifecycle-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+    let body: Value = turn.json().await.unwrap();
+    assert!(body.get("choices").is_some(), "response delivered end-to-end");
+
+    // The reconciliation lands when the lease completes cleanly, which races
+    // the client observing the response end: poll briefly for it.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
+    let mut status: Value = Value::Null;
+    for _ in 0..50 {
+        status = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+            .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        if status["time_allocation"]["relay_jobs"].as_u64().unwrap_or(0) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let alloc = &status["time_allocation"];
+    assert_eq!(alloc["relay_jobs"], 1, "the completed job reconciled");
+    let backend = alloc["backend_secs"].as_f64().unwrap();
+    let relay = alloc["relay_secs"].as_f64().unwrap();
+    let overhead = alloc["overhead_secs"].as_f64().unwrap();
+    assert!((backend - 0.15).abs() < 1e-6, "backend_secs={backend}");
+    assert!(relay >= backend, "the full request time must contain the backend job");
+    assert!((overhead - (relay - backend)).abs() < 1e-9, "overhead = relay - backend");
+    assert!(overhead > 0.0, "relay-side overhead between request and worker is real");
+    // The breakdown adds up: work + overhead = 100% of request time.
+    let work_pct = alloc["work_pct"].as_f64().unwrap();
+    let overhead_pct = alloc["overhead_pct"].as_f64().unwrap();
+    assert!((work_pct + overhead_pct - 1.0).abs() < 1e-9);
+    assert!(work_pct > 0.0 && overhead_pct > 0.0);
+    // Averages per reconciled request.
+    assert!((alloc["avg_overhead_secs"].as_f64().unwrap() - overhead).abs() < 1e-9);
+    assert!((alloc["avg_relay_secs"].as_f64().unwrap() - relay).abs() < 1e-9);
+    // The per-worker block carries the same reconciliation.
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("worker listed");
+    assert_eq!(worker["timing"]["relay_jobs"], 1);
+    assert!((worker["timing"]["overhead_secs"].as_f64().unwrap() - overhead).abs() < 1e-9);
 
     let _ = std::fs::remove_file(&server.path);
 }

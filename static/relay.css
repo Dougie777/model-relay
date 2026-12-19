@@ -214,6 +214,11 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 .alloc-seg{display:block;height:100%}
 .alloc-prefill{background:#c59071}
 .alloc-gen{background:var(--green)}
+/* Work vs overhead reconciliation (Dec 19): full request time split into
+   backend work (green, same hue as generation) and non-GPU overhead
+   (rust). Widths are set inline by relay.js from the measured split. */
+.alloc-work{background:var(--green)}
+.alloc-overhead{background:var(--rust)}
 .alloc-legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 12px;font-size:12px;color:var(--muted)}
 .alloc-legend span{display:inline-flex;align-items:center;gap:6px}
 .alloc-swatch{display:inline-block;width:9px;height:9px;border-radius:2px;flex:none}

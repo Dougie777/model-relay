@@ -181,6 +181,13 @@ pub struct Session {
     pub model: String,
     pub body: serde_json::Value,
     pub kind: JobKind,
+    /// When the relay finished reading this request and began routing it
+    /// (set at session creation, right before allocation). Anchor for the
+    /// relay-side lifecycle timing: full request time runs from this
+    /// instant until the response has been fully relayed back (see
+    /// Timing::record_lifecycle). Queueing/allocation waits happen after
+    /// this point, so they are included in the measured request time.
+    pub request_started: Instant,
     pub tx: mpsc::Sender<Downstream>,
     pub response_started: AtomicBool,
     /// When set, routing targets this exact worker and no other (dashboard
@@ -231,6 +238,7 @@ impl Session {
             model,
             body,
             kind,
+            request_started: Instant::now(),
             tx,
             response_started: AtomicBool::new(false),
             pinned,
@@ -265,6 +273,10 @@ pub struct Lease {
     /// completion Stats frame arrives (record_stats) and released here if the
     /// lease ends without stats (failure/abandon), so a hold can never leak.
     pub reservation: Mutex<Option<String>>,
+    /// Backend job seconds reported by the worker's Stats frame, stashed for
+    /// relay-side lifecycle reconciliation when the lease completes cleanly
+    /// (see RelayCore::record_lifecycle). None until the Stats frame arrives.
+    backend_secs: Mutex<Option<f64>>,
 }
 
 impl Lease {
@@ -283,6 +295,7 @@ impl Lease {
             warm_score: AtomicUsize::new(0),
             allocation: Allocation::default(),
             reservation: Mutex::new(None),
+            backend_secs: Mutex::new(None),
         }
     }
 }
@@ -510,6 +523,14 @@ impl WorkerState {
         guard.record(ttft, generation_secs, prompt, completion);
     }
 
+    /// Reconcile one completed job's full relay-side request time against
+    /// its backend job time (see Timing::record_lifecycle). Observability
+    /// only; both clocks are measured, and insane samples are dropped.
+    fn record_lifecycle(&self, relay_secs: f64, backend_secs: f64) {
+        let mut guard = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_lifecycle(relay_secs, backend_secs);
+    }
+
     /// Copy of this worker's time-allocation totals (see Timing).
     fn timing_view(&self) -> Timing {
         *self.timing.lock().unwrap_or_else(|e| e.into_inner())
@@ -613,6 +634,13 @@ impl CacheStats {
 /// protocol (OpenAI-style usage) reports cached-token COUNTS but no cache
 /// timing, so cached prefill stays part of TTFT. The cache is surfaced via
 /// `CacheStats` hit rate instead of a fabricated "cache time" slice.
+///
+/// The `relay_*` / `backend_secs` / `overhead_secs` fields add a second,
+/// relay-side view (Dec 19 2026): the full request time the relay measures
+/// end-to-end is reconciled against the backend job time the worker
+/// reports, so the dashboard can show how much of a request's time was
+/// actual model work versus allocation/connection/queue overhead. Both
+/// clocks are measured; see `record_lifecycle`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timing {
     /// Chat jobs with a usable ttft measurement.
@@ -627,6 +655,26 @@ pub struct Timing {
     /// Prompt tokens processed by the measured jobs (prefill-throughput
     /// numerator; includes cached tokens, which are prefilled inside TTFT).
     pub prefill_tokens: u64,
+    // --- Relay-side lifecycle reconciliation (observability, Dec 19 2026) ---
+    // The backend clocks above measure the worker's own job time (B). These
+    // fields measure the FULL relay-side request time (A): from the relay
+    // beginning to route the request until the response has been fully
+    // relayed back. Reconciled per completed job, A − B is the non-GPU
+    // overhead: queueing, server allocation, connection setup, transfer.
+    /// Chat jobs where BOTH clocks were measured and reconciled: the relay
+    /// observed the full request lifecycle AND the worker reported backend
+    /// job seconds via a Stats frame. Only cleanly completed jobs count;
+    /// failures, reaps, preempts, and jobs without Stats are left out.
+    pub relay_jobs: u64,
+    /// Total full relay-side request time across reconciled jobs (sum of A).
+    pub relay_secs: f64,
+    /// Total backend job time across the SAME reconciled jobs (sum of B =
+    /// prefill + generation as measured by the worker).
+    pub backend_secs: f64,
+    /// Total non-GPU overhead across the same jobs: per job, A − B, summed.
+    /// The time requests spend outside the backend: allocation, connection,
+    /// queueing, and response transfer.
+    pub overhead_secs: f64,
 }
 
 impl Timing {
@@ -640,20 +688,49 @@ impl Timing {
         self.generation_tokens += completion;
         self.prefill_tokens += prompt.unwrap_or(0);
     }
+
+    /// Reconcile one completed job (observability only): A = the relay-side
+    /// full request time, B = the worker-reported backend job time. The
+    /// difference is non-GPU overhead (queue + allocation + connection +
+    /// transfer). Both clocks are actually measured — nothing is estimated.
+    /// Samples are dropped when either clock is unusable or when B outlasts
+    /// A: the backend job is contained by the request that carried it, so a
+    /// negative overhead would mean a broken measurement, not free work.
+    fn record_lifecycle(&mut self, relay_secs: f64, backend_secs: f64) {
+        if !relay_secs.is_finite() || relay_secs <= 0.0
+            || !backend_secs.is_finite() || backend_secs < 0.0 {
+            return;
+        }
+        let overhead = relay_secs - backend_secs;
+        if overhead < 0.0 {
+            return;
+        }
+        self.relay_jobs += 1;
+        self.relay_secs += relay_secs;
+        self.backend_secs += backend_secs;
+        self.overhead_secs += overhead;
+    }
 }
 
 /// JSON view of one worker's time allocation. Percentages and speeds are
 /// null until there is measured job time (no usable ttft samples yet) —
-/// never NaN, never a guess.
+/// never NaN, never a guess. The lifecycle block (relay vs backend vs
+/// overhead) is likewise null until jobs are reconciled.
 fn timing_json(timing: &Timing) -> serde_json::Value {
     let total = timing.prefill_secs + timing.generation_secs;
-    let fraction = |part: f64| if total > 0.0 && part.is_finite() {
-        serde_json::json!(part / total)
+    let fraction_of = |whole: f64, part: f64| if whole > 0.0 && part.is_finite() {
+        serde_json::json!(part / whole)
     } else {
         serde_json::Value::Null
     };
+    let fraction = |part: f64| fraction_of(total, part);
     let throughput = |tokens: u64, secs: f64| if tokens > 0 && secs > 0.0 && secs.is_finite() {
         serde_json::json!(tokens as f64 / secs)
+    } else {
+        serde_json::Value::Null
+    };
+    let average = |sum: f64, count: u64| if count > 0 && sum.is_finite() {
+        serde_json::json!(sum / count as f64)
     } else {
         serde_json::Value::Null
     };
@@ -667,6 +744,20 @@ fn timing_json(timing: &Timing) -> serde_json::Value {
         "generation_pct": fraction(timing.generation_secs),
         "prefill_tok_s": throughput(timing.prefill_tokens, timing.prefill_secs),
         "generation_tok_s": throughput(timing.generation_tokens, timing.generation_secs),
+        // Lifecycle reconciliation (Dec 19 2026): the full relay-side request
+        // time (A) vs the worker-reported backend time (B) over the same
+        // completed jobs. work = B (prefill + generation on the backend),
+        // overhead = A − B (queue + allocation + connection + transfer).
+        // Nulls until jobs are reconciled — never a guess.
+        "relay_jobs": timing.relay_jobs,
+        "relay_secs": timing.relay_secs,
+        "backend_secs": timing.backend_secs,
+        "overhead_secs": timing.overhead_secs,
+        "work_pct": fraction_of(timing.relay_secs, timing.backend_secs),
+        "overhead_pct": fraction_of(timing.relay_secs, timing.overhead_secs),
+        "avg_relay_secs": average(timing.relay_secs, timing.relay_jobs),
+        "avg_backend_secs": average(timing.backend_secs, timing.relay_jobs),
+        "avg_overhead_secs": average(timing.overhead_secs, timing.relay_jobs),
     })
 }
 
@@ -1164,6 +1255,10 @@ impl RelayCore {
 
     pub fn record_stats(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64,
                         prompt: Option<u64>, cached: Option<u64>, ttft: Option<f64>) {
+        // Stash the backend job time for relay-side lifecycle reconciliation
+        // (recorded when the lease completes cleanly — see record_lifecycle).
+        // Stored unconditionally; sanity is enforced at reconciliation time.
+        *lease.backend_secs.lock().unwrap_or_else(|e| e.into_inner()) = Some(seconds);
         if tokens > 0 && seconds.is_finite() && seconds > 0.0 && seconds <= JOB.as_secs_f64() {
             let worker = {
                 let core = self.lock();
@@ -1293,6 +1388,38 @@ impl RelayCore {
                     }
                 }
             }
+        }
+    }
+
+    /// Relay-side lifecycle reconciliation (observability only, Doug Dec 19
+    /// 2026): on a cleanly completed chat job, compare the FULL relay-side
+    /// request time — from the relay beginning to route the request until
+    /// the response has been fully relayed back — against the backend job
+    /// time the worker reported. The difference is non-GPU overhead:
+    /// queueing, server allocation, connection setup, and response transfer.
+    /// Both clocks are measured, never estimated; jobs whose worker never
+    /// sent a Stats frame (no backend time to reconcile against) are left
+    /// out rather than guessed.
+    ///
+    /// Measurement notes (what A actually spans): A starts when the relay
+    /// finished reading/parsing the request and began routing it (session
+    /// creation — client-to-relay upload time is before that and not
+    /// included) and ends when the relay has forwarded the final response
+    /// frame. For streaming responses the client may still be consuming
+    /// after that point; that tail is client-side, not relay overhead.
+    /// Known edge: a preempted-then-reissued request carries its original
+    /// receipt time into the replacement lease, so the preemption wait
+    /// counts as overhead on the worker that ultimately finished it.
+    pub fn record_lifecycle(&self, lease: &Arc<Lease>) {
+        let backend = *lease.backend_secs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(backend_secs) = backend else { return };
+        let relay_secs = lease.session.request_started.elapsed().as_secs_f64();
+        let worker = {
+            let core = self.lock();
+            core.workers.get(&lease.worker).cloned()
+        };
+        if let Some(worker) = worker {
+            worker.record_lifecycle(relay_secs, backend_secs);
         }
     }
 
@@ -1910,6 +2037,12 @@ impl RelayCore {
         if lease.session.kind == JobKind::Chat {
             if succeeded {
                 self.update_record(&lease);
+                // Lifecycle reconciliation (observability only): compare the
+                // full relay-side request time against the backend job time
+                // the worker reported (see record_lifecycle). Runs after the
+                // response has been fully relayed back, so A spans the whole
+                // request as the client experienced it.
+                self.record_lifecycle(&lease);
             } else {
                 // Failure, cancellation, or disconnect: never trust the
                 // worker's cached conversation state again.
@@ -2365,7 +2498,9 @@ impl RelayCore {
                 "effective_avg": effective_avg, "bar": bar,
                 // Time allocation (owner dashboard, Dec 19 2026): measured
                 // prefill vs generation seconds + percentages + speeds for
-                // this worker. Cache-read time is not measured separately;
+                // this worker, plus the lifecycle reconciliation (full
+                // relay-side request time vs backend job time => work vs
+                // overhead). Cache-read time is not measured separately;
                 // see the cache.hit_rate above.
                 "timing": timing_json(&worker.timing_view()),
                 "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
@@ -2717,6 +2852,91 @@ mod timing_tests {
         // Beyond the job budget: no split.
         core.record_stats(&lease, 10, JOB.as_secs_f64() + 1.0, Some(5), None, Some(0.5));
         assert_eq!(worker.timing_view().jobs, 0);
+    }
+
+    #[test]
+    fn lifecycle_reconciles_relay_time_against_backend_time() {
+        let mut timing = Timing::default();
+        // A = 2.0s relay-side, B = 1.5s backend => 0.5s overhead.
+        timing.record_lifecycle(2.0, 1.5);
+        timing.record_lifecycle(1.0, 0.25);
+        assert_eq!(timing.relay_jobs, 2);
+        assert!((timing.relay_secs - 3.0).abs() < 1e-9);
+        assert!((timing.backend_secs - 1.75).abs() < 1e-9);
+        assert!((timing.overhead_secs - 1.25).abs() < 1e-9);
+        // Zero-overhead job (perfect reconciliation) is legitimate.
+        timing.record_lifecycle(1.0, 1.0);
+        assert_eq!(timing.relay_jobs, 3);
+        assert!((timing.overhead_secs - 1.25).abs() < 1e-9);
+        // The backend split counters are untouched by lifecycle records.
+        assert_eq!(timing.jobs, 0);
+    }
+
+    #[test]
+    fn lifecycle_rejects_insane_or_impossible_reconciliation() {
+        let mut timing = Timing::default();
+        timing.record_lifecycle(f64::NAN, 1.0);
+        timing.record_lifecycle(0.0, 1.0);
+        timing.record_lifecycle(-1.0, 1.0);
+        timing.record_lifecycle(f64::INFINITY, 1.0);
+        timing.record_lifecycle(1.0, f64::NAN);
+        timing.record_lifecycle(1.0, -1.0);
+        // Backend time outlasting the whole relay request is impossible:
+        // the sample is dropped rather than reporting negative overhead.
+        timing.record_lifecycle(0.5, 1.0);
+        assert_eq!(timing.relay_jobs, 0);
+        // Zero backend time (instant job) with real relay time is fine:
+        // the whole request time is overhead.
+        timing.record_lifecycle(0.1, 0.0);
+        assert_eq!(timing.relay_jobs, 1);
+        assert!((timing.overhead_secs - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lifecycle_json_is_null_until_jobs_are_reconciled() {
+        let empty = timing_json(&Timing::default());
+        assert_eq!(empty["relay_jobs"], 0);
+        assert!(empty["work_pct"].is_null(), "no reconciliation => null, never NaN");
+        assert!(empty["overhead_pct"].is_null());
+        assert!(empty["avg_relay_secs"].is_null());
+        assert!(empty["avg_overhead_secs"].is_null());
+
+        let mut timing = Timing::default();
+        timing.record_lifecycle(2.0, 1.0);
+        let json = timing_json(&timing);
+        assert!((json["work_pct"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((json["overhead_pct"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((json["avg_relay_secs"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+        assert!((json["avg_backend_secs"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((json["avg_overhead_secs"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn record_stats_stashes_backend_time_for_lifecycle_reconciliation() {
+        let core = fixture();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({}), JobKind::Chat);
+        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        // No Stats frame yet: nothing to reconcile against.
+        core.record_lifecycle(&lease);
+        assert_eq!(worker.timing_view().relay_jobs, 0);
+        // Stats arrives: the backend job time is stashed on the lease.
+        core.record_stats(&lease, 10, 0.01, Some(5), None, None);
+        // Wait past the stashed backend time so the relay-side clock is
+        // strictly larger (the sleep guarantees at least the span elapsed).
+        std::thread::sleep(Duration::from_millis(50));
+        core.record_lifecycle(&lease);
+        let timing = worker.timing_view();
+        assert_eq!(timing.relay_jobs, 1);
+        assert!((timing.backend_secs - 0.01).abs() < 1e-9);
+        assert!(timing.relay_secs >= 0.05, "relay clock ran at least the sleep");
+        assert!(timing.overhead_secs > 0.0);
+        assert!((timing.overhead_secs - (timing.relay_secs - 0.01)).abs() < 1e-9);
     }
 }
 
