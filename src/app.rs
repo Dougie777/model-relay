@@ -195,6 +195,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/docs/HOW-TO-SETUP-A-SERVER.md", get(server_guide_doc))
         .route("/docs/STRATA-NODE-SETUP-GUIDE.md", get(strata_guide_doc))
         .route("/docs/AGENT-ONBOARDING.md", get(agent_onboarding_doc))
+        .route("/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md", get(tokens_guide_doc))
         .route("/chat.html", get(chat_window))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
@@ -289,6 +290,7 @@ const WORKER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-ADD-A-WORKER.md");
 const SERVER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-SETUP-A-SERVER.md");
 const STRATA_GUIDE_MD: &str = include_str!("../docs/STRATA-NODE-SETUP-GUIDE.md");
 const AGENT_ONBOARDING_MD: &str = include_str!("../docs/AGENT-ONBOARDING.md");
+const TOKENS_GUIDE_MD: &str = include_str!("../docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md");
 
 async fn readme_doc() -> Response {
     asset(README_MD, "text/markdown; charset=utf-8")
@@ -308,4 +310,8 @@ async fn strata_guide_doc() -> Response {
 
 async fn agent_onboarding_doc() -> Response {
     asset(AGENT_ONBOARDING_MD, "text/markdown; charset=utf-8")
+}
+
+async fn tokens_guide_doc() -> Response {
+    asset(TOKENS_GUIDE_MD, "text/markdown; charset=utf-8")
 }

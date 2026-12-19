@@ -85,6 +85,13 @@ function applyRole(role, owner) {
   byId('owners').hidden = !admin;
   byId('nav-ledger').hidden = !admin;
   byId('ledger').hidden = !admin;
+  // Capacity table + contribution table are admin-only panels; the owner
+  // view gets its own contribution card inside My stats instead. Hidden
+  // here on role; render() reveals them again when the payload has data.
+  byId('nav-capacity').hidden = !admin;
+  byId('capacity').hidden = !admin;
+  byId('nav-contribution').hidden = !admin;
+  byId('contribution').hidden = !admin;
   // Key owner select: scoped users create keys for themselves only.
   byId('key-owner').hidden = !admin;
   byId('identity-line').textContent = owner
@@ -196,6 +203,285 @@ function renderMyStats(stats) {
   byId('ms-own').textContent = count(stats.own_consumption_30d);
   byId('ms-allowance').textContent = count(stats.surplus_allowance);
   byId('ms-drawn-today').textContent = count(stats.surplus_drawn_today);
+}
+
+// --- Capacity + contribution panels -------------------------------------
+// Rendered from the "capacity" and "contribution" keys the admin /api/status
+// payload gained; the owner-scoped view carries a different "contribution"
+// shape. Every field is optional: missing/null data hides the panel cleanly
+// instead of crashing or printing "undefined".
+const fmtNum = (value, digits = 0) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(digits) : null;
+};
+const fmtAmount = value => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.round(n).toLocaleString() : '—';
+};
+
+function renderCapacity(capacity) {
+  const section = byId('capacity');
+  const row = byId('capacity-row');
+  if (!section || !row) return;
+  const nav = byId('nav-capacity');
+  const setVisible = visible => {
+    section.hidden = !visible;
+    if (nav) nav.hidden = !visible;
+  };
+  if (!capacity || typeof capacity !== 'object' || Array.isArray(capacity)) {
+    setVisible(false);
+    return;
+  }
+  const metrics = [
+    { label: 'Throughput', free: capacity.available_tok_s, total: capacity.total_tok_s, digits: 1, unit: 'tok/s free' },
+    { label: 'Workers', free: capacity.workers_available, total: capacity.workers_online, digits: 0, unit: 'workers idle' },
+    { label: 'Slots', free: capacity.available_slots, total: capacity.total_slots, digits: 0, unit: 'slots free' },
+  ];
+  row.replaceChildren();
+  let shown = 0;
+  for (const metric of metrics) {
+    const free = fmtNum(metric.free, metric.digits);
+    const total = fmtNum(metric.total, metric.digits);
+    if (free === null && total === null) continue;
+    const article = document.createElement('article');
+    const label = document.createElement('p');
+    label.textContent = metric.label;
+    const value = document.createElement('strong');
+    value.textContent = `${free ?? '—'} / ${total ?? '—'}`;
+    const unit = document.createElement('p');
+    unit.textContent = metric.unit;
+    article.append(label, value, unit);
+    row.append(article);
+    shown += 1;
+  }
+  setVisible(shown > 0);
+}
+
+function renderAdminContribution(contribution) {
+  const section = byId('contribution');
+  const tbody = byId('contribution-rows');
+  const abuseRow = byId('abuse-row');
+  if (!section || !tbody) return;
+  if (!contribution || typeof contribution !== 'object' || Array.isArray(contribution)) {
+    section.hidden = true;
+    const nav = byId('nav-contribution');
+    if (nav) nav.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  const nav = byId('nav-contribution');
+  if (nav) nav.hidden = false;
+  if (abuseRow) {
+    abuseRow.replaceChildren();
+    const abuse = contribution.abuse && typeof contribution.abuse === 'object' ? contribution.abuse : {};
+    let any = false;
+    for (const [key, label] of [
+      ['duplicates', 'Duplicates'],
+      ['self_service', 'Self-service'],
+      ['reciprocal_pairs', 'Reciprocal pairs'],
+      ['disposable_accounts', 'Disposable accounts'],
+    ]) {
+      const count = Number(abuse[key]);
+      if (Number.isFinite(count) && count > 0) {
+        abuseRow.append(tag(`${label}: ${count}`, 'warning'));
+        any = true;
+      }
+    }
+    for (const flag of Array.isArray(abuse.flags) ? abuse.flags : []) {
+      const text = typeof flag === 'string'
+        ? flag
+        : flag && typeof flag === 'object'
+          ? (flag.message || flag.reason || flag.detail || flag.code || null)
+          : null;
+      if (text) {
+        abuseRow.append(tag(String(text), 'muted'));
+        any = true;
+      }
+    }
+    abuseRow.hidden = !any;
+  }
+  tbody.replaceChildren();
+  const owners = Array.isArray(contribution.owners) ? contribution.owners : [];
+  if (!owners.length) {
+    tbody.append(emptyRow('No contribution data yet.', 7));
+    return;
+  }
+  for (const owner of owners) {
+    const name = document.createElement('span');
+    const dot = document.createElement('span');
+    dot.className = 'status-dot ' + (owner.online ? 'on' : 'off');
+    dot.title = owner.online ? 'Online' : 'Offline';
+    name.append(dot, document.createTextNode(String(owner.owner ?? 'unknown')));
+    tbody.append(row([
+      name,
+      fmtNum(owner.availability_score, 1) ?? '—',
+      fmtAmount(owner.exchange_balance),
+      fmtAmount(owner.supplied_total),
+      fmtAmount(owner.consumed_total),
+      fmtAmount(owner.reserved),
+      fmtAmount(owner.legacy_spendable),
+    ]));
+  }
+}
+
+function renderOwnerContribution(contribution) {
+  const group = byId('owner-contribution');
+  if (!group) return;
+  const valid = contribution && typeof contribution === 'object' && !Array.isArray(contribution)
+    && contribution.exchange && typeof contribution.exchange === 'object';
+  if (!valid) {
+    group.hidden = true;
+    return;
+  }
+  group.hidden = false;
+  const exchange = contribution.exchange;
+  setText('oc-score', fmtNum(contribution.availability_score, 1) ?? '—');
+  setText('oc-balance', fmtAmount(exchange.balance));
+  setText('oc-supplied', fmtAmount(exchange.supplied_total));
+  setText('oc-consumed', fmtAmount(exchange.consumed_total));
+  setText('oc-reserved', fmtAmount(exchange.reserved));
+  setText('oc-legacy', fmtAmount(contribution.legacy_spendable));
+  const status = byId('oc-status');
+  if (status) {
+    status.replaceChildren();
+    const dot = document.createElement('span');
+    dot.className = 'status-dot ' + (contribution.online ? 'on' : 'off');
+    status.append(dot, document.createTextNode(contribution.online ? 'Online' : 'Offline'));
+  }
+}
+
+// Owner capacity estimate (Dec 19 2026): Doug's "how many tokens and how many
+// workers are available to me right now" question. The server computes a
+// proportional estimate from the owner's 7-day availability share of total
+// network availability (share x idle network capacity); this only renders it.
+// Missing data or zero availability history shows "—" instead of guessing.
+function renderOwnerCapacity(capacity) {
+  const block = byId('oc-capacity-estimate');
+  if (!block) return;
+  const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
+  const owner = isObject(capacity) && isObject(capacity.owner) ? capacity.owner : null;
+  if (!owner) {
+    block.hidden = true;
+    return;
+  }
+  block.hidden = false;
+  // Share is only meaningful once there is availability history to divide.
+  const total = Number(owner.network_availability_total);
+  const share = Number(owner.share);
+  setText('oc-share', Number.isFinite(total) && total > 0 && Number.isFinite(share)
+    ? `${(share * 100).toFixed(1)}%` : '—');
+  const estTok = Number(owner.estimated_available_tok_s);
+  setText('oc-est-tok', Number.isFinite(estTok)
+    ? `~${Math.round(estTok).toLocaleString()} tok/s` : '—');
+  const estWorkers = Number(owner.estimated_workers_available);
+  setText('oc-est-workers', Number.isFinite(estWorkers) ? `~${estWorkers.toFixed(1)}` : '—');
+  const estSlots = Number(owner.estimated_available_slots);
+  setText('oc-est-slots', Number.isFinite(estSlots) ? `~${estSlots.toFixed(1)}` : '—');
+}
+
+// Server time allocation (Dec 19 2026): Doug's "where does my compute time
+// actually go" view — % of measured job time in prefill (time-to-first-token)
+// vs generation, totaled across the owner's servers and broken out per
+// server, plus average speeds and the cache hit rate. Cache-read time is not
+// measured separately (the backend reports cached-token counts but no cache
+// timing), so the cache surfaces as a hit rate, not a time slice — the
+// tooltips say exactly that.
+function pctText(value) {
+  if (value == null) return '—';
+  const n = Number(value);
+  return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : '—';
+}
+
+function tokText(value) {
+  if (value == null) return '—';
+  const n = Number(value);
+  return Number.isFinite(n) ? `${n.toFixed(1)} tok/s` : '—';
+}
+
+function secText(value) {
+  if (value == null) return '—';
+  const n = Number(value);
+  return Number.isFinite(n) ? `${n.toFixed(2)}s` : '—';
+}
+
+function renderTimeAllocation(alloc) {
+  const group = byId('server-time');
+  if (!group) return;
+  const valid = alloc && typeof alloc === 'object' && !Array.isArray(alloc);
+  if (!valid) {
+    group.hidden = true;
+    return;
+  }
+  group.hidden = false;
+  const jobs = Number(alloc.jobs) || 0;
+  const prefillPct = Number(alloc.prefill_pct);
+  const generationPct = Number(alloc.generation_pct);
+  const bar = byId('alloc-bar');
+  if (bar) {
+    if (jobs > 0 && Number.isFinite(prefillPct) && Number.isFinite(generationPct)) {
+      bar.hidden = false;
+      byId('alloc-prefill-seg').style.width = `${(prefillPct * 100).toFixed(1)}%`;
+      byId('alloc-gen-seg').style.width = `${(generationPct * 100).toFixed(1)}%`;
+    } else {
+      bar.hidden = true;
+    }
+  }
+  setText('st-prefill-pct', pctText(alloc.prefill_pct));
+  setText('st-gen-pct', pctText(alloc.generation_pct));
+  setText('st-cache-pct', pctText(alloc.cache_hit_rate));
+  setText('st-prefill-tok', tokText(alloc.prefill_tok_s));
+  setText('st-gen-tok', tokText(alloc.generation_tok_s));
+  // Work vs overhead reconciliation (Dec 19): the full relay-side request
+  // time split into backend work (prefill + generation) and non-GPU overhead
+  // (queue + allocation + connection + transfer). Measured per completed
+  // request; hidden until at least one job is reconciled — never a guess.
+  const relayJobs = Number(alloc.relay_jobs) || 0;
+  const workPct = Number(alloc.work_pct);
+  const overheadPct = Number(alloc.overhead_pct);
+  const reconReady = relayJobs > 0 && Number.isFinite(workPct) && Number.isFinite(overheadPct);
+  const reconBar = byId('recon-bar');
+  if (reconBar) {
+    if (reconReady) {
+      reconBar.hidden = false;
+      byId('recon-work-seg').style.width = `${(workPct * 100).toFixed(1)}%`;
+      byId('recon-overhead-seg').style.width = `${(overheadPct * 100).toFixed(1)}%`;
+    } else {
+      reconBar.hidden = true;
+    }
+  }
+  for (const id of ['recon-head', 'recon-legend', 'recon-stats']) {
+    const element = byId(id);
+    if (element) element.hidden = !reconReady;
+  }
+  setText('st-work-pct', pctText(alloc.work_pct));
+  setText('st-overhead-pct', pctText(alloc.overhead_pct));
+  setText('st-overhead-avg', secText(alloc.avg_overhead_secs));
+  const tbody = byId('alloc-rows');
+  const wrap = byId('alloc-table-wrap');
+  if (!tbody || !wrap) return;
+  // Per-server rows: anything with measured job time, cache activity, or a
+  // reconciled request lifecycle.
+  const rows = (Array.isArray(alloc.workers) ? alloc.workers : [])
+    .filter(worker => (Number(worker.jobs) || 0) > 0 || worker.cache_hit_rate != null
+      || (Number(worker.relay_jobs) || 0) > 0)
+    .map(worker => row([
+      worker.name || '—',
+      String(Number(worker.jobs) || 0),
+      pctText(worker.prefill_pct),
+      pctText(worker.generation_pct),
+      tokText(worker.prefill_tok_s),
+      tokText(worker.generation_tok_s),
+      pctText(worker.cache_hit_rate),
+      pctText(worker.overhead_pct),
+      secText(worker.avg_overhead_secs),
+    ]));
+  if (rows.length) {
+    wrap.hidden = false;
+    tbody.replaceChildren(...rows);
+  } else {
+    wrap.hidden = true;
+    tbody.replaceChildren();
+  }
 }
 
 function renderOwners(owners) {
@@ -361,6 +647,9 @@ function render(data) {
   // is presentation, not enforcement.
   if (mySession && mySession.role !== 'admin') {
     renderMyStats(data.my_stats);
+    renderOwnerContribution(data.contribution);
+    renderOwnerCapacity(data.capacity);
+    renderTimeAllocation(data.time_allocation);
     // Scoped users see the workers they are USING (all of them) with their
     // own machines flagged first.
     const workers = [...(data.own_workers || []), ...(data.other_workers || [])];
@@ -392,6 +681,8 @@ function render(data) {
   renderOwners(data.owners || []);
   renderKeys(data.keys || [], data.owners || []);
   renderLedger(data.ledger);
+  renderCapacity(data.capacity);
+  renderAdminContribution(data.contribution);
   const activityRows = (data.activity || []).map(item => row([
     time.format(item.timestamp * 1000), item.model, item.preference,
     item.caller || 'guest', clientChip(item.client, item.cache_key),

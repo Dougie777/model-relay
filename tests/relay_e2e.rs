@@ -25,6 +25,7 @@ struct Server {
     port: u16,
     path: std::path::PathBuf,
     ledger: Arc<relay::ledger::LedgerStore>,
+    exchange: Arc<relay::exchange::ExchangeStore>,
 }
 
 /// Log in to the dashboard and return the session cookie value.
@@ -70,9 +71,13 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path(&format!("{tag}-keys"))).unwrap());
     let usage = Arc::new(relay::usage::UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
     let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap());
+    let exchange = Arc::new(relay::exchange::ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap());
+    let availability = Arc::new(relay::availability::AvailabilityStore::open(temp_path(&format!("{tag}-availability"))).unwrap());
+    let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap());
     let server_ledger = ledger.clone();
+    let server_exchange = exchange.clone();
     let state = AppState::new(
-        RelayCore::new(usage.clone(), ledger.clone()),
+        RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse),
         registry,
         keys,
         usage,
@@ -86,7 +91,7 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
-    Server { port, path, ledger: server_ledger }
+    Server { port, path, ledger: server_ledger, exchange: server_exchange }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -194,8 +199,22 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                 };
                 let cached_report: Option<u64> = content.strip_prefix("cache:")
                     .and_then(|rest| rest.parse().ok());
-                let ttft_report: Option<f64> = content.strip_prefix("ttft:")
+                // "slow:MS" => hold the job MS milliseconds before answering
+                // and report that real elapsed time as the backend job
+                // seconds (ttft = a third of it). Exercises the relay-side
+                // lifecycle reconciliation with a realistic A >= B split.
+                let slow_ms: Option<u64> = content.strip_prefix("slow:")
                     .and_then(|rest| rest.parse().ok());
+                if let Some(ms) = slow_ms {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                let seconds_report = match slow_ms {
+                    Some(ms) => ms as f64 / 1000.0,
+                    None => 1.0,
+                };
+                let ttft_report: Option<f64> = content.strip_prefix("ttft:")
+                    .and_then(|rest| rest.parse().ok())
+                    .or_else(|| slow_ms.map(|ms| ms as f64 / 3000.0));
                 let completion = serde_json::json!({
                     "id": format!("chatcmpl-{id}"),
                     "model": body.get("model").cloned().unwrap_or(serde_json::Value::Null),
@@ -208,7 +227,7 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                     WorkerFrame::Headers { id: id.clone(), status: 200,
                         content_type: "application/json".to_string() },
                     WorkerFrame::Chunk { id: id.clone(), data: STANDARD.encode(payload.as_bytes()) },
-                    WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: 1.0,
+                    WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: seconds_report,
                                          prompt_tokens: Some(5), cached_tokens: cached_report,
                                          ttft_secs: ttft_report },
                     WorkerFrame::End { id: id.clone() },
@@ -600,6 +619,7 @@ async fn docs_endpoints_serve_embedded_readme() {
         ("/README.md", "model-relay"),
         ("/docs/HOW-TO-ADD-A-WORKER.md", "How to add a worker"),
         ("/docs/HOW-TO-SETUP-A-SERVER.md", "How to set up a server"),
+        ("/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md", "How Tokens Are Earned and Exchanged"),
     ] {
         let response = client.get(format!("{base}{path}")).send().await.unwrap();
         assert_eq!(response.status(), 200, "{path}");
@@ -614,15 +634,18 @@ async fn docs_endpoints_serve_embedded_readme() {
 
 #[tokio::test]
 async fn suspension_backoff_ladder_and_reset() {
-    use relay::protocol::{ServerFrame, WorkerFrame};
+    use relay::protocol::ServerFrame;
     use relay::scheduling::{WorkerState, BAD_STRIKES, SUSPEND_MAX_SECS, SUSPEND_SECS};
     let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel::<ServerFrame>();
     let worker = Arc::new(WorkerState::new(
         "flaky".to_string(), "alice".to_string(), 1,
         vec!["m".to_string()], HashMap::new(), HashMap::new(), cmd_tx));
-    let core = RelayCore::new(Arc::new(relay::usage::UsageStore::open(
-        temp_path("backoff")).unwrap()),
-        Arc::new(relay::ledger::LedgerStore::open(temp_path("backoff-ledger")).unwrap()));
+    let core = RelayCore::new(
+        Arc::new(relay::usage::UsageStore::open(temp_path("backoff")).unwrap()),
+        Arc::new(relay::ledger::LedgerStore::open(temp_path("backoff-ledger")).unwrap()),
+        Arc::new(relay::exchange::ExchangeStore::open(temp_path("backoff-exchange")).unwrap()),
+        Arc::new(relay::availability::AvailabilityStore::open(temp_path("backoff-avail")).unwrap()),
+        Arc::new(relay::abuse::AbuseMonitor::open(temp_path("backoff-abuse")).unwrap()));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 
@@ -789,12 +812,153 @@ async fn prefill_and_effective_speeds_reported_per_worker() {
     assert!((raw - 10.0).abs() < 0.01, "raw_avg={raw}");
     let prefill = worker["prefill_avg"].as_f64().unwrap();
     assert!((prefill - 20.0).abs() < 0.01, "prefill_avg={prefill}");
-    // Ledger bar after this one job: 10 tok / 1.0 s = 10 tok/s. Raw 10 clamped
-    // to [10, 30] stays 10 => effective equals raw here.
+    // Ledger bar after this one job is FULL WORK TIME (Doug, Dec 19): the
+    // job produced 10 tokens over 1.0s of backend work (prefill + cache +
+    // inference), so the bar = 10 / 1.0 = 10 tok/s — TTFT is not subtracted;
+    // full query work time supersedes the earlier generation-only approach.
+    // Raw 10 clamped to [10, bar*3=30] stays 10, so effective still equals
+    // raw here.
     let bar = worker["bar"].as_f64().unwrap();
     assert!((bar - 10.0).abs() < 0.01, "bar={bar}");
     let effective = worker["effective_avg"].as_f64().unwrap();
     assert!((effective - 10.0).abs() < 0.01, "effective_avg={effective}");
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn owner_time_allocation_reported_per_owner_and_per_worker() {
+    let server = start_server("timealloc",
+        &[("alice", "alice-password-123"), ("bob", "bob-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    // Alice's worker reports 0.25s time-to-first-token per job (5 prompt
+    // tokens, 10 completion tokens, 1.0s wall clock => 25% prefill / 75%
+    // generation).
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["timealloc-model".to_string()], HashMap::new(), "ttft:0.25".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+    // Bob's worker connects too, so scoping can be asserted.
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _bob_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        bob_key.clone(), "bob".to_string(), "bob-gpu".to_string(),
+        vec!["timealloc-model".to_string()], HashMap::new(), "ttft:0.5".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({"model": "timealloc-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+
+    // Alice's scoped dashboard carries her time allocation: one measured job,
+    // 0.25s prefill + 0.75s generation.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let alloc = &status["time_allocation"];
+    assert_eq!(alloc["jobs"], 1);
+    assert!((alloc["prefill_secs"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((alloc["generation_secs"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    assert!((alloc["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((alloc["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    // 5 prompt tokens / 0.25s prefill; 10 completion tokens / 0.75s generation.
+    assert!((alloc["prefill_tok_s"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!((alloc["generation_tok_s"].as_f64().unwrap() - 10.0 / 0.75).abs() < 1e-6);
+    // Scoping: bob's worker is NOT in alice's breakdown.
+    let rows = alloc["workers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "alice-gpu");
+    // Per-worker timing is on the worker entry too (admin/owner worker list).
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("alice's worker listed");
+    assert!((worker["timing"]["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((worker["timing"]["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+
+    // Bob's view has his own worker but zero measured jobs: nulls, not NaN,
+    // and no alice data leaking in.
+    let bob_cookie = owner_cookie(server.port, "bob", "bob-password-1").await;
+    let bob_status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(bob_status["time_allocation"]["jobs"], 0);
+    assert!(bob_status["time_allocation"]["prefill_pct"].is_null());
+    assert!(bob_status["time_allocation"]["generation_pct"].is_null());
+    let bob_rows = bob_status["time_allocation"]["workers"].as_array().unwrap();
+    assert_eq!(bob_rows.len(), 1);
+    assert_eq!(bob_rows[0]["name"], "bob-gpu");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn lifecycle_reconciliation_reports_work_vs_overhead() {
+    let server = start_server("lifecycle", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    // The worker holds each job 150ms and reports that real elapsed time as
+    // the backend job seconds (ttft = 50ms of it). The relay-side full
+    // request time must therefore contain the backend job plus the relay's
+    // own allocation/connection/transfer overhead — measured, not guessed.
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["lifecycle-model".to_string()], HashMap::new(), "slow:150".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({"model": "lifecycle-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+    let body: Value = turn.json().await.unwrap();
+    assert!(body.get("choices").is_some(), "response delivered end-to-end");
+
+    // The reconciliation lands when the lease completes cleanly, which races
+    // the client observing the response end: poll briefly for it.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
+    let mut status: Value = Value::Null;
+    for _ in 0..50 {
+        status = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+            .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        if status["time_allocation"]["relay_jobs"].as_u64().unwrap_or(0) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let alloc = &status["time_allocation"];
+    assert_eq!(alloc["relay_jobs"], 1, "the completed job reconciled");
+    let backend = alloc["backend_secs"].as_f64().unwrap();
+    let relay = alloc["relay_secs"].as_f64().unwrap();
+    let overhead = alloc["overhead_secs"].as_f64().unwrap();
+    assert!((backend - 0.15).abs() < 1e-6, "backend_secs={backend}");
+    assert!(relay >= backend, "the full request time must contain the backend job");
+    assert!((overhead - (relay - backend)).abs() < 1e-9, "overhead = relay - backend");
+    assert!(overhead > 0.0, "relay-side overhead between request and worker is real");
+    // The breakdown adds up: work + overhead = 100% of request time.
+    let work_pct = alloc["work_pct"].as_f64().unwrap();
+    let overhead_pct = alloc["overhead_pct"].as_f64().unwrap();
+    assert!((work_pct + overhead_pct - 1.0).abs() < 1e-9);
+    assert!(work_pct > 0.0 && overhead_pct > 0.0);
+    // Averages per reconciled request.
+    assert!((alloc["avg_overhead_secs"].as_f64().unwrap() - overhead).abs() < 1e-9);
+    assert!((alloc["avg_relay_secs"].as_f64().unwrap() - relay).abs() < 1e-9);
+    // The per-worker block carries the same reconciliation.
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("worker listed");
+    assert_eq!(worker["timing"]["relay_jobs"], 1);
+    assert!((worker["timing"]["overhead_secs"].as_f64().unwrap() - overhead).abs() < 1e-9);
+
     let _ = std::fs::remove_file(&server.path);
 }
 
@@ -904,16 +1068,17 @@ async fn zero_credit_new_owner_with_own_worker_is_never_gated() {
 
 #[tokio::test]
 async fn zero_credit_new_owner_without_own_worker_is_rejected() {
-    // With NO own worker online, a fresh owner drawing on the network still
-    // hits the surplus gate: freshness is checked first, so the distinct
-    // code is surplus_expired ("earn or come back").
+    // With NO own worker online, a fresh owner drawing on the network hits the
+    // contribution gate (spec Dec 18 2026 §13): no verified contributing node
+    // and no positive exchange balance => rejected with the distinct code
+    // no_contribution_access ("connect a node or earn credits").
     let server = start_server("surplus-new", &[("alice", "alice-password-1")]).await;
     let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     // No worker of alice's is connected; the request has nowhere to go but
     // the gate (which rejects before routing).
     let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
     assert_eq!(status, 403);
-    assert_eq!(body["error"]["code"], "surplus_expired");
+    assert_eq!(body["error"]["code"], "no_contribution_access");
     let _ = std::fs::remove_file(&server.path);
 }
 
@@ -945,7 +1110,7 @@ async fn credit_earners_never_hit_the_surplus_gate() {
     // utilization. Documents the tier boundary — only ZERO-credit owners
     // are subject to the surplus gate.
     let server = start_server("surplus-tier-boundary", &[("alice", "alice-password-1")]).await;
-    server.ledger.record_job("alice", 1000, 20.0, 50.0);
+    server.ledger.record_job("alice", 1000, 20.0, 50.0, None);
     server.ledger.record_consumption("alice", 3000);
     let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
@@ -962,16 +1127,83 @@ async fn credit_earners_never_hit_the_surplus_gate() {
 }
 
 #[tokio::test]
+async fn exchange_recorded_matched_pair_for_cross_owner_service() {
+    // Spec Dec 18 2026 §4: when one member's node performs verified work for
+    // another, the exchange ledger records a matched pair — provider
+    // +credits, requester -credits — busy or idle, deduped by lease id.
+    // Self-service work earns no net reward.
+    let server = start_server("exchange-pair", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+    ]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "w1".to_string(),
+        vec!["test-model".to_string()], HashMap::new(),
+        "hello from alice".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+    // Seed bob with a positive exchange balance so the contribution gate lets
+    // him draw on network capacity without his own node (bob supplies, alice
+    // consumes: bob +1000, alice -1000).
+    server.exchange.record_exchange("bob", "alice", 1_000.0, "seed-bob");
+    assert!(server.exchange.balance("bob") > 999.0);
+    assert!(server.exchange.balance("alice") < -999.0);
+
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let (status, body) = chat_status(server.port, &bob_key, "test-model").await;
+    assert_eq!(status, 200, "bob's request is served on alice's node");
+    assert_eq!(body["choices"][0]["message"]["content"], "hello from alice");
+
+    // The served job appears as a matched pair (fake worker reports 10
+    // completion tokens in 1.0s): the exchange ledger stores a
+    // provider-side + requester-side entry sharing one exchange_id (same
+    // fields on both sides; balance math dedupes per side by exchange_id).
+    let rows: Vec<_> = server.exchange
+        .recent("alice", 10)
+        .into_iter()
+        .filter(|e| e.provider == "alice" && e.requester == "bob"
+            && e.exchange_id != "seed-bob")
+        .collect();
+    let mut ids: Vec<&str> = rows.iter().map(|e| e.exchange_id.as_str()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 1, "exactly one exchange for the served job");
+    assert_eq!(rows.len(), 2, "matched pair stored as two side entries");
+    let credits = rows[0].credits;
+    assert!(credits > 0.0, "serving work earns the provider");
+    // Matched: bob consumed exactly what alice earned; balances move by the
+    // same amount in opposite directions.
+    assert!((server.exchange.consumed_total("bob") - credits).abs() < 1e-6,
+        "requester consumed the same amount the provider earned");
+    assert!((server.exchange.balance("bob") - (1_000.0 - credits)).abs() < 1e-6);
+    assert!((server.exchange.balance("alice") - (-1_000.0 + credits)).abs() < 1e-6);
+
+    // Self-service earns nothing: alice's own request is served by her own
+    // node and must not move balances.
+    let alice_balance_before = server.exchange.balance("alice");
+    let (status, _body) = chat_status(server.port, &alice_key, "test-model").await;
+    assert_eq!(status, 200);
+    assert!((server.exchange.balance("alice") - alice_balance_before).abs() < 1e-9,
+        "self-service must not earn net credits");
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn surplus_gate_freshness_expires_before_allowance_matters() {
-    // Freshness is checked before allowance: once the window passes, an
-    // owner with a positive allowance is still surplus_expired. Unit-level
-    // check through the ledger API (e2e server shares one store).
+    // Freshness is checked before allowance: once the window passes, the
+    // legacy surplus rights expire. Unit-level check through the ledger API
+    // (e2e server shares one store).
     let path = std::env::temp_dir().join(format!("surplus-e2e-fresh-{}.json",
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap().as_secs()));
     unsafe { std::env::set_var("RELAY_SURPLUS_FRESHNESS_SECS", "1") };
     let ledger = relay::ledger::LedgerStore::open(&path).unwrap();
-    ledger.record_job("alice", 1000, 20.0, 50.0);
+    ledger.record_job("alice", 1000, 20.0, 50.0, None);
     ledger.record_consumption("alice", 3000);
     assert!(ledger.is_fresh("alice"));
     assert!(ledger.surplus_allowance("alice") > 0.0);
@@ -1030,6 +1262,27 @@ async fn owner_login_and_scoped_status() {
     let keys = status["keys"].as_array().cloned().unwrap_or_default();
     assert!(keys.iter().all(|k| k["owner"] == "alice"),
         "scoped users only see their own keys");
+
+    // Capacity estimate block (Dec 19 2026): scoped owners get the network's
+    // live capacity plus their own proportional estimate. With no workers
+    // connected and no availability history yet, the share and estimates are
+    // zero — but the shape must be present and correctly typed.
+    let capacity = status["capacity"].as_object().expect("scoped status carries capacity");
+    let network = capacity["network"].as_object().expect("capacity.network block");
+    for field in ["workers_online", "workers_available", "total_slots", "busy_slots", "available_slots"] {
+        assert!(network[field].is_u64(), "capacity.network.{field} is a count");
+    }
+    assert!(network["total_tok_s"].is_number(), "capacity.network.total_tok_s is numeric");
+    assert!(network["available_tok_s"].is_number(), "capacity.network.available_tok_s is numeric");
+    let owner_cap = capacity["owner"].as_object().expect("capacity.owner estimate block");
+    assert!(owner_cap["availability_score"].is_number());
+    assert!(owner_cap["network_availability_total"].is_number());
+    let share = owner_cap["share"].as_f64().expect("share is numeric");
+    assert!((0.0..=1.0).contains(&share), "share stays within [0, 1]");
+    assert_eq!(share, 0.0, "no availability history yet -> zero share");
+    assert_eq!(owner_cap["estimated_available_tok_s"].as_f64(), Some(0.0));
+    assert_eq!(owner_cap["estimated_workers_available"].as_f64(), Some(0.0));
+    assert_eq!(owner_cap["estimated_available_slots"].as_f64(), Some(0.0));
 
     // Alice cannot create a key for bob: scoped owners are blocked from
     // creating keys for anyone but themselves (Doug, Dec 16).
@@ -1110,8 +1363,11 @@ async fn admin_owner_sees_network_but_user_does_not() {
     let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path("admin-keys")).unwrap());
     let usage = Arc::new(relay::usage::UsageStore::open(temp_path("admin-usage")).unwrap());
     let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path("admin-ledger")).unwrap());
+    let exchange = Arc::new(relay::exchange::ExchangeStore::open(temp_path("admin-exchange")).unwrap());
+    let availability = Arc::new(relay::availability::AvailabilityStore::open(temp_path("admin-availability")).unwrap());
+    let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path("admin-abuse")).unwrap());
     let state = AppState::new(
-        RelayCore::new(usage.clone(), ledger.clone()),
+        RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse),
         registry, keys, usage, ledger,
         Config {
             dashboard_password: "dashboard-password-123".to_string(),

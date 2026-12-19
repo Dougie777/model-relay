@@ -60,6 +60,7 @@
             <a href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a> ·
             <a href="/docs/HOW-TO-SETUP-A-SERVER.md">Set up a server</a> ·
             <a href="/docs/STRATA-NODE-SETUP-GUIDE.md">Set up a Strata node</a> ·
+            <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a> ·
             <a href="https://github.com/Dougie777/model-relay" target="_blank" rel="noopener">Source on GitHub</a>
           </p>
         </div>
@@ -106,7 +107,8 @@
         <a href="https://github.com/Dougie777/model-relay" target="_blank" rel="noopener">Source &amp; docs on GitHub (fork)</a> ·
         <a href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a> ·
         <a href="/docs/HOW-TO-SETUP-A-SERVER.md">Set up a server</a> ·
-        <a href="/docs/STRATA-NODE-SETUP-GUIDE.md">Set up a Strata node</a>
+        <a href="/docs/STRATA-NODE-SETUP-GUIDE.md">Set up a Strata node</a> ·
+        <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a>
       </p>
     </div>
   </section>
@@ -115,12 +117,14 @@
       <a class="brand" href="#overview"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
       <nav aria-label="Dashboard">
         <a href="#overview">Overview</a>
+        <a href="#capacity" id="nav-capacity" hidden>Capacity</a>
         <a href="#mystats" id="nav-mystats" hidden>My stats</a>
         <a href="#cache">Prompt cache</a>
         <a href="#workers">Workers</a>
         <a href="#owners" id="nav-owners">Owners</a>
         <a href="#keys">Keys &amp; usage</a>
         <a href="#ledger" id="nav-ledger">Contributions</a>
+        <a href="#contribution" id="nav-contribution" hidden>Exchange</a>
         <a href="#playground">Playground</a>
         <a href="#activity">Activity</a>
         <a href="/README.md" target="_blank" rel="noopener">Docs (GitHub)</a>
@@ -138,13 +142,42 @@
         <article><p>Requests served</p><strong id="succeeded">0</strong></article>
         <article><p>Preemptions</p><strong id="preempts">0</strong></article>
       </div>
+      <section id="capacity" class="panel" hidden>
+        <header class="section-header"><h2>Network capacity right now</h2><span>Live pool throughput and idle capacity</span></header>
+        <div class="capacity-row" id="capacity-row"></div>
+      </section>
       <section id="mystats" class="panel" hidden>
         <header class="section-header"><h2>My stats</h2><span>Your contribution and usage — only your data</span></header>
         <div class="stats-body">
+          <div class="stat-group" id="owner-contribution" hidden>
+            <h3>Contribution &amp; exchange</h3>
+            <div class="stat-row">
+              <article><p>Availability score</p><strong id="oc-score">—</strong></article>
+              <article title="Your 7-day availability score ÷ every owner's scores — your proportional slice of network capacity."><p>Your share</p><strong id="oc-share">—</strong></article>
+              <article title="Permanent earned credits from the exchange ledger (supplied − consumed). Speed-weighted; never expires."><p>Exchange balance</p><strong id="oc-balance">—</strong></article>
+              <article><p>Status</p><strong id="oc-status">—</strong></article>
+            </div>
+            <div class="stat-row" style="margin-top:12px">
+              <article><p>Legacy spendable</p><strong id="oc-legacy">—</strong></article>
+              <article><p>Supplied (total)</p><strong id="oc-supplied">—</strong></article>
+              <article><p>Consumed (total)</p><strong id="oc-consumed">—</strong></article>
+              <article><p>Reserved</p><strong id="oc-reserved">—</strong></article>
+            </div>
+            <div id="oc-capacity-estimate" hidden>
+              <h3 style="margin:18px 0 12px">Your capacity right now (estimate)</h3>
+              <div class="stat-row">
+                <article title="Your share × the network's currently-idle throughput (free slots × verified benchmark speeds). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity</p><strong id="oc-est-tok">—</strong></article>
+                <article title="Your share × the workers with a free slot right now. Estimate only."><p>Estimated workers</p><strong id="oc-est-workers">—</strong></article>
+                <article title="Your share × the free slots across the network right now. Estimate only."><p>Estimated slots</p><strong id="oc-est-slots">—</strong></article>
+              </div>
+              <p class="my-stats-note">Estimate, not a reservation: your availability share of the network's idle capacity at this moment. Your own machines are always available to you on top of this.</p>
+            </div>
+            <p class="explainer" style="padding-left:0;padding-right:0">Earned credits are permanent — earnings and spending accumulate and never expire. The availability score (7-day rolling) measures contribution potential and sets your Capacity Allowance: permission to use capacity, not currency — not transferable, not withdrawable. <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
+          </div>
           <div class="stat-group">
             <h3>Credits &amp; surplus</h3>
             <div class="stat-row">
-              <article><p>Credits banked</p><strong id="ms-credits">0</strong></article>
+              <article title="Speed-weighted credits banked from your machines' contribution — not a raw token count."><p>Banked Token Credits</p><strong id="ms-credits">0</strong></article>
               <article><p>Surplus allowance</p><strong id="ms-allowance">0</strong></article>
               <article><p>Surplus drawn today</p><strong id="ms-drawn-today">0</strong></article>
             </div>
@@ -155,6 +188,8 @@
               <article><p>Tokens contributed (all-time)</p><strong id="ms-generated">0</strong></article>
               <article><p>Contributed (30d)</p><strong id="ms-contributed">0</strong></article>
               <article><p>Jobs served</p><strong id="ms-jobs">0</strong></article>
+            </div>
+            <div class="stat-row" style="margin-top:12px">
               <article><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
               <article><p>Network bar (30d)</p><strong id="ms-bar">—</strong></article>
               <article><p>Contribution rights</p><strong id="ms-fresh">—</strong></article>
@@ -166,6 +201,45 @@
               <article><p>Used on my servers</p><strong id="ms-own">0</strong></article>
               <article><p>Used on others&#39; servers</p><strong id="ms-other">0</strong></article>
             </div>
+          </div>
+          <div class="stat-group" id="server-time" hidden>
+            <h3>Where your servers spend their time</h3>
+            <div class="alloc-bar" id="alloc-bar" hidden aria-hidden="true">
+              <span class="alloc-seg alloc-prefill" id="alloc-prefill-seg" title="Prefill: time-to-first-token"></span>
+              <span class="alloc-seg alloc-gen" id="alloc-gen-seg" title="Generation: tokens after the first"></span>
+            </div>
+            <p class="alloc-legend">
+              <span><i class="alloc-swatch alloc-prefill"></i>Prefill (time-to-first-token)</span>
+              <span><i class="alloc-swatch alloc-gen"></i>Generation</span>
+            </p>
+            <div class="stat-row">
+              <article title="Share of measured job time spent in prefill (time-to-first-token), totaled across your servers. Measured on jobs where TTFT was captured; jobs without a TTFT measurement are left out, not guessed."><p>Prefill time</p><strong id="st-prefill-pct">—</strong></article>
+              <article title="Share of measured job time spent generating tokens (total time − time-to-first-token), totaled across your servers."><p>Generation time</p><strong id="st-gen-pct">—</strong></article>
+              <article title="Cached tokens ÷ prompt tokens across your servers. Cache-read time is NOT measured separately — the backend reports cached-token counts but no cache timing, so cached prefill happens inside time-to-first-token. This hit rate is shown instead of a fabricated cache-time slice."><p>Cache hit rate</p><strong id="st-cache-pct">—</strong></article>
+              <article title="Prompt tokens ÷ prefill seconds across measured jobs (includes cached tokens — cached prefill is part of TTFT)."><p>Avg prefill speed</p><strong id="st-prefill-tok">—</strong></article>
+              <article title="Completion tokens ÷ generation seconds (total − TTFT) across measured jobs."><p>Avg generation speed</p><strong id="st-gen-tok">—</strong></article>
+            </div>
+            <h3 id="recon-head" hidden>Request time: work vs overhead</h3>
+            <div class="alloc-bar" id="recon-bar" hidden aria-hidden="true">
+              <span class="alloc-seg alloc-work" id="recon-work-seg" title="Work: prefill + generation measured on the backend"></span>
+              <span class="alloc-seg alloc-overhead" id="recon-overhead-seg" title="Overhead: queueing, server allocation, connection setup, and response transfer — everything outside the backend job"></span>
+            </div>
+            <p class="alloc-legend" id="recon-legend" hidden>
+              <span><i class="alloc-swatch alloc-work"></i>Work (prefill + generation)</span>
+              <span><i class="alloc-swatch alloc-overhead"></i>Overhead (allocation + connection)</span>
+            </p>
+            <div class="stat-row" id="recon-stats" hidden>
+              <article title="Backend work (prefill + generation) as a share of the full relay-side request time. The relay times each completed request end-to-end — from when it begins routing it until the response has been fully relayed back — and subtracts the backend&#39;s own measured job time."><p>Work share</p><strong id="st-work-pct">—</strong></article>
+              <article title="Non-GPU overhead as a share of the full request time: queueing, server allocation, connection setup, and response transfer. Measured as (full request time − backend job time) on completed jobs; nothing is estimated."><p>Overhead share</p><strong id="st-overhead-pct">—</strong></article>
+              <article title="Average (full request time − backend job time) per completed request, in seconds: the time your requests spend outside the model — allocation, connection, queue, and transfer."><p>Avg overhead / request</p><strong id="st-overhead-avg">—</strong></article>
+            </div>
+            <div class="table-wrap" id="alloc-table-wrap" hidden>
+              <table>
+                <thead><tr><th>Server</th><th>Jobs</th><th>Prefill</th><th>Generation</th><th>Prefill tok/s</th><th>Generation tok/s</th><th>Cache hit</th><th>Overhead</th><th>Avg overhead</th></tr></thead>
+                <tbody id="alloc-rows"></tbody>
+              </table>
+            </div>
+            <p class="my-stats-note">Measured on jobs where time-to-first-token was captured (streaming requests); totals cover your own servers only. Cache-read time isn&#39;t measured separately — cached tokens are served from the backend&#39;s prefix cache inside time-to-first-token, so the cache is shown as a hit rate, not a time slice. The work/overhead reconciliation times each completed request end-to-end at the relay (routing start → response fully relayed back) and subtracts the backend&#39;s own measured job time; the remainder is allocation, connection, queue, and transfer overhead.</p>
           </div>
           <p class="my-stats-note">Your own servers are always available to you — no credits needed.
           Credits and surplus limits only apply when drawing on other members&#39; capacity.</p>
@@ -226,13 +300,24 @@
         <header class="section-header"><h2>Token contributions</h2><span>Speed-weighted credits: machines at the network average earn 1 credit per token generated; faster machines earn more</span></header>
         <div class="stat-row">
           <article><p>Network speed bar (30-day avg)</p><strong id="ledger-bar">—</strong></article>
-          <article><p>Total credits banked</p><strong id="ledger-total">0</strong></article>
+          <article title="Speed-weighted credits banked across the whole network — not a raw token count."><p>Total Banked Token Credits</p><strong id="ledger-total">0</strong></article>
           <article><p>Surplus drawn / generated</p><strong id="ledger-surplus">—</strong></article>
           <article><p>Trial pool</p><strong id="ledger-trial">—</strong></article>
         </div>
         <div class="table-wrap"><table>
           <thead><tr><th>Owner</th><th>Credits</th><th>Share</th><th>Jobs</th><th>Tokens generated</th><th>Avg speed</th><th>vs bar</th><th>Last job</th></tr></thead>
           <tbody id="ledger-rows"></tbody>
+        </table></div>
+      </section>
+      <section id="contribution" class="panel" hidden>
+        <header class="section-header"><h2>Contribution &amp; exchange</h2><span>Permanent earned credits · rolling availability scores</span></header>
+        <div class="contribution-head">
+          <p class="explainer" id="contribution-explainer">Earned credits are permanent — earnings AND consumption accumulate and never expire. The availability score is a 7-day rolling measure of contribution potential; it sets Capacity Allowance — permission to use capacity, not currency (not transferable, not withdrawable).</p>
+          <div class="abuse-row" id="abuse-row" hidden></div>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Owner</th><th>Availability</th><th>Exchange balance</th><th>Supplied (total)</th><th>Consumed (total)</th><th>Reserved</th><th>Legacy spendable</th></tr></thead>
+          <tbody id="contribution-rows"></tbody>
         </table></div>
       </section>
       <div class="details">
