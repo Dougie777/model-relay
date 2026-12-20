@@ -307,6 +307,35 @@
         <div class="key-secret" id="key-secret" hidden>
           <div class="endpoint"><span>New API key — copy it now; it is never shown again</span><code id="key-secret-value"></code><button class="secondary copy" type="button" data-target="key-secret-value" aria-label="Copy">Copy</button></div>
         </div>
+        <div id="key-getstarted" hidden>
+          <p class="key-gs-title">Get started with this key</p>
+          <div class="key-gs-tabs" role="tablist" aria-label="Client configuration">
+            <button type="button" class="key-gs-tab" id="key-tab-pi" role="tab" aria-selected="true" aria-controls="key-panel-pi" data-tab="pi">Pi</button>
+            <button type="button" class="key-gs-tab" id="key-tab-hermes" role="tab" aria-selected="false" aria-controls="key-panel-hermes" data-tab="hermes">Hermes</button>
+            <button type="button" class="key-gs-tab" id="key-tab-generic" role="tab" aria-selected="false" aria-controls="key-panel-generic" data-tab="generic">Generic</button>
+          </div>
+          <div class="key-gs-panel" id="key-panel-pi" role="tabpanel" aria-labelledby="key-tab-pi" data-tab="pi">
+            <p class="key-gs-hint">Save this file as ~/.pi/agent/models.json on the machine where you'll use pi (pi.dev for install instructions).</p>
+            <div class="key-gs-code">
+              <pre><code id="key-snippet-pi"></code></pre>
+              <button type="button" class="secondary copy-dyn" data-target="key-snippet-pi" aria-label="Copy Pi config">Copy</button>
+            </div>
+          </div>
+          <div class="key-gs-panel" id="key-panel-hermes" role="tabpanel" aria-labelledby="key-tab-hermes" data-tab="hermes" hidden>
+            <p class="key-gs-hint">Add this to your Hermes agent config (~/.hermes/config.yaml) — merge the custom_providers entry, and set model.default to your pool model.</p>
+            <div class="key-gs-code">
+              <pre><code id="key-snippet-hermes"></code></pre>
+              <button type="button" class="secondary copy-dyn" data-target="key-snippet-hermes" aria-label="Copy Hermes config">Copy</button>
+            </div>
+          </div>
+          <div class="key-gs-panel" id="key-panel-generic" role="tabpanel" aria-labelledby="key-tab-generic" data-tab="generic" hidden>
+            <p class="key-gs-hint">Any OpenAI-compatible client: base URL + Bearer key.</p>
+            <div class="key-gs-code">
+              <pre><code id="key-snippet-generic"></code></pre>
+              <button type="button" class="secondary copy-dyn" data-target="key-snippet-generic" aria-label="Copy curl example">Copy</button>
+            </div>
+          </div>
+        </div>
         <p class="feedback" id="key-feedback" role="status"></p>
       </section>
       <section id="ledger" class="panel">

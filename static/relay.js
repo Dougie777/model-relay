@@ -1055,6 +1055,112 @@ byId('owner-form').addEventListener('submit', async event => {
   } catch (error) { setText('owner-feedback', error.message); }
 });
 
+// "Get started with this key": per-client config snippets built at key
+// creation time (the secret is only shown once). Pi is the default tab.
+const KEY_FALLBACK_MODEL = 'qwen4-35b-a3b-ud-iq4_xs';
+
+async function fetchKeyModels() {
+  try {
+    const response = await fetch('/v1/models', { signal: AbortSignal.timeout(10000) });
+    if (!response.ok) return [];
+    const body = await response.json();
+    const data = Array.isArray(body?.data) ? body.data : [];
+    return data.filter(model => model && typeof model.id === 'string' && model.id);
+  } catch { return []; }
+}
+
+function piSnippet(models, secret) {
+  const entries = models.length
+    ? models.map(model => ({
+        id: model.id,
+        name: model.id,
+        api: 'openai-completions',
+        input: ['text'],
+        contextWindow: Number(model.context_length) || 262144,
+        maxTokens: 8192,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }))
+    : [{
+        id: KEY_FALLBACK_MODEL,
+        name: KEY_FALLBACK_MODEL,
+        api: 'openai-completions',
+        input: ['text'],
+        contextWindow: 262144,
+        maxTokens: 8192,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }];
+  return JSON.stringify({
+    providers: {
+      'custom-openmytoken': {
+        baseUrl: `${location.origin}/v1`,
+        apiKey: secret,
+        models: entries,
+      },
+    },
+  }, null, 2);
+}
+
+function hermesSnippet(modelId, secret) {
+  return [
+    'model:',
+    `  default: ${modelId}`,
+    '',
+    'custom_providers:',
+    '  - name: OpenMyToken',
+    `    api_key: ${secret}`,
+    '    api_mode: chat_completions',
+    `    base_url: ${location.origin}/v1`,
+  ].join('\n');
+}
+
+function genericSnippet(modelId, secret) {
+  return [
+    `curl ${location.origin}/v1/chat/completions \\`,
+    `  -H "Authorization: Bearer ${secret}" \\`,
+    '  -H "Content-Type: application/json" \\',
+    `  -d '{"model": "${modelId}", "messages": [{"role": "user", "content": "hello"}]}'`,
+  ].join('\n');
+}
+
+function selectKeyTab(name) {
+  for (const button of document.querySelectorAll('#key-getstarted .key-gs-tab')) {
+    const active = button.dataset.tab === name;
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+    button.classList.toggle('active', active);
+  }
+  for (const panel of document.querySelectorAll('#key-getstarted .key-gs-panel')) {
+    panel.hidden = panel.dataset.tab !== name;
+  }
+}
+
+async function renderKeySnippets(secret) {
+  const models = await fetchKeyModels();
+  const modelId = models[0]?.id || KEY_FALLBACK_MODEL;
+  // textContent only — never innerHTML: the snippets contain the secret.
+  setText('key-snippet-pi', piSnippet(models, secret));
+  setText('key-snippet-hermes', hermesSnippet(modelId, secret));
+  setText('key-snippet-generic', genericSnippet(modelId, secret));
+  selectKeyTab('pi');
+  byId('key-getstarted').hidden = false;
+}
+
+for (const button of document.querySelectorAll('#key-getstarted .key-gs-tab')) {
+  button.addEventListener('click', () => selectKeyTab(button.dataset.tab));
+}
+
+// Snippet copy buttons are always in the DOM but their targets change per
+// key, so delegate the click rather than binding each button at load time.
+// (The generic .copy binding above only sees buttons present at load.)
+document.addEventListener('click', async event => {
+  const button = event.target instanceof Element ? event.target.closest('.copy-dyn') : null;
+  if (!button) return;
+  try {
+    await navigator.clipboard.writeText(byId(button.dataset.target).textContent);
+    button.textContent = 'Copied';
+  } catch { button.textContent = 'Copy failed'; }
+  setTimeout(() => { button.textContent = 'Copy'; }, 1600);
+});
+
 byId('key-form').addEventListener('submit', async event => {
   event.preventDefault();
   setText('key-feedback', '');
@@ -1068,10 +1174,12 @@ byId('key-form').addEventListener('submit', async event => {
       body: JSON.stringify(payload),
     });
     const data = await response.json();
-    setText('key-secret-value', data.secret || '');
+    const secret = data.secret || '';
+    setText('key-secret-value', secret);
     byId('key-secret').hidden = false;
     byId('key-label').value = '';
     setText('key-feedback', 'API key created.');
+    await renderKeySnippets(secret);
     await refresh();
   } catch (error) { setText('key-feedback', error.message); }
 });
@@ -1081,6 +1189,7 @@ async function removeKey(keyId, label) {
   try {
     await api(`/api/keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' });
     byId('key-secret').hidden = true;
+    byId('key-getstarted').hidden = true;
     setText('key-feedback', '');
     await refresh();
   } catch (error) { setText('key-feedback', error.message); }

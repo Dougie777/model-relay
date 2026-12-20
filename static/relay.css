@@ -225,3 +225,16 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 .alloc-legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 12px;font-size:12px;color:var(--muted)}
 .alloc-legend span{display:inline-flex;align-items:center;gap:6px}
 .alloc-swatch{display:inline-block;width:9px;height:9px;border-radius:2px;flex:none}
+
+/* ---- Get started with this key: client-config snippet tabs ---- */
+#key-getstarted{padding:4px 19px 0}
+.key-gs-title{color:var(--muted);font-size:12px;font-weight:630;margin-bottom:8px}
+.key-gs-tabs{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:9px}
+.key-gs-tab{border:1px solid var(--line);background:#f8faf7;color:var(--muted);border-radius:8px;padding:6px 12px;font-size:12px;font-weight:600}
+.key-gs-tab:hover{background:var(--pale);color:var(--green)}
+.key-gs-tab[aria-selected="true"]{background:var(--pale);border-color:#b9d6c6;color:var(--green);font-weight:630}
+.key-gs-hint{color:var(--muted);font-size:12px;line-height:1.5;margin-bottom:8px;overflow-wrap:anywhere}
+.key-gs-code{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:start}
+.key-gs-code pre{margin:0;min-width:0;padding:11px 12px;background:#f8faf7;border:1px solid var(--line);border-radius:9px;overflow-x:auto;font-size:12px;line-height:1.5;color:var(--ink)}
+.key-gs-code code{white-space:pre}
+#key-getstarted .copy-dyn{flex:none}
