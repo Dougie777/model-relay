@@ -120,6 +120,21 @@ fn normalize_score(window_secs: f64, raw: f64, first_seen: Option<f64>, now: f64
     raw * (window_secs / span)
 }
 
+/// Wall-clock uptime summary for one owner over the rolling window (dashboard
+/// "uptime" stat). `up_secs` is the union of the owner's eligible segment
+/// intervals clipped to `[now - window, now]` — wall-clock time during which
+/// at least one of the owner's workers was eligible, so parallel workers do
+/// not push the total past the possible time. `possible_secs` is the owner's
+/// tenure since `first_seen`, capped at the window (the same span that
+/// normalizes the score; floored at 60 s like the normalization). `pct` is
+/// `up_secs / possible_secs × 100`, clamped to 0..=100.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
+pub struct UptimeInfo {
+    pub up_secs: f64,
+    pub possible_secs: f64,
+    pub pct: f64,
+}
+
 #[derive(Default)]
 struct Inner {
     data: AvailData,
@@ -424,6 +439,58 @@ impl AvailabilityStore {
             }
         }
         out
+    }
+
+    /// Uptime summary at the current instant (see `UptimeInfo`).
+    pub fn uptime(&self, owner: &str) -> UptimeInfo {
+        self.uptime_at(owner, now())
+    }
+
+    /// Uptime summary as of an explicit `now` (epoch seconds): wall-clock
+    /// union of the owner's eligible intervals inside `[now - window, now]`
+    /// vs their possible time (tenure since `first_seen`, capped at the
+    /// window — the same span the score is normalized by). An owner with no
+    /// recorded history has zero uptime and zero possible time (pct 0).
+    pub fn uptime_at(&self, owner: &str, now: f64) -> UptimeInfo {
+        let inner = self.lock();
+        let cutoff = now - self.window_secs;
+        let mut first_seen = inner.data.first_seen.get(owner).copied();
+        let mut intervals: Vec<(f64, f64)> = Vec::new();
+        for seg in inner.data.segments.iter() {
+            if seg.owner != owner {
+                continue;
+            }
+            if first_seen.map_or(true, |first| seg.start < first) {
+                first_seen = Some(seg.start);
+            }
+            let start = seg.start.max(cutoff);
+            let end = seg.end.map(|e| e.min(now)).unwrap_or(now);
+            if end > start {
+                intervals.push((start, end));
+            }
+        }
+        let Some(first) = first_seen else {
+            return UptimeInfo::default();
+        };
+        let possible_secs = (now - first).max(0.0).min(self.window_secs).max(60.0);
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut up_secs = 0.0;
+        let mut current: Option<(f64, f64)> = None;
+        for (start, end) in intervals {
+            current = Some(match current {
+                None => (start, end),
+                Some((cs, ce)) if start <= ce => (cs, ce.max(end)),
+                Some((cs, ce)) => {
+                    up_secs += ce - cs;
+                    (start, end)
+                }
+            });
+        }
+        if let Some((cs, ce)) = current {
+            up_secs += ce - cs;
+        }
+        let pct = (up_secs / possible_secs * 100.0).clamp(0.0, 100.0);
+        UptimeInfo { up_secs, possible_secs, pct }
     }
 
     /// Is the owner online right now? (open segment, or any segment ended
@@ -856,6 +923,73 @@ mod tests {
         let score = store.score_at("alice", recent + 100.0);
         assert!((score - 1000.0).abs() < 1.0, "score={score} (factor 1 expected)");
         let _ = fs::remove_file(&path);
+    }
+
+    // 19. Uptime is the wall-clock union of eligible segments over the
+    //     possible time (tenure since first_seen, capped at the window):
+    //     overlapping parallel workers count once; a 1-day member with 12h
+    //     up is 50% of the 1 day they could have been up (not 12h/7d).
+    #[test]
+    fn uptime_is_union_of_eligible_time_over_tenure() {
+        let store = open_test("uptime-union");
+        let t_now = now();
+        let t0 = t_now - 86400.0;
+        // Two workers overlap: w1 covers the first 12h, w2 covers the whole
+        // 24h; the union is 24h, not 36h.
+        store.begin("alice", "w1", 10.0, t0);
+        store.end("alice", "w1", t0 + 12.0 * 3600.0);
+        store.begin("alice", "w2", 5.0, t0);
+        store.end("alice", "w2", t0 + 86400.0);
+        let u = store.uptime_at("alice", t_now);
+        assert!((u.up_secs - 86400.0).abs() < 1.0, "up={}", u.up_secs);
+        assert!((u.possible_secs - 86400.0).abs() < 1.0, "possible={}", u.possible_secs);
+        assert!((u.pct - 100.0).abs() < 0.01, "pct={}", u.pct);
+
+        // Half the tenure offline: joined 2 days ago, up the first 24h only.
+        let store = open_test("uptime-half");
+        store.begin("bob", "w1", 10.0, t_now - 2.0 * 86400.0);
+        store.end("bob", "w1", t_now - 2.0 * 86400.0 + 86400.0);
+        let u = store.uptime_at("bob", t_now);
+        assert!((u.up_secs - 86400.0).abs() < 1.0, "up={}", u.up_secs);
+        assert!((u.possible_secs - 2.0 * 86400.0).abs() < 1.0, "possible={}", u.possible_secs);
+        assert!((u.pct - 50.0).abs() < 0.01, "pct={}", u.pct);
+
+        // An owner with no history has zero uptime and zero possible time.
+        let ghost = store.uptime_at("ghost", t_now);
+        assert_eq!(ghost, UptimeInfo::default());
+
+        // A long-standing member's possible time is capped at the window.
+        let store = open_test("uptime-cap");
+        let old = t_now - 30.0 * 86400.0;
+        store.begin("carol", "w1", 10.0, old);
+        store.end("carol", "w1", old + 100.0);
+        let u = store.uptime_at("carol", t_now);
+        assert!((u.possible_secs - AVAILABILITY_WINDOW_SECS_DEFAULT).abs() < 1e-6,
+            "possible capped at the window: {}", u.possible_secs);
+        assert_eq!(u.up_secs, 0.0, "no in-window segment -> no uptime");
+    }
+
+    // 20. uptime_at clips to the window the same way scoring does, and an
+    //     open segment counts up to `now`.
+    #[test]
+    fn uptime_clips_to_window_and_open_segment_counts_to_now() {
+        let store = open_test("uptime-open");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
+        let t_now = now();
+        // Open for 1h at the very end of a 2-day tenure.
+        store.begin("alice", "w1", 10.0, t_now - 3600.0);
+        let u = store.uptime_at("alice", t_now);
+        assert!((u.up_secs - 3600.0).abs() < 1.0, "up={}", u.up_secs);
+        assert!((u.possible_secs - 3600.0).abs() < 1.0, "possible={}", u.possible_secs);
+        assert!((u.pct - 100.0).abs() < 0.01, "pct={}", u.pct);
+
+        // A segment that starts before the window is clipped at the cutoff.
+        let store = open_test("uptime-clip");
+        store.begin("bob", "w1", 10.0, t_now - 2.0 * w);
+        store.end("bob", "w1", t_now - w + 3600.0); // 1h inside the window
+        let u = store.uptime_at("bob", t_now);
+        assert!((u.up_secs - 3600.0).abs() < 1.0, "up={}", u.up_secs);
+        assert!((u.possible_secs - w).abs() < 1e-6, "possible={}", u.possible_secs);
     }
 
     // 14. Env overrides for window/grace, with fallback to defaults.

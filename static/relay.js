@@ -218,6 +218,18 @@ const fmtAmount = value => {
   const n = Number(value);
   return Number.isFinite(n) ? Math.round(n).toLocaleString() : '—';
 };
+const fmtDuration = secs => {
+  const n = Number(secs);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n >= 86400) {
+    const d = Math.floor(n / 86400);
+    const h = Math.round((n % 86400) / 3600);
+    return h >= 24 ? `${d + 1}d` : (h ? `${d}d ${h}h` : `${d}d`);
+  }
+  if (n >= 3600) return `${Math.floor(n / 3600)}h ${Math.round((n % 3600) / 60)}m`;
+  if (n >= 60) return `${Math.round(n / 60)}m`;
+  return `${Math.round(n)}s`;
+};
 
 function renderCapacity(capacity) {
   const section = byId('capacity');
@@ -233,10 +245,16 @@ function renderCapacity(capacity) {
     return;
   }
   const metrics = [
-    { label: 'Throughput', free: capacity.available_tok_s, total: capacity.total_tok_s, digits: 1, unit: 'tok/s free' },
-    { label: 'Workers', free: capacity.workers_available, total: capacity.workers_online, digits: 0, unit: 'workers idle' },
-    { label: 'Slots', free: capacity.available_slots, total: capacity.total_slots, digits: 0, unit: 'slots free' },
+    { label: 'Throughput', free: capacity.available_tok_s, total: capacity.total_tok_s, digits: 1, unit: 'tok/s free', pct: capacity.idle_tok_s_pct },
+    { label: 'Workers', free: capacity.workers_available, total: capacity.workers_online, digits: 0, unit: 'workers idle', pct: null },
+    { label: 'Slots', free: capacity.available_slots, total: capacity.total_slots, digits: 0, unit: 'slots free', pct: capacity.idle_slots_pct },
   ];
+  const pctOf = m => {
+    if (m.pct != null && Number.isFinite(Number(m.pct))) return Number(m.pct);
+    const f = Number(m.free);
+    const t = Number(m.total);
+    return (Number.isFinite(f) && Number.isFinite(t) && t > 0) ? (f / t * 100) : null;
+  };
   row.replaceChildren();
   let shown = 0;
   for (const metric of metrics) {
@@ -249,7 +267,8 @@ function renderCapacity(capacity) {
     const value = document.createElement('strong');
     value.textContent = `${free ?? '—'} / ${total ?? '—'}`;
     const unit = document.createElement('p');
-    unit.textContent = metric.unit;
+    const pct = pctOf(metric);
+    unit.textContent = pct === null ? metric.unit : `${metric.unit} · ${Math.round(pct)}% idle`;
     article.append(label, value, unit);
     row.append(article);
     shown += 1;
@@ -303,7 +322,7 @@ function renderAdminContribution(contribution) {
   tbody.replaceChildren();
   const owners = Array.isArray(contribution.owners) ? contribution.owners : [];
   if (!owners.length) {
-    tbody.append(emptyRow('No contribution data yet.', 7));
+    tbody.append(emptyRow('No contribution data yet.', 8));
     return;
   }
   for (const owner of owners) {
@@ -312,9 +331,11 @@ function renderAdminContribution(contribution) {
     dot.className = 'status-dot ' + (owner.online ? 'on' : 'off');
     dot.title = owner.online ? 'Online' : 'Offline';
     name.append(dot, document.createTextNode(String(owner.owner ?? 'unknown')));
+    const uptimePct = owner.uptime_pct == null ? NaN : Number(owner.uptime_pct);
     tbody.append(row([
       name,
       fmtNum(owner.availability_score, 1) ?? '—',
+      Number.isFinite(uptimePct) ? `${Math.round(uptimePct)}%` : '—',
       fmtAmount(owner.exchange_balance),
       fmtAmount(owner.supplied_total),
       fmtAmount(owner.consumed_total),
@@ -348,6 +369,16 @@ function renderOwnerContribution(contribution) {
     dot.className = 'status-dot ' + (contribution.online ? 'on' : 'off');
     status.append(dot, document.createTextNode(contribution.online ? 'Online' : 'Offline'));
   }
+  // Uptime (Dec 20 2026): total eligible time vs the possible time (tenure
+  // since joining, capped at 7 days) + the percentage. Missing/null -> "—".
+  const uptime = contribution.uptime && typeof contribution.uptime === 'object'
+    ? contribution.uptime : null;
+  if (uptime) {
+    setText('oc-uptime-up', fmtDuration(uptime.up_secs));
+    setText('oc-uptime-possible', fmtDuration(uptime.possible_secs));
+    const uptimePct = uptime.pct == null ? NaN : Number(uptime.pct);
+    setText('oc-uptime-pct', Number.isFinite(uptimePct) ? `${Math.round(uptimePct)}%` : '—');
+  }
 }
 
 // Owner capacity estimate (Dec 19 2026): Doug's "how many tokens and how many
@@ -370,6 +401,18 @@ function renderOwnerCapacity(capacity) {
   const share = Number(owner.share);
   setText('oc-share', Number.isFinite(total) && total > 0 && Number.isFinite(share)
     ? `${(share * 100).toFixed(1)}%` : '—');
+  // Network right now (Dec 20 2026): live idle share of the pool and how
+  // many nodes have a free slot — the "what is available to me at this
+  // moment" context above the fair-share estimate.
+  const network = isObject(capacity.network) ? capacity.network : null;
+  if (network) {
+    const idlePct = network.idle_tok_s_pct == null ? NaN : Number(network.idle_tok_s_pct);
+    setText('oc-net-idle', Number.isFinite(idlePct) ? `${Math.round(idlePct)}%` : '—');
+    const avail = Number(network.workers_available);
+    const online = Number(network.workers_online);
+    setText('oc-net-nodes', Number.isFinite(avail) && Number.isFinite(online)
+      ? `${avail} of ${online}` : '—');
+  }
   const estTok = Number(owner.estimated_available_tok_s);
   setText('oc-est-tok', Number.isFinite(estTok)
     ? `~${Math.round(estTok).toLocaleString()} tok/s` : '—');

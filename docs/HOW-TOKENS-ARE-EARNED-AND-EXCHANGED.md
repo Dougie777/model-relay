@@ -129,7 +129,7 @@ Your **availability** is what keeps rolling: as long as your node stays verified
 
 ## Where to see your own numbers
 
-Your dashboard's **My stats → Contribution & exchange** card shows your live availability score, online status, exchange balance (with all-time supplied/consumed totals), reserved amounts, and legacy spendable balance. Admins also get a network-wide capacity panel and a contribution table.
+Your dashboard's **My stats → Contribution & exchange** card shows your live availability score, online status, exchange balance (with all-time supplied/consumed totals), reserved amounts, and legacy spendable balance. It also shows **uptime**: your total time online and eligible inside the rolling 7-day window, the possible time (time since you joined, capped at 7 days — time before you joined is never counted against you), and the resulting uptime percentage. The **Network right now** block shows the share of the network's throughput that is free right now and how many nodes have a free slot, alongside your fair-share capacity estimate (your availability share of the currently idle capacity). Admins also get a network-wide capacity panel (with live idle percentages) and a contribution table (with each member's uptime %).
 
 ## FAQ / edge cases
 

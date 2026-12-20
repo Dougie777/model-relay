@@ -1298,6 +1298,18 @@ async fn owner_login_and_scoped_status() {
     assert_eq!(owner_cap["estimated_workers_available"].as_f64(), Some(0.0));
     assert_eq!(owner_cap["estimated_available_slots"].as_f64(), Some(0.0));
 
+    // Network-right-now idle shares (Dec 20 2026): both percentages ride on
+    // the network block. No workers/speed here => 0.
+    assert_eq!(network["idle_tok_s_pct"].as_f64(), Some(0.0));
+    assert_eq!(network["idle_slots_pct"].as_f64(), Some(0.0));
+
+    // Uptime (Dec 20 2026): total eligible time vs the tenure-capped possible
+    // time + percentage. No history yet => zeros, never missing or NaN.
+    let uptime = status["contribution"]["uptime"].as_object().expect("contribution.uptime block");
+    assert_eq!(uptime["up_secs"].as_f64(), Some(0.0));
+    assert_eq!(uptime["possible_secs"].as_f64(), Some(0.0));
+    assert_eq!(uptime["pct"].as_f64(), Some(0.0));
+
     // Alice cannot create a key for bob: scoped owners are blocked from
     // creating keys for anyone but themselves (Doug, Dec 16).
     let response = client.post(format!("{base}/api/keys"))

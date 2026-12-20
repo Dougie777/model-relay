@@ -109,6 +109,11 @@ pub struct CapacityInfo {
     pub available_slots: usize,
     pub total_tok_s: f64,
     pub available_tok_s: f64,
+    /// Idle share of network throughput right now: slot-weighted available
+    /// tok/s ÷ slot-weighted total tok/s × 100 (0 when no measured speed).
+    pub idle_tok_s_pct: f64,
+    /// Idle share of network slots right now: available_slots ÷ total_slots × 100.
+    pub idle_slots_pct: f64,
 }
 
 /// Availability-ticker action for one worker this tick.
@@ -1064,6 +1069,7 @@ impl RelayCore {
     pub fn capacity(&self) -> CapacityInfo {
         let core = self.lock();
         let mut info = CapacityInfo::default();
+        let mut slot_tok_s_total = 0.0;
         for w in core.workers.values() {
             if w.closing.load(Ordering::Relaxed) {
                 continue;
@@ -1084,7 +1090,20 @@ impl RelayCore {
             let tps = w.measured_tok_s().unwrap_or(0.0);
             info.total_tok_s += tps;
             info.available_tok_s += tps * free as f64;
+            slot_tok_s_total += tps * slots as f64;
         }
+        // Idle shares (dashboard "network available right now"): throughput
+        // weighted by slots so a 2-slot worker counts its full capacity.
+        info.idle_tok_s_pct = if slot_tok_s_total > 0.0 {
+            (info.available_tok_s / slot_tok_s_total * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        info.idle_slots_pct = if info.total_slots > 0 {
+            (info.available_slots as f64 / info.total_slots as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         info
     }
 
@@ -1121,6 +1140,7 @@ impl RelayCore {
             owner_rows.push(json!({
                 "owner": owner,
                 "availability_score": self.availability.score_at(owner, now),
+                "uptime_pct": self.availability.uptime_at(owner, now).pct,
                 "online": self.availability.is_online_at(owner, now),
                 "exchange_balance": exchange_balance,
                 "supplied_total": self.exchange.supplied_total(owner),
@@ -3270,6 +3290,22 @@ mod contribution_tests {
         // Slots math: 0*2 + 25*1 + 50*1 = 75.
         assert!((cap.available_tok_s - 75.0).abs() < 1e-9,
             "available={}", cap.available_tok_s);
+        // All slots free => network 100% idle on both throughput and slots.
+        assert!((cap.idle_tok_s_pct - 100.0).abs() < 1e-9, "idle tok/s pct={}", cap.idle_tok_s_pct);
+        assert!((cap.idle_slots_pct - 100.0).abs() < 1e-9, "idle slots pct={}", cap.idle_slots_pct);
+
+        // With one of w3's slot busy: slot-weighted capacity = 0*2 + 25*1 + 50*1
+        // = 75; available = 0*2 + 25*1 + 50*0 = 25 => 33.33%; slots 3/4 = 75%.
+        {
+            let core = f.core.lock();
+            let w = core.workers.values().find(|w| w.name == "w3").unwrap();
+            w.job_count.store(1, Ordering::Relaxed);
+        }
+        let cap = f.core.capacity();
+        assert_eq!(cap.available_slots, 3);
+        assert!((cap.idle_slots_pct - 75.0).abs() < 1e-9, "idle slots pct={}", cap.idle_slots_pct);
+        assert!((cap.idle_tok_s_pct - 25.0 / 75.0 * 100.0).abs() < 1e-6,
+            "idle tok/s pct={}", cap.idle_tok_s_pct);
     }
 
     /// A benchmark probe alone never feeds the availability score.

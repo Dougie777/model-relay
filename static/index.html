@@ -164,7 +164,19 @@
               <article><p>Consumed (total)</p><strong id="oc-consumed">—</strong></article>
               <article><p>Reserved</p><strong id="oc-reserved">—</strong></article>
             </div>
+            <h3 style="margin:18px 0 12px">Uptime</h3>
+            <div class="stat-row">
+              <article title="Total wall-clock time at least one of your machines was online and eligible inside the rolling 7-day window."><p>Total uptime</p><strong id="oc-uptime-up">—</strong></article>
+              <article title="The time you could have been up: time since you joined the network, capped at the 7-day window. Time before you joined is not counted against you."><p>Possible uptime</p><strong id="oc-uptime-possible">—</strong></article>
+              <article title="Total uptime ÷ possible uptime — the share of the possible time your nodes were up and eligible."><p>Uptime %</p><strong id="oc-uptime-pct">—</strong></article>
+            </div>
+            <p class="my-stats-note">Prorated over the time since you joined (capped at 7 days): time before you joined is never counted against you. Offline, paused, and suspended time counts as down.</p>
             <div id="oc-capacity-estimate" hidden>
+              <h3 style="margin:18px 0 12px">Network right now</h3>
+              <div class="stat-row">
+                <article title="Share of the network's throughput that is free right now: available tok/s ÷ total tok/s (measured from real chat jobs, weighted by slots). When nobody else is requesting you can use all of it."><p>Network available</p><strong id="oc-net-idle">—</strong></article>
+                <article title="Machines with at least one free slot right now ÷ machines online. Your own machines are always available to you in addition to these."><p>Nodes available</p><strong id="oc-net-nodes">—</strong></article>
+              </div>
               <h3 style="margin:18px 0 12px">Your capacity right now (estimate)</h3>
               <div class="stat-row">
                 <article title="Your share × the network's currently-idle throughput (free slots × measured speeds from real chat jobs). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity</p><strong id="oc-est-tok">—</strong></article>
@@ -317,7 +329,7 @@
           <div class="abuse-row" id="abuse-row" hidden></div>
         </div>
         <div class="table-wrap"><table>
-          <thead><tr><th>Owner</th><th>Availability</th><th>Exchange balance</th><th>Supplied (total)</th><th>Consumed (total)</th><th>Reserved</th><th>Legacy spendable</th></tr></thead>
+          <thead><tr><th>Owner</th><th>Availability</th><th>Uptime</th><th>Exchange balance</th><th>Supplied (total)</th><th>Consumed (total)</th><th>Reserved</th><th>Legacy spendable</th></tr></thead>
           <tbody id="contribution-rows"></tbody>
         </table></div>
       </section>

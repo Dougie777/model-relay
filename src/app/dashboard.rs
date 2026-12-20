@@ -502,9 +502,17 @@ fn owner_status(state: &AppState, name: &str) -> Value {
     // availability score (Capacity Allowance measure, time-normalized by
     // tenure), PERMANENT earned-credit balance (no expiry), legacy spendable.
     let exchange_balance = state.core.exchange.balance(name);
+    // Uptime (Dec 20 2026): total eligible time inside the rolling window vs
+    // the possible time (tenure since joining, capped at 7 days) + the rate.
+    let uptime = state.core.availability.uptime(name);
     object.insert("contribution".to_string(), json!({
         "availability_score": state.core.availability.score(name),
         "online": state.core.availability.is_online(name),
+        "uptime": {
+            "up_secs": uptime.up_secs,
+            "possible_secs": uptime.possible_secs,
+            "pct": uptime.pct,
+        },
         "exchange": {
             "balance": exchange_balance,
             "supplied_total": state.core.exchange.supplied_total(name),
@@ -536,6 +544,8 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "available_slots": capacity.available_slots,
             "total_tok_s": capacity.total_tok_s,
             "available_tok_s": capacity.available_tok_s,
+            "idle_tok_s_pct": capacity.idle_tok_s_pct,
+            "idle_slots_pct": capacity.idle_slots_pct,
         },
         "owner": {
             "availability_score": owner_score,
