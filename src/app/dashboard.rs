@@ -499,8 +499,8 @@ fn owner_status(state: &AppState, name: &str) -> Value {
         "network_total_credits": state.ledger.total_credits(),
     }));
     // Contribution card (spec Dec 18 2026, corrected Dec 19): rolling
-    // availability score (Capacity Allowance measure), PERMANENT earned-credit
-    // balance (no expiry), legacy spendable.
+    // availability score (Capacity Allowance measure, time-normalized by
+    // tenure), PERMANENT earned-credit balance (no expiry), legacy spendable.
     let exchange_balance = state.core.exchange.balance(name);
     object.insert("contribution".to_string(), json!({
         "availability_score": state.core.availability.score(name),
@@ -517,8 +517,9 @@ fn owner_status(state: &AppState, name: &str) -> Value {
     // many workers are available to me right now". This is an ESTIMATE, not a
     // reservation: the owner's proportional share of the network's currently
     // idle capacity, mirroring the Capacity Allowance rule that share follows
-    // the 7-day availability score. Actual access is still governed by the
-    // contribution gate and scheduler.
+    // the time-normalized availability score. Throughput comes from measured
+    // speeds of real chat jobs (not benchmark probes). Actual access is still
+    // governed by the contribution gate and scheduler.
     let capacity = state.core.capacity();
     let owner_score = state.core.availability.score(name);
     let network_availability: f64 = state.core.availability.scores().values().sum();
