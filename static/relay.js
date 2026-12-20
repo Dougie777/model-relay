@@ -782,10 +782,10 @@ function renderWorkerTable(workers, data) {
     }
     return row([
       nameCell, worker.owner, modelsCell,
-      `${worker.busy} / ${worker.slots}`, lastCell, speed(worker.benchmark),
+      `${worker.busy} / ${worker.slots}`, lastCell,
       speedCell(worker.prefill_avg, 'Prompt tokens ÷ time-to-first-token, last 10 chat jobs'),
-      speedCell(worker.raw_avg, 'Completion tokens ÷ total request time, last 10 chat jobs'),
-      speedCell(worker.effective_avg, 'Raw speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on', true),
+      speedCell(worker.raw_avg, 'Completion tokens ÷ generation time (prompt processing excluded) — the machine\'s raw decode speed'),
+      speedCell(worker.effective_avg, 'Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on', true),
       pill,
     ]);
   });

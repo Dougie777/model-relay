@@ -2442,7 +2442,20 @@ impl RelayCore {
             let (benchmark, average, samples) = worker.speed_view();
             let raw_samples = worker.raw_samples();
             let prefill_avg = worker.prefill_average();
-            let raw_avg = if raw_samples.is_empty() { None } else { Some(average) };
+            // Raw tok/s shows the machine's TRUE decode speed: completion
+            // tokens ÷ generation time (total − time-to-first-token), which
+            // excludes prompt-processing time. Falls back to end-to-end
+            // throughput for workers that don't report ttft. Display only —
+            // credits are still paid on the full-cost speed via record_job.
+            let decode_avg = {
+                let t = worker.timing_view();
+                if t.generation_tokens > 0 && t.generation_secs > 0.0 {
+                    Some(t.generation_tokens as f64 / t.generation_secs)
+                } else {
+                    None
+                }
+            };
+            let raw_avg = decode_avg.or(if raw_samples.is_empty() { None } else { Some(average) });
             let effective_avg = if raw_samples.is_empty() {
                 None
             } else {
