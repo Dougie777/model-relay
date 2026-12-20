@@ -1345,15 +1345,36 @@ impl RelayCore {
                 }
             }
         }
+        // Multi-model normalization (Dec 20 2026): all accounting is
+        // denominated in baseline-model-equivalent units. The ratio for this
+        // job's requested model is computed ONCE, BEFORE this job's own model
+        // stats land, so a job never normalizes against itself (same "score
+        // against the bar before it lands" rule as credits). Both pricing
+        // paths below — the contribution ledger and the exchange valuation —
+        // use this same ratio, so they price work identically. Worker speed/
+        // timing samples above stay on RAW measured speeds: normalization is
+        // an accounting concept only.
+        let chat_accounting = lease.kind == JobKind::Chat && tokens > 0
+            && seconds.is_finite() && seconds > 0.0;
+        let norm_ratio = if chat_accounting {
+            self.ledger.normalization_ratio(&lease.session.model)
+        } else {
+            1.0
+        };
         // Contribution ledger: chat jobs earn speed-weighted credits for the
         // worker's owner (Doug's exchange-system design, Dec 15 2026).
-        if lease.kind == JobKind::Chat && tokens > 0 && seconds.is_finite() && seconds > 0.0 {
+        if chat_accounting {
+            let s_adj = core_speed * norm_ratio;
             if let Some(owner) = {
                 let core = self.lock();
                 core.workers.get(&lease.worker).map(|w| w.owner.clone())
             } {
-                self.ledger.record_job(&owner, tokens, seconds, core_speed, ttft);
+                self.ledger.record_job(&owner, tokens, seconds, s_adj, ttft);
             }
+            // Per-model RAW stats (tokens/seconds/jobs) land AFTER the ratio
+            // was computed: this job's own speed must not move the average it
+            // is normalized against.
+            self.ledger.record_model_stats(&lease.session.model, tokens, seconds);
         }
         // Consumption tracking (Doug, Dec 16): record what the CALLER used,
         // split by whether the job ran on the caller's OWN worker or on
@@ -1383,7 +1404,7 @@ impl RelayCore {
         // (provider == requester) earns no net reward and is surfaced to the
         // abuse monitor instead. Dedupe by lease id makes a re-delivered Stats
         // frame (or replay) harmless — restart safety (spec test #14).
-        if lease.kind == JobKind::Chat && tokens > 0 && seconds.is_finite() && seconds > 0.0 {
+        if chat_accounting {
             if lease.allocation == Allocation::Credit {
                 let rid = lease.reservation.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(rid) = rid {
@@ -1398,9 +1419,10 @@ impl RelayCore {
                     core.workers.get(&lease.worker).map(|w| w.owner.clone())
                 };
                 if let Some(serving_owner) = serving_owner {
-                    // Same canonical measurement as the contribution ledger:
-                    // exchange credits price work identically to ledger credits.
-                    let credits = self.ledger.credit_value(tokens, core_speed);
+                    // Same canonical measurement AND the same normalization
+                    // ratio as the contribution ledger above: exchange credits
+                    // price work identically to ledger credits (spec §4).
+                    let credits = self.ledger.credit_value(tokens, core_speed * norm_ratio);
                     let ts = epoch();
                     let outcome = self.exchange.record_exchange(
                         &serving_owner, caller, credits, &lease.id);
@@ -2552,6 +2574,14 @@ impl RelayCore {
             "caller": entry.caller, "client": entry.client, "cache_key": entry.cache_key,
             "status": entry.status, "worker": entry.worker, "ms": entry.ms,
         })).collect();
+        // Per-model stats (multi-model normalization, Dec 20 2026): trailing-
+        // window raw tokens/seconds/jobs + average speed + credit ratio +
+        // baseline flag. The ledger is a leaf store that never calls back into
+        // the core, so reading it while holding the core lock is safe (same
+        // pattern as `bar` above). Empty map until the first chat job lands.
+        let models: serde_json::Map<String, serde_json::Value> = self.ledger.models_snapshot()
+            .into_iter()
+            .collect();
         serde_json::json!({
             "workers": worker_json,
             "cooldown_minutes": self.cooldown_minutes.load(Ordering::Relaxed),
@@ -2566,6 +2596,7 @@ impl RelayCore {
                 .map(|(key, number)| serde_json::json!({"client": number, "key": key}))
                 .collect::<Vec<_>>(),
             "activity": activity,
+            "models": models,
         })
     }
 }
@@ -3283,5 +3314,148 @@ mod contribution_tests {
         assert_eq!(w.effective_tps(None), 0.0);
         w.record(JobKind::Chat, 25.0);
         assert!((w.effective_tps(None) - 25.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod normalization_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("sched-norm-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    /// RelayCore with fresh temp stores, for driving record_stats/status.
+    fn fixture(tag: &str) -> Arc<RelayCore> {
+        Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage: Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap()),
+            ledger: Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap()),
+            exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
+            availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
+            abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
+            changed: Notify::new(),
+        })
+    }
+
+    /// Attach a worker serving `model` and return it.
+    fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str, model: &str) -> Arc<WorkerState> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        core.attach(WorkerState::new(
+            name.to_string(), owner.to_string(), 1,
+            vec![model.to_string()], HashMap::new(), HashMap::new(), tx)).unwrap()
+    }
+
+    /// A chat session requesting `model`.
+    fn session_for(model: &str) -> Arc<Session> {
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            model.to_string(), serde_json::json!({}), JobKind::Chat);
+        session
+    }
+
+    /// Seed `count` jobs of a model at `speed` tok/s into the ledger's
+    /// per-model stats (raw tokens/seconds).
+    fn seed_model(ledger: &LedgerStore, model: &str, count: u64, tokens: u64, speed: f64) {
+        for _ in 0..count {
+            ledger.record_model_stats(model, tokens, tokens as f64 / speed);
+        }
+    }
+
+    /// Doug's example end-to-end through record_stats: baseline avg 100,
+    /// XL avg 80 -> ratio 1.25. An XL job at par (80 tok/s raw) against a
+    /// bar of 100 earns 1.0 credit/token; unnormalized it would earn 0.8.
+    #[test]
+    fn record_stats_normalizes_xl_credits_to_baseline_equivalent() {
+        let core = fixture("doug");
+        let worker = attach_worker(&core, "alice", "w1", "xl-model");
+        // Seed the ledger: baseline avg 100 tok/s, XL avg 80 tok/s.
+        seed_model(&core.ledger, core.ledger.baseline_model(), 10, 1000, 100.0);
+        seed_model(&core.ledger, "xl-model", 10, 1000, 80.0);
+        // Seed the bar at 100 (baseline-equivalent space).
+        core.ledger.record_job("seed", 500, 5.0, 100.0, None);
+        let ratio = core.ledger.normalization_ratio("xl-model");
+        assert!((ratio - 1.25).abs() < 1e-9, "ratio={ratio}");
+        // XL job at par for its model: 1000 tokens in 12.5s = 80 tok/s raw.
+        let lease = Arc::new(Lease::new(session_for("xl-model"), worker.id.clone()));
+        core.record_stats(&lease, 1000, 12.5, None, None, None);
+        let alice = core.ledger.owner("alice").unwrap();
+        // s_adj = 80 * 1.25 = 100 = bar => 1.0 credit/token => 1000 credits.
+        assert!((alice.credits - 1000.0).abs() < 1.0, "credits={}", alice.credits);
+        // The raw formula would have paid 80/100 = 0.8 -> 800 credits.
+        assert!(alice.credits > 900.0, "normalization must lift XL credits");
+    }
+
+    /// Per-model RAW stats are recorded for the job's requested model, and
+    /// the job never normalizes against itself: its own stats land AFTER the
+    /// ratio is computed.
+    #[test]
+    fn record_stats_records_model_stats_after_ratio() {
+        let core = fixture("selfnorm");
+        let worker = attach_worker(&core, "alice", "w1", "m1");
+        // No model data yet: ratio is 1.0 (no-op), job records raw stats.
+        let lease = Arc::new(Lease::new(session_for("m1"), worker.id.clone()));
+        core.record_stats(&lease, 1000, 10.0, None, None, None);
+        let avg = core.ledger.model_avg_speed("m1").unwrap();
+        assert!((avg - 100.0).abs() < 1e-9, "avg={avg}");
+        // A second job on the same model: its ratio is computed BEFORE its
+        // own stats land, so it sees only the first job's average.
+        let lease2 = Arc::new(Lease::new(session_for("m1"), worker.id.clone()));
+        core.record_stats(&lease2, 1000, 10.0, None, None, None);
+        let avg2 = core.ledger.model_avg_speed("m1").unwrap();
+        assert!((avg2 - 100.0).abs() < 1e-9, "avg={avg2}");
+    }
+
+    /// Worker speed samples stay on RAW speeds: normalization is an
+    /// accounting concept only (spec §5).
+    #[test]
+    fn worker_speed_samples_stay_raw() {
+        let core = fixture("rawsamples");
+        let worker = attach_worker(&core, "alice", "w1", "xl-model");
+        seed_model(&core.ledger, core.ledger.baseline_model(), 10, 1000, 100.0);
+        seed_model(&core.ledger, "xl-model", 10, 1000, 80.0);
+        let lease = Arc::new(Lease::new(session_for("xl-model"), worker.id.clone()));
+        // 80 tok/s raw job: the worker sample must be 80, not 80*1.25=100.
+        core.record_stats(&lease, 800, 10.0, None, None, None);
+        let samples = worker.raw_samples();
+        assert_eq!(samples.len(), 1);
+        assert!((samples[0] - 80.0).abs() < 1e-9, "sample={}", samples[0]);
+    }
+
+    /// Status API exposes the per-model section (spec §6).
+    #[test]
+    fn status_exposes_models_section() {
+        let core = fixture("status");
+        attach_worker(&core, "alice", "w1", "m1");
+        seed_model(&core.ledger, "m1", 6, 1000, 80.0);
+        let status = core.status();
+        let models = status["models"].as_object().unwrap();
+        assert!(models.contains_key("m1"));
+        let m = &models["m1"];
+        assert_eq!(m["jobs"], 6);
+        assert_eq!(m["tokens"], 6000);
+        assert!((m["avg_tok_s"].as_f64().unwrap() - 80.0).abs() < 1e-9);
+        // No baseline data: ratio is the no-op 1.0.
+        assert!((m["credit_ratio"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!(!m["is_baseline"].as_bool().unwrap());
+    }
+
+    /// No-data no-op: with no model stats anywhere, record_stats behaves
+    /// exactly as before normalization (ratio 1.0 everywhere).
+    #[test]
+    fn no_model_data_is_a_noop() {
+        let core = fixture("noop");
+        let worker = attach_worker(&core, "alice", "w1", "m1");
+        let lease = Arc::new(Lease::new(session_for("m1"), worker.id.clone()));
+        // 50 tok/s job, empty ledger: bar seeds at its own speed, credits =
+        // tokens * (s_eff/bar) = 1.0/token — identical to pre-normalization.
+        core.record_stats(&lease, 1000, 20.0, None, None, None);
+        let alice = core.ledger.owner("alice").unwrap();
+        assert!((alice.credits - 1000.0).abs() < 1.0, "credits={}", alice.credits);
     }
 }
