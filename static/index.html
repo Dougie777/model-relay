@@ -154,7 +154,7 @@
             <h3>Contribution &amp; exchange</h3>
             <div class="stat-row">
               <article><p>Availability score</p><strong id="oc-score">—</strong></article>
-              <article title="Your 7-day availability score ÷ every owner's scores — your proportional slice of network capacity."><p>Your share</p><strong id="oc-share">—</strong></article>
+              <article title="Your time-normalized availability score ÷ every owner's scores — your proportional slice of network capacity. The score is normalized for the time since you joined (capped at 7 days), so new members are not penalized for the time before they joined."><p>Your share</p><strong id="oc-share">—</strong></article>
               <article title="Permanent earned credits from the exchange ledger (supplied − consumed). Speed-weighted; never expires."><p>Exchange balance</p><strong id="oc-balance">—</strong></article>
               <article><p>Status</p><strong id="oc-status">—</strong></article>
             </div>
@@ -167,13 +167,13 @@
             <div id="oc-capacity-estimate" hidden>
               <h3 style="margin:18px 0 12px">Your capacity right now (estimate)</h3>
               <div class="stat-row">
-                <article title="Your share × the network's currently-idle throughput (free slots × verified benchmark speeds). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity</p><strong id="oc-est-tok">—</strong></article>
+                <article title="Your share × the network's currently-idle throughput (free slots × measured speeds from real chat jobs). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity</p><strong id="oc-est-tok">—</strong></article>
                 <article title="Your share × the workers with a free slot right now. Estimate only."><p>Estimated workers</p><strong id="oc-est-workers">—</strong></article>
                 <article title="Your share × the free slots across the network right now. Estimate only."><p>Estimated slots</p><strong id="oc-est-slots">—</strong></article>
               </div>
               <p class="my-stats-note">Estimate, not a reservation: your availability share of the network's idle capacity at this moment. Your own machines are always available to you on top of this.</p>
             </div>
-            <p class="explainer" style="padding-left:0;padding-right:0">Earned credits are permanent — earnings and spending accumulate and never expire. The availability score (7-day rolling) measures contribution potential and sets your Capacity Allowance: permission to use capacity, not currency — not transferable, not withdrawable. <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
+            <p class="explainer" style="padding-left:0;padding-right:0">Earned credits are permanent — earnings and spending accumulate and never expire. The availability score (7-day rolling) measures contribution potential and sets your Capacity Allowance: permission to use capacity, not currency — not transferable, not withdrawable. It is normalized for the time since you joined (capped at 7 days) so new members are not penalized for the time before they joined. <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
           </div>
           <div class="stat-group">
             <h3>Credits &amp; surplus</h3>
@@ -313,7 +313,7 @@
       <section id="contribution" class="panel" hidden>
         <header class="section-header"><h2>Contribution &amp; exchange</h2><span>Permanent earned credits · rolling availability scores</span></header>
         <div class="contribution-head">
-          <p class="explainer" id="contribution-explainer">Earned credits are permanent — earnings AND consumption accumulate and never expire. The availability score is a 7-day rolling measure of contribution potential; it sets Capacity Allowance — permission to use capacity, not currency (not transferable, not withdrawable).</p>
+          <p class="explainer" id="contribution-explainer">Earned credits are permanent — earnings AND consumption accumulate and never expire. The availability score is a 7-day rolling measure of contribution potential; it sets Capacity Allowance — permission to use capacity, not currency (not transferable, not withdrawable). It is normalized for the time since the member joined (capped at 7 days) so new members are not penalized for the time before they joined.</p>
           <div class="abuse-row" id="abuse-row" hidden></div>
         </div>
         <div class="table-wrap"><table>

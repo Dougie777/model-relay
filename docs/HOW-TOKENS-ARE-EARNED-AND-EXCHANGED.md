@@ -13,7 +13,7 @@ OpenMyToken is an open network for sharing AI compute. As a member you can use:
 Two different things are tracked for every member:
 
 1. **Earned credits (exchange balance)** — the work your machines supplied to the network, minus the work the network supplied to you. This is an **owned, spendable balance and it never expires**.
-2. **Capacity allowance (availability score)** — how reliably your machines have been ready to serve lately, over a rolling 7-day window. This is **permission to use computing capacity**, not money: it is not transferable and not withdrawable.
+2. **Capacity allowance (availability score)** — how reliably your machines have been ready to serve lately, over a rolling 7-day window, scored over the time since you joined (capped at 7 days) so new members are not penalized for the time before they joined. This is **permission to use computing capacity**, not money: it is not transferable and not withdrawable.
 
 They are related but never mixed: **capacity allowance never turns into spendable credits**, and earned credits never boost your allowance share.
 
@@ -27,7 +27,7 @@ Plenty of spare capacity and little demand: **you can use all of the unused spar
 
 If there is a queue, or every slot is filled, capacity is shared among the members who are **actively requesting it**, in proportion to their contribution:
 
-- **Your share follows your availability score** (verified speed × time ready, over the last 7 days). A member offering twice the contribution potential gets roughly twice the capacity of a member offering one.
+- **Your share follows your availability score** (verified speed × time ready, scored over the time since you joined, capped at 7 days). A member offering twice the contribution potential gets roughly twice the capacity of a member offering one.
 - **Your share is not a hard cap.** If another active requester cannot use all of theirs, you can use the rest. If you cannot use all of yours, the others can.
 - **If you are the only one requesting, you can use all available capacity** — even with a negative balance.
 - **Members who are not requesting hold no capacity.** They do not reserve anything.
@@ -44,15 +44,16 @@ Shares are recomputed at request boundaries: a running job is never cancelled to
 Every moment your node is **connected, not paused, and not suspended** adds to your score:
 
 ```text
-availability score = verified speed × time ready   (over the last 7 days)
+availability score = verified speed × time ready   (scored over the time since you joined, capped at 7 days)
 ```
 
-- Speed means the throughput your machine was actually verified to run at during that stretch.
+- Speed means the throughput your machine was actually measured at during that stretch (real chat jobs, not a one-shot benchmark probe).
+- **New members are not penalized for the time before they joined.** Your score is normalized over the time since you joined (capped at 7 days): continuously online at a given speed for 30 minutes or 1 day scores the same 7-day-equivalent as a 7-day veteran at that speed. The first minute ramps up from there.
 - **Offline time earns nothing.** Paused time — capacity you reserved for your own private use — earns nothing. Suspended time earns nothing.
 - A short disconnect does not wipe your standing: you still count as online for **5 minutes** after your node's last active moment.
 - A new speed measurement never rewrites older stretches — each moment is scored at the speed it actually ran at.
 
-**What it earns you:** your Capacity Allowance — your proportional share of capacity when the network is busy, and the right to draw on network capacity at all (see "Your first day" below). **What it never becomes:** spendable credits. It is permission, not currency: it cannot be transferred or withdrawn.
+**What it earns you:** your Capacity Allowance — your proportional share of capacity when the network is busy, and the right to draw on network capacity at all (see "Your first day" below). The network-wide capacity figure your share multiplies uses measured speeds from real chat jobs, not benchmark probes. **What it never becomes:** spendable credits. It is permission, not currency: it cannot be transferred or withdrawn.
 
 ### Exchange balance — "what have you given, and what have you taken?"
 
@@ -90,7 +91,7 @@ The other member's balance moves the same amount negative. Every exchange is zer
 You are in immediately:
 
 - **You can use spare network capacity right away.** There is no waiting period.
-- **Your availability score starts accruing right after verification.** The first verified moment counts from the start — there is no 7-day history requirement and no minimum.
+- **Your availability score starts accruing right after verification.** The first verified moment counts from the start — there is no 7-day history requirement and no minimum, and your score is normalized over the time since you joined (capped at 7 days) so you are not penalized for the time before you joined.
 - Your machine serving other members starts earning exchange credits at the speed-bar rate described above.
 
 ### If you have no node and no credits
@@ -124,7 +125,7 @@ Two things to know:
 - **Earned credits are permanent.** Both sides of every exchange — the + and the − — stay in your ledger forever; nothing expires. There is no deadline to spend what you earn.
 - **Consumption counts against you.** Supply 10,000 and consume 4,000 overall, and your balance is +6,000.
 
-Your **availability** is what keeps rolling: as long as your node stays verified and ready, your score keeps accruing, but it only looks back 7 days, so a long pause lowers your Capacity Allowance. Your earned credits are a permanent bank; your allowance reflects what you are offering right now.
+Your **availability** is what keeps rolling: as long as your node stays verified and ready, your score keeps accruing, but it only looks back 7 days, so a long pause lowers your Capacity Allowance. It is scored over the time since you joined (capped at 7 days), so a newcomer is not penalized for the time before it joined. Your earned credits are a permanent bank; your allowance reflects what you are offering right now.
 
 ## Where to see your own numbers
 

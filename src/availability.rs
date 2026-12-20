@@ -4,14 +4,26 @@
 //!
 //! Members connect computing nodes. The availability score is the sum of
 //! (verified effective throughput × eligible time) over a configurable
-//! rolling window (default 7 days):
+//! rolling window (default 7 days), NORMALIZED for the owner's tenure:
 //!
 //! ```text
-//! score(owner, now) = Σ_i tps_i × dur_i     over segments in the window
+//! raw(owner, now)  = Σ_i tps_i × dur_i     over segments in the window
 //!   closed segment:  end <= now - window  => 0
 //!                    else                 => (end - max(start, cutoff)) × tps
 //!   open segment:    (now - max(start, cutoff)) × tps
+//!
+//! normalized = raw × window / clamp(now - first_seen, 60, window)
 //! ```
+//!
+//! Tenure normalization: `first_seen` is the earliest recorded eligibility
+//! time per owner and is never pruned. A member (or server) that joined 30
+//! minutes or 1 day ago is NOT penalized for the time before it existed — at
+//! full continuous throughput they earn the same 7-day-equivalent score as a
+//! 7-day veteran (tps × window). Offline time still earns nothing (raw only
+//! accrues on eligible segments) and decay as segments age out of the window
+//! is unchanged; a closed-then-offline owner's normalized score decays as
+//! window / elapsed. The tenure span is floored at 60 seconds ("granular to
+//! the minute") so the first minute ramps up from full rate.
 //!
 //! Rules baked in from the spec:
 //! - Each interval is scored with the throughput applicable AT THAT TIME:
@@ -86,6 +98,26 @@ pub struct AvailSegment {
 struct AvailData {
     #[serde(default)]
     segments: Vec<AvailSegment>,
+    /// Earliest recorded eligibility time per owner (epoch seconds); the
+    /// tenure anchor for score normalization. Never pruned.
+    #[serde(default)]
+    first_seen: std::collections::BTreeMap<String, f64>,
+}
+
+/// Normalize a raw in-window score by the owner's tenure: scale by
+/// `window / clamp(now - first_seen, 60, window)` so a member that joined
+/// less than a window ago is compared as if it had been online the whole
+/// window, without penalizing the time before it existed.
+fn normalize_score(window_secs: f64, raw: f64, first_seen: Option<f64>, now: f64) -> f64 {
+    if raw <= 0.0 {
+        return 0.0;
+    }
+    let Some(first) = first_seen else {
+        return raw;
+    };
+    let elapsed = (now - first).max(0.0);
+    let span = elapsed.min(window_secs).max(60.0);
+    raw * (window_secs / span)
 }
 
 #[derive(Default)]
@@ -137,7 +169,16 @@ impl AvailabilityStore {
         };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
-            let data: AvailData = serde_json::from_str(&text)?;
+            let mut data: AvailData = serde_json::from_str(&text)?;
+            // Backfill first_seen from the stored segments for stores written
+            // before first_seen existed (or any gap): earliest eligible time
+            // per owner is the tenure anchor.
+            for seg in &data.segments {
+                let entry = data.first_seen.entry(seg.owner.clone()).or_insert(seg.start);
+                if seg.start < *entry {
+                    *entry = seg.start;
+                }
+            }
             *store.lock() = Inner { data, dirty: false, ..Inner::default() };
         }
         Ok(store)
@@ -228,6 +269,11 @@ impl AvailabilityStore {
             start: ts,
             end: None,
         });
+        // Tenure anchor: earliest recorded eligibility time per owner.
+        let first = inner.data.first_seen.entry(owner.to_string()).or_insert(ts);
+        if ts < *first {
+            *first = ts;
+        }
         inner.dirty = true;
         Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
         let _ = self.save(&inner);
@@ -285,16 +331,24 @@ impl AvailabilityStore {
         self.score_at(owner, now())
     }
 
-    /// Score as of an explicit `now` (epoch seconds). Segments are clipped
-    /// to `[now - window_secs, now]`; open segments count up to `now`.
-    /// Owners with no in-window data score 0.
+    /// Score as of an explicit `now` (epoch seconds). Raw = Σ tps × duration
+    /// over the owner's segments clipped to `[now - window_secs, now]`; open
+    /// segments count up to `now`. Then normalized by tenure:
+    /// `raw × window / clamp(now - first_seen, 60, window)` — new members are
+    /// not penalized for time before they joined, offline time earns nothing,
+    /// and decay as segments age out of the window is unchanged. Owners with
+    /// no in-window data score 0.
     pub fn score_at(&self, owner: &str, now: f64) -> f64 {
         let inner = self.lock();
         let cutoff = now - self.window_secs;
         let mut total = 0.0;
+        let mut first_seen = inner.data.first_seen.get(owner).copied();
         for seg in inner.data.segments.iter() {
             if seg.owner != owner {
                 continue;
+            }
+            if first_seen.map_or(true, |first| seg.start < first) {
+                first_seen = Some(seg.start);
             }
             match seg.end {
                 None => {
@@ -316,15 +370,18 @@ impl AvailabilityStore {
                 }
             }
         }
-        total
+        normalize_score(self.window_secs, total, first_seen, now)
     }
 
-    /// Score for every owner with score > 0 in the current window.
+    /// Normalized score for every owner with score > 0 in the current window
+    /// (one consistent `now` snapshot for raw accrual and tenure scaling).
     pub fn scores(&self) -> std::collections::HashMap<String, f64> {
         let now = now();
         let inner = self.lock();
         let cutoff = now - self.window_secs;
-        let mut out: std::collections::HashMap<String, f64> =
+        let mut raw: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        let mut min_start: std::collections::HashMap<String, f64> =
             std::collections::HashMap::new();
         for seg in inner.data.segments.iter() {
             let mut s = 0.0;
@@ -345,10 +402,27 @@ impl AvailabilityStore {
                 }
             }
             if s > 0.0 {
-                *out.entry(seg.owner.clone()).or_insert(0.0) += s;
+                *raw.entry(seg.owner.clone()).or_insert(0.0) += s;
+                let entry = min_start.entry(seg.owner.clone()).or_insert(seg.start);
+                if seg.start < *entry {
+                    *entry = seg.start;
+                }
             }
         }
-        out.retain(|_, v| *v > 0.0);
+        let mut out: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        for (owner, raw_score) in raw {
+            let first_seen = inner.data.first_seen.get(&owner).copied()
+                .and_then(|first| {
+                    min_start.get(&owner).map(|&start| first.min(start)).or(Some(first))
+                })
+                .or_else(|| min_start.get(&owner).copied());
+            let normalized =
+                normalize_score(self.window_secs, raw_score, first_seen, now);
+            if normalized > 0.0 {
+                out.insert(owner, normalized);
+            }
+        }
         out
     }
 
@@ -410,23 +484,28 @@ mod tests {
         .unwrap()
     }
 
-    // 1. score = tps x seconds over a closed segment.
+    // 1. score = tps x seconds over a closed segment, normalized to the full
+    //    7-day window by tenure: continuously online at 10 tps from first_seen
+    //    scores 10 x window.
     #[test]
     fn score_is_tps_times_seconds() {
         let store = open_test("score");
         // Recent timestamp: far-past segments get pruned on save (older than
         // window + audit margin), which is correct store behavior.
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let t0 = now() - 1000.0;
         store.begin("alice", "w1", 10.0, t0);
         store.end("alice", "w1", t0 + 100.0);
         let score = store.score_at("alice", t0 + 100.0);
-        assert!((score - 1000.0).abs() < 1e-6, "score={score}");
+        // Raw 10 x 100s = 1000, tenure span = 100s => × window/100 = 10×window.
+        assert!((score - 10.0 * w).abs() < 1e-3, "score={score}");
     }
 
     // 2. Segments older than the window drop out of the score.
     #[test]
     fn window_expiry_drops_old_segments() {
         let store = open_test("expiry");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let now = now();
         // 8 days old: outside the default 7-day window as of now.
         let t_old = now - 8.0 * 86400.0;
@@ -434,13 +513,15 @@ mod tests {
         store.end("alice", "old", t_old + 100.0);
 
         assert!(store.score("alice").abs() < 1e-9);
-        // Evaluated back when the segment was current, it counts fully.
+        // Evaluated back when the segment was current, it counts fully — raw
+        // 1000 normalized by elapsed 200s => 1000 × window / 200 = 5 × window.
         let back = store.score_at("alice", t_old + 200.0);
-        assert!((back - 1000.0).abs() < 1e-6, "back={back}");
+        assert!((back - 5.0 * w).abs() < 1e-3, "back={back}");
     }
 
     // 3. A segment spanning the window boundary contributes only its
-    //    in-window portion (start clipped to the cutoff).
+    //    in-window portion (start clipped to the cutoff). Tenure (2h) exceeds
+    //    the custom 1h window, so normalization factor is 1.
     #[test]
     fn boundary_overlap_clips() {
         let store = AvailabilityStore::open_with_config(
@@ -458,18 +539,23 @@ mod tests {
         assert!((score - 36000.0).abs() < 1e-3, "score={score}");
     }
 
-    // 4. Ending a segment freezes the score; online status follows grace.
+    // 4. Ending a segment freezes the raw earnings; online status follows
+    //    grace. The normalized score decays as window/elapsed over time.
     #[test]
     fn offline_stops_earning() {
         let store = open_test("offline");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let t0 = now() - 1000.0;
         store.begin("alice", "w1", 10.0, t0);
         store.end("alice", "w1", t0 + 50.0);
 
+        // Raw 10 x 50s = 500; elapsed 50s is inside the 60s floor => span 60.
         let at_end = store.score_at("alice", t0 + 50.0);
-        assert!((at_end - 500.0).abs() < 1e-6, "at_end={at_end}");
+        assert!((at_end - 500.0 * w / 60.0).abs() < 1.0, "at_end={at_end}");
+        // Later (elapsed 5000s): no more raw accrues, normalized decays as
+        // window/elapsed => 500 × window / 5000.
         let later = store.score_at("alice", t0 + 5000.0);
-        assert!((later - 500.0).abs() < 1e-6, "later={later}");
+        assert!((later - 500.0 * w / 5000.0).abs() < 1.0, "later={later}");
 
         // Default grace is 300s from the end timestamp.
         assert!(store.is_online_at("alice", t0 + 50.0 + 299.0));
@@ -478,14 +564,16 @@ mod tests {
         assert!(!store.is_online("alice"));
     }
 
-    // 5. An open segment earns up to `now`.
+    // 5. An open segment earns up to `now`; 10 tps online from first_seen for
+    //    200s normalizes to 10 × window.
     #[test]
     fn open_segment_earns_up_to_now() {
         let store = open_test("open");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let t0 = now() - 200.0;
         store.begin("alice", "w1", 10.0, t0);
         let score = store.score_at("alice", t0 + 200.0);
-        assert!((score - 2000.0).abs() < 1e-3, "score={score}");
+        assert!((score - 10.0 * w).abs() < 1e-3, "score={score}");
         assert!(store.is_online("alice"));
     }
 
@@ -493,37 +581,42 @@ mod tests {
     #[test]
     fn tick_rebases_without_retroactive_rebenchmark() {
         let store = open_test("tick");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let t0 = now() - 1000.0;
         store.begin("alice", "w1", 10.0, t0);
         store.tick("alice", "w1", 50.0, t0 + 100.0);
-        // 10 tps x 100s + 50 tps x 50s = 1000 + 2500 = 3500. If the first
+        // Raw: 10 tps x 100s + 50 tps x 50s = 1000 + 2500 = 3500. If the first
         // segment had been retroactively rebased to 50 tps this would read
-        // 50 x 150 = 7500.
+        // 50 x 150 = 7500. Normalized over elapsed 150s: 3500 × window / 150.
         let score = store.score_at("alice", t0 + 150.0);
-        assert!((score - 3500.0).abs() < 1e-6, "score={score}");
+        assert!((score - 3500.0 * w / 150.0).abs() < 1.0, "score={score}");
 
-        // tick() with no open segment behaves like begin().
+        // tick() with no open segment behaves like begin(). Elapsed 10s is
+        // inside the 60s floor: raw 5 x 10 = 50 => 50 × window / 60.
         store.tick("bob", "w1", 5.0, t0);
         let bob = store.score_at("bob", t0 + 10.0);
-        assert!((bob - 50.0).abs() < 1e-6, "bob={bob}");
+        assert!((bob - 50.0 * w / 60.0).abs() < 1.0, "bob={bob}");
     }
 
     // 7. Re-registering the same (owner, name) must not double-count.
     #[test]
     fn duplicate_registration_no_double_count() {
         let store = open_test("dup");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let t0 = now() - 1000.0;
         store.begin("alice", "w1", 10.0, t0);
         // Re-registration at t0+10: closes the old segment at its OLD tps.
         store.begin("alice", "w1", 20.0, t0 + 10.0);
         // Exactly one open segment remains: 10 tps x 10s + 20 tps x 10s
-        // = 300. A double-counted overlap would read 400.
+        // = 300 raw. A double-counted overlap would read 400 raw. Elapsed 20s
+        // is inside the 60s floor => 300 × window / 60.
         let score = store.score_at("alice", t0 + 20.0);
-        assert!((score - 300.0).abs() < 1e-6, "score={score}");
+        assert!((score - 300.0 * w / 60.0).abs() < 1.0, "score={score}");
 
         store.end("alice", "w1", t0 + 30.0);
+        // Raw 500 over elapsed 30s (still inside 60s floor) => 500 × w / 60.
         let score2 = store.score_at("alice", t0 + 30.0);
-        assert!((score2 - 500.0).abs() < 1e-6, "score2={score2}");
+        assert!((score2 - 500.0 * w / 60.0).abs() < 1.0, "score2={score2}");
     }
 
     // 8. Disconnect grace: online until end + grace (inclusive), then off.
@@ -545,14 +638,16 @@ mod tests {
         assert!(store.is_online_at("bob", t_end + 100_000.0));
     }
 
-    // 9. A brand-new member earns from its first segment, no history needed.
+    // 9. A brand-new member earns from its first segment, no history needed:
+    //    2 tps online for 60s normalizes to 2 × window.
     #[test]
     fn new_member_earns_immediately() {
         let store = open_test("newbie");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let t0 = now() - 60.0;
         store.begin("newbie", "w1", 2.0, t0);
         let score = store.score_at("newbie", t0 + 60.0);
-        assert!((score - 120.0).abs() < 1e-6, "score={score}");
+        assert!((score - 2.0 * w).abs() < 1e-3, "score={score}");
         // An owner with no data scores exactly 0 and is absent from scores().
         assert!(store.score_at("ghost", t0 + 60.0).abs() < 1e-9);
         let scores = store.scores();
@@ -564,24 +659,30 @@ mod tests {
     #[test]
     fn same_owner_workers_aggregate() {
         let store = open_test("aggregate");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let t0 = now() - 1000.0;
         store.begin("alice", "w1", 10.0, t0);
-        store.end("alice", "w1", t0 + 100.0); // 1000
+        store.end("alice", "w1", t0 + 100.0); // raw 1000
         store.begin("alice", "w2", 5.0, t0); // open
         assert!(store.is_online("alice"));
+        // Raw 1000 + 5×200 = 2000 over elapsed 200s => 10 × window.
         let score = store.score_at("alice", t0 + 200.0);
-        assert!((score - 2000.0).abs() < 1e-6, "score={score}");
+        assert!((score - 10.0 * w).abs() < 1e-3, "score={score}");
 
         store.end("alice", "w2", t0 + 200.0);
         // Both ended; past grace nobody is online.
         assert!(!store.is_online_at("alice", t0 + 200.0 + grace_past()));
 
-        // scores() maps owner -> window score.
+        // scores() maps owner -> normalized window score (snapshot at wall now).
         store.begin("bob", "w1", 1.0, t0);
-        store.end("bob", "w1", t0 + 100.0); // 100
+        store.end("bob", "w1", t0 + 100.0); // raw 100 over ~1000s elapsed
         let scores = store.scores();
-        assert!((scores.get("alice").copied().unwrap_or(-1.0) - 2000.0).abs() < 1e-6);
-        assert!((scores.get("bob").copied().unwrap_or(-1.0) - 100.0).abs() < 1e-6);
+        let alice = scores.get("alice").copied().unwrap_or(-1.0);
+        // Raw 2000 over ~1000s elapsed => 2 × window.
+        assert!((alice - 2.0 * w).abs() < 1e-2 * w, "alice={alice}");
+        let bob = scores.get("bob").copied().unwrap_or(-1.0);
+        // 100 × window / ~1000 elapsed = 0.1 × window.
+        assert!((bob - 0.1 * w).abs() < 1e-2 * w, "bob={bob}");
     }
 
     fn grace_past() -> f64 {
@@ -592,16 +693,19 @@ mod tests {
     #[test]
     fn close_owner_ends_all() {
         let store = open_test("closeowner");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let t0 = now() - 1000.0;
         store.begin("alice", "w1", 10.0, t0);
         store.begin("alice", "w2", 5.0, t0);
         store.begin("bob", "w1", 1.0, t0); // untouched
         store.close_owner("alice", t0 + 100.0);
 
+        // Raw (10+5) × 100s = 1500 over elapsed 100s => 15 × window.
         let score = store.score_at("alice", t0 + 100.0);
-        assert!((score - 1500.0).abs() < 1e-6, "score={score}");
+        assert!((score - 15.0 * w).abs() < 1e-3, "score={score}");
+        // Frozen raw decays as window/elapsed: 1500 × window / 5000.
         let frozen = store.score_at("alice", t0 + 5000.0);
-        assert!((frozen - 1500.0).abs() < 1e-6, "frozen={frozen}");
+        assert!((frozen - 1500.0 * w / 5000.0).abs() < 1.0, "frozen={frozen}");
         assert!(!store.is_online_at("alice", t0 + 100.0 + grace_past()));
         // Bob is unaffected and still online.
         assert!(store.is_online("bob"));
@@ -663,9 +767,94 @@ mod tests {
         assert_eq!(store.segment_count(), 2);
         // The open segment is still open after reload.
         assert!(store.is_online("alice"));
-        // 10 x 100s (closed w1) + 4 x 100s (open w2 up to t0+300) = 1400.
+        // Raw: 10 x 100s (closed w1) + 4 x 100s (open w2 up to t0+300) = 1400.
+        // first_seen(t0) survived the reload => normalized 1400 × window / 300.
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let score = store.score_at("alice", t0 + 300.0);
-        assert!((score - 1400.0).abs() < 1e-6, "score={score}");
+        assert!((score - 1400.0 * w / 300.0).abs() < 1.0, "score={score}");
+        let _ = fs::remove_file(&path);
+    }
+
+    // 15. A member online one day at 10 tps is not penalized for the six days
+    //     before it joined: it matches a 7-day veteran at half its speed.
+    #[test]
+    fn new_member_not_penalized_for_time_before_joining() {
+        let store = open_test("tenure-ratio");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
+        let t_now = now();
+        // alice: joined 1 day ago, continuously online at 10 tps.
+        store.begin("alice", "w1", 10.0, t_now - 86400.0);
+        // bob: joined 7 days ago, continuously online at 5 tps.
+        store.begin("bob", "w1", 5.0, t_now - w);
+        let alice = store.score_at("alice", t_now);
+        let bob = store.score_at("bob", t_now);
+        assert!((alice - 10.0 * w).abs() < 1e-2, "alice={alice}");
+        assert!((bob - 5.0 * w).abs() < 1e-2, "bob={bob}");
+        // Ratio 2:1 by throughput — NOT 1:7 and 10:5 scaled by tenure.
+        assert!((alice / bob - 2.0).abs() < 1e-6, "ratio={}", alice / bob);
+    }
+
+    // 16. A server up only 30 minutes at 10 tps scores the full 10 × window.
+    #[test]
+    fn thirty_minute_server_normalized_to_full_rate() {
+        let store = open_test("thirty-min");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
+        let t_now = now();
+        store.begin("alice", "w1", 10.0, t_now - 1800.0);
+        let score = store.score_at("alice", t_now);
+        assert!((score - 10.0 * w).abs() < 1e-2, "score={score}");
+    }
+
+    // 17. First-minute floor: elapsed 30s => span 60s, a half-rate ramp.
+    #[test]
+    fn first_minute_floor() {
+        let store = open_test("minute-floor");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
+        let t0 = now() - 1000.0;
+        store.begin("alice", "w1", 10.0, t0);
+        // Raw 10 × 30 = 300; normalized = 300 × window / 60 = 5 × window.
+        let score = store.score_at("alice", t0 + 30.0);
+        assert!((score - 300.0 * w / 60.0).abs() < 1e-3, "score={score}");
+        assert!((score - 5.0 * w).abs() < 1e-3, "score={score}");
+    }
+
+    // 18. first_seen survives reload AND segment pruning: even after all old
+    //     segments are gone, the tenure anchor stays at the original join time.
+    #[test]
+    fn first_seen_persists_across_reload_and_pruning() {
+        let path = temp_path("first-seen-prune");
+        let old = now() - 40.0 * 86400.0; // older than window + audit margin
+        {
+            let store = AvailabilityStore::open_with_config(
+                &path,
+                AVAILABILITY_WINDOW_SECS_DEFAULT,
+                DISCONNECT_GRACE_SECS_DEFAULT,
+                AVAILABILITY_MAX_SEGMENTS,
+            )
+            .unwrap();
+            store.begin("alice", "w1", 10.0, old);
+            store.end("alice", "w1", old + 100.0);
+        }
+        // Reopen: the old segment has been pruned, but first_seen remains.
+        let store = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .unwrap();
+        assert_eq!(store.segment_count(), 0, "old closed segment should be pruned");
+        let text = fs::read_to_string(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let first = json["first_seen"]["alice"].as_f64().expect("first_seen persisted");
+        assert!((first - old).abs() < 1e-6, "first_seen={first}, old={old}");
+
+        // A new recent segment is scored with the OLD tenure anchor (elapsed
+        // > window => factor 1), not as if the owner had just joined.
+        let recent = now() - 100.0;
+        store.begin("alice", "w1", 10.0, recent);
+        let score = store.score_at("alice", recent + 100.0);
+        assert!((score - 1000.0).abs() < 1.0, "score={score} (factor 1 expected)");
         let _ = fs::remove_file(&path);
     }
 

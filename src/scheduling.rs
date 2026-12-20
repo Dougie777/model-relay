@@ -98,7 +98,7 @@ pub struct CallerLoad {
 }
 
 /// Live network-capacity snapshot for the dashboard (contribution system).
-/// `available_tok_s` weights each unpaused worker's verified benchmark by its
+/// `available_tok_s` weights each unpaused worker's measured throughput by its
 /// free slots, so it reflects capacity actually usable right now.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct CapacityInfo {
@@ -479,21 +479,34 @@ impl WorkerState {
 
     /// Verified effective throughput for availability scoring (contribution
     /// system). Uses the clamped effective average when chat-speed samples
-    /// exist, else the benchmark speed, else 0.0. This is the "verified
-    /// effective throughput" the availability score accrues on; it is NOT
-    /// re-benchmarked retroactively — the availability ticker snapshots the
-    /// value applicable to each interval.
+    /// exist, else 0.0 (no measured chat sample yet; the one-shot benchmark
+    /// probe is not used). This is the throughput the availability score
+    /// accrues on; it is NOT re-benchmarked retroactively — the availability
+    /// ticker snapshots the value applicable to each interval.
     pub fn effective_tps(&self, bar: Option<f64>) -> f64 {
         let raw = self.raw_samples();
         if !raw.is_empty() {
             return effective_average(&raw, bar);
         }
-        let (bench, _, _) = self.speed_view();
-        bench.unwrap_or(0.0)
+        0.0
     }
 
-    /// Verified benchmark throughput (tok/s) for the live-capacity panel.
-    /// Returns 0.0 until a benchmark has completed.
+    /// Measured throughput from real chat jobs — the dashboard's Raw tok/s:
+    /// true decode speed (generation tokens ÷ generation time) when timing
+    /// samples exist, else the mean of recorded end-to-end chat samples, else
+    /// None (no measured chat job yet). The one-shot 32-token benchmark probe
+    /// is deliberately NOT used.
+    pub fn measured_tok_s(&self) -> Option<f64> {
+        let t = self.timing_view();
+        if t.generation_tokens > 0 && t.generation_secs > 0.0 {
+            return Some(t.generation_tokens as f64 / t.generation_secs);
+        }
+        let (_, average, samples) = self.speed_view();
+        if samples > 0 { Some(average) } else { None }
+    }
+
+    /// Benchmark probe throughput (tok/s), serialized as `workers[].benchmark`
+    /// for display only. Nothing in the capacity or availability math uses it.
     pub fn benchmark_tok_s(&self) -> f64 {
         let (bench, _, _) = self.speed_view();
         bench.unwrap_or(0.0)
@@ -1044,8 +1057,10 @@ impl RelayCore {
     /// Live network-capacity snapshot for the dashboard (spec: "the number of
     /// tokens available and the number of workers available at the current
     /// time, based on the current network usage"). Throughput uses each
-    /// worker's verified benchmark (0.0 until benchmarked); paused and closing
-    /// workers are excluded from availability but still counted as online.
+    /// unpaused worker's measured chat speed × free slots; workers with no
+    /// measured chat job contribute 0 (the benchmark probe is not used).
+    /// Paused and closing workers are excluded from availability but still
+    /// counted as online.
     pub fn capacity(&self) -> CapacityInfo {
         let core = self.lock();
         let mut info = CapacityInfo::default();
@@ -1066,7 +1081,7 @@ impl RelayCore {
                 info.workers_available += 1;
             }
             info.available_slots += free;
-            let tps = w.benchmark_tok_s();
+            let tps = w.measured_tok_s().unwrap_or(0.0);
             info.total_tok_s += tps;
             info.available_tok_s += tps * free as f64;
         }
@@ -2447,15 +2462,7 @@ impl RelayCore {
             // excludes prompt-processing time. Falls back to end-to-end
             // throughput for workers that don't report ttft. Display only —
             // credits are still paid on the full-cost speed via record_job.
-            let decode_avg = {
-                let t = worker.timing_view();
-                if t.generation_tokens > 0 && t.generation_secs > 0.0 {
-                    Some(t.generation_tokens as f64 / t.generation_secs)
-                } else {
-                    None
-                }
-            };
-            let raw_avg = decode_avg.or(if raw_samples.is_empty() { None } else { Some(average) });
+            let raw_avg = worker.measured_tok_s();
             let effective_avg = if raw_samples.is_empty() {
                 None
             } else {
@@ -3228,25 +3235,53 @@ mod contribution_tests {
         assert!(matches!(d, Admit::Avail), "newcomer is admitted (basic share floor >= 1)");
     }
 
-    /// Dashboard contract: capacity() reports live workers/slots/tok/s.
+    /// Dashboard contract: capacity() reports live workers/slots/tok/s using
+    /// measured chat speeds (a benchmark probe alone contributes 0).
     #[test]
-    fn capacity_reflects_workers_slots_and_benchmarks() {
+    fn capacity_reflects_workers_slots_and_measured_speeds() {
         let f = fixture("capacity");
         add_worker(&f, "alice", "w1", 2);
         add_worker(&f, "bob", "w2", 1);
+        add_worker(&f, "carol", "w3", 1);
         {
             let core = f.core.lock();
             for w in core.workers.values() {
-                w.record(JobKind::Benchmark, 40.0);
+                match w.name.as_str() {
+                    // Only a benchmark sample: contributes 0 tok/s.
+                    "w1" => w.record(JobKind::Benchmark, 40.0),
+                    // Chat samples: contributes the mean (25).
+                    "w2" => w.record(JobKind::Chat, 25.0),
+                    // Timing samples beat raw chat samples: 100 / 2.0 = 50.
+                    "w3" => {
+                        w.record_timing(0.5, 2.0, Some(10), 100);
+                        w.record(JobKind::Chat, 999.0);
+                    }
+                    _ => {}
+                }
             }
         }
         let cap = f.core.capacity();
-        assert_eq!(cap.workers_online, 2);
-        assert_eq!(cap.workers_available, 2);
-        assert_eq!(cap.total_slots, 3);
-        assert_eq!(cap.available_slots, 3);
-        assert!((cap.total_tok_s - 80.0).abs() < 1e-9, "total={}", cap.total_tok_s);
-        assert!((cap.available_tok_s - 120.0).abs() < 1e-9,
-            "available={} (40*2 + 40*1)", cap.available_tok_s);
+        assert_eq!(cap.workers_online, 3);
+        assert_eq!(cap.workers_available, 3);
+        assert_eq!(cap.total_slots, 4);
+        assert_eq!(cap.available_slots, 4);
+        // 0 (benchmark only) + 25 (chat) + 50 (decode timing) = 75.
+        assert!((cap.total_tok_s - 75.0).abs() < 1e-9, "total={}", cap.total_tok_s);
+        // Slots math: 0*2 + 25*1 + 50*1 = 75.
+        assert!((cap.available_tok_s - 75.0).abs() < 1e-9,
+            "available={}", cap.available_tok_s);
+    }
+
+    /// A benchmark probe alone never feeds the availability score.
+    #[test]
+    fn effective_tps_ignores_benchmark_probe() {
+        let f = fixture("effective-tps-bench");
+        add_worker(&f, "alice", "w1", 1);
+        let core = f.core.lock();
+        let w = core.workers.values().next().unwrap();
+        w.record(JobKind::Benchmark, 40.0);
+        assert_eq!(w.effective_tps(None), 0.0);
+        w.record(JobKind::Chat, 25.0);
+        assert!((w.effective_tps(None) - 25.0).abs() < 1e-9);
     }
 }
