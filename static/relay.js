@@ -245,7 +245,7 @@ function renderCapacity(capacity) {
     return;
   }
   const metrics = [
-    { label: 'Throughput', free: capacity.available_tok_s, total: capacity.total_tok_s, digits: 1, unit: 'tok/s free', pct: capacity.idle_tok_s_pct },
+    { label: 'Throughput', free: capacity.available_tok_s, total: capacity.total_tok_s, digits: 1, unit: 'tok/s free', pct: Number(capacity.total_tok_s) > 0 ? capacity.idle_tok_s_pct : null },
     { label: 'Workers', free: capacity.workers_available, total: capacity.workers_online, digits: 0, unit: 'workers idle', pct: null },
     { label: 'Slots', free: capacity.available_slots, total: capacity.total_slots, digits: 0, unit: 'slots free', pct: capacity.idle_slots_pct },
   ];
@@ -406,8 +406,13 @@ function renderOwnerCapacity(capacity) {
   // moment" context above the fair-share estimate.
   const network = isObject(capacity.network) ? capacity.network : null;
   if (network) {
+    // Throughput-based idle share is only meaningful once a chat job has been
+    // measured since the relay started (after a restart workers have no
+    // samples yet — measured_tok_s 0) — show "—" rather than a false 0%.
+    const totalTok = Number(network.total_tok_s);
     const idlePct = network.idle_tok_s_pct == null ? NaN : Number(network.idle_tok_s_pct);
-    setText('oc-net-idle', Number.isFinite(idlePct) ? `${Math.round(idlePct)}%` : '—');
+    setText('oc-net-idle', Number.isFinite(totalTok) && totalTok > 0 && Number.isFinite(idlePct)
+      ? `${Math.round(idlePct)}%` : '—');
     const avail = Number(network.workers_available);
     const online = Number(network.workers_online);
     setText('oc-net-nodes', Number.isFinite(avail) && Number.isFinite(online)
