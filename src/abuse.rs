@@ -32,7 +32,14 @@
 //!   DISPOSABLE_MIN_CREDITS, raises ONE "disposable_account" flag per owner.
 //! - `note_duplicate`: counter + "replay_attempt" flag (subject = exchange
 //!   id). Never deduped — every replay attempt is signal.
-//! - `note_self_service`: counter + "self_service" flag.
+//! - `note_self_service`: counter ONLY, deliberately not flagged.
+//!   Self-service (provider == requester) is normal usage — a member
+//!   consuming their own capacity — not an abuse signal. The old per-event
+//!   flag flooded the dashboard's abuse feed: on a fleet where most requests
+//!   run on the requester's own nodes, every request raised a
+//!   "provider == requester" flag and buried the real signals. The running
+//!   total remains in `AbuseSummary::self_service_count`; "self_service"
+//!   flags persisted by older versions are dropped on load.
 //!
 //! # Persistence
 //!
@@ -69,8 +76,9 @@ pub const DISPOSABLE_MIN_CREDITS: f64 = 10_000.0;
 pub const FLAGS_CAP: usize = 500;
 
 /// One monitoring signal. `kind` is one of "reciprocal_traffic",
-/// "disposable_account", "replay_attempt", "self_service"; `subject` is an
-/// owner name, a pair "a<->b", or an exchange id.
+/// "disposable_account", "replay_attempt"; `subject` is an owner name, a
+/// pair "a<->b", or an exchange id. (Legacy "self_service" flags may still
+/// exist in persisted files; they are dropped on load — see note_self_service.)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbuseFlag {
     pub ts: f64,
@@ -171,7 +179,12 @@ impl AbuseMonitor {
         let monitor = Self { path: Some(path.clone()), inner: Mutex::new(Inner::default()) };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
-            let data: AbuseData = serde_json::from_str(&text)?;
+            let mut data: AbuseData = serde_json::from_str(&text)?;
+            // Legacy cleanup: per-event self_service flags are no longer
+            // produced (self-service is counted, not flagged — see
+            // note_self_service). Drop persisted ones so the abuse feed shows
+            // only real signals after the upgrade.
+            data.flags.retain(|f| f.kind != "self_service");
             *monitor.lock() = Inner { data, ..Inner::default() };
         }
         Ok(monitor)
@@ -256,16 +269,15 @@ impl AbuseMonitor {
     }
 
     /// A self-service exchange attempt (provider == requester) was skipped.
-    pub fn note_self_service(&self, owner: &str, credits: f64, ts: f64) {
+    ///
+    /// Counted only, deliberately NOT flagged: self-service is normal usage
+    /// (a member consuming their own capacity), not an abuse signal. The old
+    /// per-event flag flooded the dashboard's abuse feed on fleets where most
+    /// requests run on the requester's own nodes. The running total remains
+    /// visible in `AbuseSummary::self_service_count`.
+    pub fn note_self_service(&self, _owner: &str, _credits: f64, _ts: f64) {
         let mut inner = self.lock();
         inner.data.self_service_count = inner.data.self_service_count.saturating_add(1);
-        Self::push_flag(
-            &mut inner,
-            ts,
-            "self_service",
-            owner,
-            format!("provider == requester; {credits:.2} credits skipped"),
-        );
         inner.dirty = true;
         let _ = self.save(&inner);
     }
@@ -536,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_and_self_service_counters() {
+    fn duplicate_flags_but_self_service_only_counts() {
         let m = AbuseMonitor::new();
         let t = now();
         m.note_duplicate("ex-1", t);
@@ -545,13 +557,13 @@ mod tests {
         let s = m.summary();
         assert_eq!(s.duplicate_count, 2);
         assert_eq!(s.self_service_count, 1);
-        assert_eq!(s.open_flags, 3);
+        // Self-service is counted but NOT flagged: it is normal usage, not
+        // an abuse signal, and must not pollute the abuse feed.
+        assert_eq!(s.open_flags, 2);
         let flags = m.flags();
         assert_eq!(flags.iter().filter(|f| f.kind == "replay_attempt").count(), 2);
-        assert_eq!(flags[0].kind, "self_service");
-        assert_eq!(flags[0].subject, "a");
-        assert_eq!(flags[1].kind, "replay_attempt");
-        assert_eq!(flags[1].subject, "ex-1");
+        assert!(flags.iter().all(|f| f.kind != "self_service"));
+        assert_eq!(flags[0].subject, "ex-1");
     }
 
     #[test]
@@ -586,13 +598,13 @@ mod tests {
         assert_eq!(s.duplicate_count, 1);
         assert_eq!(s.self_service_count, 1);
         assert_eq!(s.open_flags, m.flags().len());
-        assert_eq!(s.open_flags, 3);
+        assert_eq!(s.open_flags, 2);
         let json = m.summary_json();
         assert!(json["owners"].is_object());
         assert!(json["pairs"].is_object());
         assert!(json["flags"].is_array());
         assert_eq!(json["summary"]["pairs_tracked"].as_u64(), Some(1));
-        assert_eq!(json["summary"]["open_flags"].as_u64(), Some(3));
+        assert_eq!(json["summary"]["open_flags"].as_u64(), Some(2));
         // Per-owner stats: first_seen, total_supplied, distinct
         // counterparties, exchanges.
         let a = &json["owners"]["a"];
@@ -621,7 +633,9 @@ mod tests {
             m.note_exchange("b", "a", 600.0, t0 + 1.0); // reciprocal flag
             m.note_duplicate("ex-1", t0);
             m.note_self_service("a", 500.0, t0);
-            assert_eq!(m.flags().len(), 3);
+            // Self-service is counted, not flagged: only reciprocal +
+            // duplicate flags are written.
+            assert_eq!(m.flags().len(), 2);
             assert_eq!(m.summary().pairs_tracked, 1);
         }
         let m = AbuseMonitor::open(&path).unwrap();
@@ -629,7 +643,7 @@ mod tests {
         // Counters + flags survive.
         assert_eq!(s.duplicate_count, 1);
         assert_eq!(s.self_service_count, 1);
-        assert_eq!(s.open_flags, 3);
+        assert_eq!(s.open_flags, 2);
         // Owner stats (incl. first_seen) survive.
         let json = m.summary_json();
         assert!((json["owners"]["a"]["first_seen"].as_f64().unwrap() - t0).abs() < 1e-6);
@@ -642,7 +656,37 @@ mod tests {
         // above both thresholds raises no second flag.
         m.note_exchange("a", "b", 1_200.0, t0 + 2.0);
         m.note_exchange("b", "a", 1_200.0, t0 + 2.0);
-        assert_eq!(m.flags().len(), 3);
+        assert_eq!(m.flags().len(), 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_drops_legacy_self_service_flags() {
+        // abuse.json written by a pre-fix build: per-event self_service
+        // flags must be dropped on load; the counter survives; real signals
+        // are untouched.
+        let path = temp_path("legacy");
+        let t = now();
+        let data = serde_json::json!({
+            "owners": {},
+            "flagged_pairs": [],
+            "flagged_owners": [],
+            "duplicate_count": 0,
+            "self_service_count": 42,
+            "flags": [
+                {"ts": t, "kind": "self_service", "subject": "doug",
+                 "detail": "provider == requester; 10.00 credits skipped"},
+                {"ts": t, "kind": "replay_attempt", "subject": "ex-1",
+                 "detail": "duplicate exchange id rejected (replayed completion record)"}
+            ]
+        });
+        std::fs::write(&path, data.to_string()).unwrap();
+        let m = AbuseMonitor::open(&path).unwrap();
+        assert_eq!(m.summary().self_service_count, 42, "counter survives");
+        let flags = m.flags();
+        assert_eq!(flags.len(), 1, "legacy self_service flag dropped on load");
+        assert_eq!(flags[0].kind, "replay_attempt");
+        assert_eq!(flags[0].subject, "ex-1");
         let _ = fs::remove_file(&path);
     }
 }
