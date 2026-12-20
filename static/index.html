@@ -6,13 +6,14 @@
   <title>OpenMyToken — an open network for sharing AI compute</title>
   <meta name="description" content="OpenMyToken is an open network for sharing AI compute. Machines join the pool with a local model backend; you swap your tokens to match the speed and parallelism you need.">
   <link rel="canonical" href="https://openmytoken.com/">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
   <link rel="stylesheet" href="/static/relay.css">
   <script defer src="/static/relay.js"></script>
 </head>
 <body>
   <div id="landing" class="landing">
     <header class="landing-nav">
-      <a class="brand" href="#top"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
+      <a class="brand" href="#top"><img class="mark" src="/static/img/logo.png" alt="" aria-hidden="true">OpenMyToken</a>
       <nav aria-label="Landing">
         <a href="#how">Get started</a>
         <a href="#api">API</a>
@@ -73,7 +74,7 @@
   </div>
   <section id="signin" class="signin" hidden>
     <div class="signin-card">
-      <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <img class="mark" src="/static/img/logo.png" alt="" aria-hidden="true">
       <h1>OpenMyToken</h1>
       <form id="login">
         <div class="login-modes" role="tablist" aria-label="Sign-in mode">
@@ -114,7 +115,7 @@
   </section>
   <div id="console" class="layout" hidden>
     <aside class="sidebar">
-      <a class="brand" href="#overview"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
+      <a class="brand" href="#overview"><img class="mark" src="/static/img/logo.png" alt="" aria-hidden="true">OpenMyToken</a>
       <nav aria-label="Dashboard">
         <a href="#overview">Overview</a>
         <a href="#capacity" id="nav-capacity" hidden>Capacity</a>
@@ -263,7 +264,7 @@
       <section id="workers" class="panel">
         <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span><button id="rediscover-vision" type="button" class="secondary" title="Re-probe every worker backend for vision support">Rediscover vision</button></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th>Benchmark</th><th title="Prompt tokens ÷ time-to-first-token, last 10 chat jobs">Prefill tok/s</th><th title="Completion tokens ÷ total request time, last 10 chat jobs">Raw tok/s</th><th class="effective" title="Raw speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s</th><th>Status</th></tr></thead>
+          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th title="Prompt tokens ÷ time-to-first-token, last 10 chat jobs">Prefill tok/s</th><th title="Completion tokens ÷ generation time (prompt processing excluded) — the machine's raw decode speed">Raw tok/s</th><th class="effective" title="Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s</th><th>Status</th></tr></thead>
           <tbody id="worker-rows"></tbody>
         </table></div>
       </section>

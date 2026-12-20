@@ -14,10 +14,9 @@ code,pre,.capacity,td:last-child{font-family:"SFMono-Regular",Consolas,monospace
 .layout{display:grid;grid-template-columns:218px minmax(0,1fr);min-height:100vh}
 .sidebar{position:sticky;top:0;height:100vh;background:var(--nav);color:#f4f9f5;display:flex;flex-direction:column;gap:50px;padding:30px 22px}
 .brand{font-size:20px;font-weight:670;letter-spacing:-.045em;display:flex;align-items:center;gap:11px;white-space:nowrap}
-.mark{width:30px;height:30px;display:inline-flex;flex:none;align-items:center;justify-content:center;gap:3px;background:#cbe9d4;border-radius:8px;color:#254734}
-.mark i{width:3px;border-radius:3px;background:currentColor;height:9px;transform:rotate(23deg)}
-.mark i:nth-child(2){height:16px}
-.mark i:nth-child(3){height:12px}
+/* Brand mark: logo.png — green ring + keyhole icon (Dec 19 logo set),
+   replaces the old CSS bar mark. The image carries its own light tile. */
+.mark{width:30px;height:30px;flex:none;border-radius:8px;display:block;object-fit:cover}
 .sidebar nav{display:grid;gap:5px}
 .sidebar nav a,.ghost{border-radius:8px;padding:11px 12px;color:#d4dfd8;font-size:14px;font-weight:560}
 .sidebar nav a:hover,.sidebar nav a[aria-current]{background:#30443a;color:#f6fff8}

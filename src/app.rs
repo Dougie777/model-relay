@@ -198,6 +198,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/static/relay.js", get(relay_js))
         .route("/static/img/swap-your-tokens.webp", get(swap_your_tokens_img))
         .route("/static/img/token-swap-explainer.mp4", get(token_swap_explainer_video))
+        .route("/static/img/logo.png", get(logo_img))
+        .route("/favicon.ico", get(favicon_ico))
         .route("/README.md", get(readme_doc))
         .route("/docs/HOW-TO-ADD-A-WORKER.md", get(worker_guide_doc))
         .route("/docs/HOW-TO-SETUP-A-SERVER.md", get(server_guide_doc))
@@ -247,6 +249,8 @@ const RELAY_JS: &str = include_str!("../static/relay.js");
 
 const SWAP_YOUR_TOKENS_WEBP: &[u8] = include_bytes!("../static/img/swap-your-tokens.webp");
 const TOKEN_SWAP_EXPLAINER_MP4: &[u8] = include_bytes!("../static/img/token-swap-explainer.mp4");
+const LOGO_PNG: &[u8] = include_bytes!("../static/img/logo.png");
+const FAVICON_ICO: &[u8] = include_bytes!("../static/favicon.ico");
 
 fn asset(body: &'static str, content_type: &'static str) -> Response {
     ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
@@ -289,6 +293,14 @@ async fn swap_your_tokens_img() -> Response {
 
 async fn token_swap_explainer_video() -> Response {
     ([(axum::http::header::CONTENT_TYPE, "video/mp4")], TOKEN_SWAP_EXPLAINER_MP4.to_vec()).into_response()
+}
+
+async fn logo_img() -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "image/png")], LOGO_PNG.to_vec()).into_response()
+}
+
+async fn favicon_ico() -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "image/x-icon")], FAVICON_ICO.to_vec()).into_response()
 }
 
 // Documentation is embedded from the repo so the live server always serves
