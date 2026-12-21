@@ -123,16 +123,29 @@ pub async fn dashboard_login(State(state): State<AppState>, Json(body): Json<Val
      Json(json!({"ok": true, "role": "admin"}))).into_response()
 }
 
-/// Owner login: EMAIL + owner password -> per-owner dashboard session
+/// Owner login: EMAIL + password -> per-owner dashboard session
 /// (Doug, Dec 16: "every site i know uses email and password. People wont
 /// remember their name."). Accounts must have a verified email to log in;
 /// unverified accounts get a clear message pointing at the verification
 /// email. The response carries the owner's name and role so the frontend
 /// can pick the right view. Role: "admin" for RELAY_ADMIN_OWNERS, else
 /// "user".
+///
+/// The shared dashboard password (`RELAY_DASHBOARD_PASSWORD`) also logs in
+/// from this form — with ANY email — as a full admin session. The separate
+/// "Master password" tab was removed from the login screen (Doug, Dec 20:
+/// it should not be an obvious option); this endpoint is the single path.
 pub async fn dashboard_owner_login(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    // Shared dashboard password -> admin session, email ignored. Constant-time
+    // compare like /api/login; the password is env-validated to 8+ chars at
+    // startup, so an empty submit can never match.
+    if constant_time_eq(password.as_bytes(), state.config.dashboard_password.as_bytes()) {
+        return (StatusCode::OK,
+                [set_cookie(&session_token(&state.config.dashboard_password))],
+                Json(json!({"ok": true, "role": "admin", "session": "master"}))).into_response();
+    }
     // Distinguish "wrong password" from "unverified email" without leaking
     // whether the account exists: the password check happens first via
     // registry.login (which also rejects unverified accounts), and we only

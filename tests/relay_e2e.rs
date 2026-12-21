@@ -1375,6 +1375,57 @@ async fn owner_login_and_scoped_status() {
 }
 
 #[tokio::test]
+async fn master_password_works_from_owner_login_form() {
+    // Dec 20 2026: the "Master password" tab was removed from the login
+    // screen. The shared dashboard password must log in through the normal
+    // email+password form with ANY email, as a full admin session (Doug).
+    let server = start_server("master-form", &[("alice", "alice-password-1")]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // Unregistered email + dashboard password => admin session.
+    let response = client.post(format!("{base}/api/login-owner"))
+        .json(&serde_json::json!({
+            "email": "whoever@nowhere.test",
+            "password": "dashboard-password-123",
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "dashboard password logs in via owner form");
+    let cookie = response.headers().get("set-cookie").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or("").to_string();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["role"], "admin");
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "admin");
+    assert_eq!(me["session"], "master");
+
+    // The admin cookie gets the full admin view (owner list + ledger).
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(status["owners"].as_array().map(|a| a.len()), Some(1));
+    assert!(!status["ledger"].is_null());
+
+    // Wrong password still fails even with a known email.
+    let response = client.post(format!("{base}/api/login-owner"))
+        .json(&serde_json::json!({
+            "email": "alice@example.com",
+            "password": "wrong-password",
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 401);
+
+    // Alice's own password still logs her in as a scoped user.
+    let alice_cookie = owner_cookie(server.port, "alice", "alice-password-1").await;
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "user");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn admin_owner_sees_network_but_user_does_not() {
     // alice is an admin owner (RELAY_ADMIN_OWNERS), bob is a plain user.
     let path = temp_path("admin-owners");

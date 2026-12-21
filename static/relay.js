@@ -54,17 +54,16 @@ for (const id of ['landing-login', 'hero-login', 'footer-login']) {
 }
 
 // Sign-in modes: sign in (EMAIL + password — Doug, Dec 16: "every site i
-// know uses email and password"), create account (self-signup), or the
-// shared master password (admin). Owner mode is the default.
+// know uses email and password"), or create account (self-signup). Owner
+// mode is the default. The shared dashboard password logs in through this
+// same form with any email (the server issues an admin session) — the
+// separate "Master password" tab was removed Dec 20 (Doug: it should not
+// be an obvious option).
 function setLoginMode(mode) {
   loginMode = mode;
   byId('mode-owner').classList.toggle('active', mode === 'owner');
   byId('mode-signup').classList.toggle('active', mode === 'signup');
-  byId('mode-master').classList.toggle('active', mode === 'master');
-  // Login and signup both key off email; the master tab uses only a password.
-  byId('login-email-row').hidden = mode === 'master';
   byId('signup-confirm-row').hidden = mode !== 'signup';
-  byId('forgot-row').hidden = mode === 'master';
   byId('login-email').autocomplete = 'email';
   byId('password').autocomplete = mode === 'signup' ? 'new-password' : 'current-password';
   byId('login-submit').textContent = mode === 'signup' ? 'Create account' : 'Sign in';
@@ -72,7 +71,6 @@ function setLoginMode(mode) {
 }
 byId('mode-owner').addEventListener('click', () => setLoginMode('owner'));
 byId('mode-signup').addEventListener('click', () => setLoginMode('signup'));
-byId('mode-master').addEventListener('click', () => setLoginMode('master'));
 
 // Apply the role to the console chrome: scoped users only ever see their
 // own data (the server already strips everything else out of /api/status).
@@ -931,16 +929,14 @@ byId('login').addEventListener('submit', async event => {
       done.hidden = false;
       setText('signup-done-msg', result.message
         || 'Account created. Check your email and click the verification link to sign in.');
-    } else if (loginMode === 'owner') {
+    } else {
+      // Sign in: email + password. When the password is the shared dashboard
+      // password the server issues a full admin session regardless of email.
       const email = byId('login-email').value.trim();
       if (!email) { setText('login-error', 'Enter your email address.'); return; }
       await api('/api/login-owner', { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password: byId('password').value }),
-        signal: AbortSignal.timeout(30000) });
-    } else {
-      await api('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: byId('password').value }),
         signal: AbortSignal.timeout(30000) });
     }
     byId('password').value = '';
