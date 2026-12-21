@@ -19,6 +19,20 @@
 //!
 //! A machine at exactly the bar earns 1 credit per completion token; twice
 //! the bar earns 2x. Below the floor it still earns (at floor/bar at best).
+//!
+//! Multi-model normalization (Dec 20 2026, Doug's rule): the fleet now runs
+//! more than one model, and an XL machine performing at par for its model
+//! would otherwise earn fewer credits per token than an XS machine simply
+//! because raw tok/s is lower. All accounting is therefore denominated in
+//! baseline-model-equivalent units: every completed chat job's speed is
+//! scaled by `normalization_ratio(model) = avg_speed(baseline) /
+//! avg_speed(model)` (clamped [0.25, 4.0], MIN_MODEL_SAMPLES jobs required)
+//! BEFORE it reaches record_job/credit_value, so the bar, credits, and
+//! exchange valuation all live in baseline-equivalent space — an XL job at
+//! par for its model earns exactly what an XS job at par earns. Per-model
+//! daily buckets (tokens/seconds/jobs) are tracked in `model_days` over the
+//! same trailing window; worker speed/timing observability samples stay on
+//! RAW measured speeds — normalization is an accounting concept only.
 
 use std::collections::HashMap;
 use std::fs;
@@ -66,6 +80,16 @@ pub const RESERVE_TRIAL_SLICE_DEFAULT: f64 = 0.05;
 pub const SURPLUS_TRIAL_CREDITS_DEFAULT: f64 = 500.0;
 /// Daily buckets kept on disk (window + margin).
 const KEEP_DAYS: usize = 60;
+/// Minimum jobs in the trailing window before a model's average speed is
+/// trusted for normalization (one noisy sample must not set the ratio).
+pub const MIN_MODEL_SAMPLES: u64 = 5;
+/// Normalization ratio clamp bounds: a runaway ratio (tiny/huge measured
+/// averages) can never pay more than 4x or less than 0.25x of raw.
+pub const MAX_NORMALIZATION_RATIO: f64 = 4.0;
+pub const MIN_NORMALIZATION_RATIO: f64 = 0.25;
+/// Default baseline model id: all accounting is denominated in this model's
+/// units. Configurable via RELAY_BASELINE_MODEL because model ids change.
+pub const DEFAULT_BASELINE_MODEL: &str = "qwen4-35b-a3b-ud-iq4_xs";
 
 fn entry_key_of(owner: &str) -> String {
     owner.to_string()
@@ -150,6 +174,22 @@ pub struct OwnerDayBucket {
     pub seconds: f64,
 }
 
+/// Per-model daily bucket (multi-model normalization, Dec 20 2026): RAW
+/// measured tokens/seconds/jobs for one model on one day. Feeds the trailing
+/// window average speed used to normalize credit accounting into
+/// baseline-model-equivalent units. `jobs` is a separate counter so the
+/// MIN_MODEL_SAMPLES guard can be checked without inferring it from tokens.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct ModelDayBucket {
+    /// Completion tokens served on this model that day (raw).
+    pub tokens: u64,
+    /// Backend job seconds behind those tokens (raw, full work time).
+    pub seconds: f64,
+    /// Completed chat jobs counted for this model that day.
+    #[serde(default)]
+    pub jobs: u64,
+}
+
 impl OwnerCredits {
     /// Spendable credits = total minus locked reserve.
     pub fn spendable(&self) -> f64 {
@@ -193,6 +233,13 @@ struct LedgerData {
     /// separately from other people's servers and is never restricted).
     #[serde(default)]
     own_consumption_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
+    /// Per-model daily buckets (multi-model normalization, Dec 20 2026):
+    /// model -> day -> raw tokens/seconds/jobs. Fed by the same guarded path
+    /// as credit recording; trimmed with the same KEEP_DAYS logic. Old
+    /// ledger files open fine (serde default = empty map); old binaries
+    /// ignore this field (no deny_unknown_fields).
+    #[serde(default)]
+    model_days: HashMap<String, HashMap<String, ModelDayBucket>>,
     /// Network solvency counters (spec v1 invariant): surplus tokens drawn
     /// must never exceed surplus tokens actually generated. Both accumulate
     /// over the trailing window; a draw that would breach is refused.
@@ -232,6 +279,10 @@ pub struct LedgerStore {
     max_surplus_daily: f64,
     trial_slice: f64,
     trial_credits: f64,
+    /// Baseline model id for credit normalization (Dec 20 2026): all
+    /// accounting is denominated in this model's units. Read from
+    /// RELAY_BASELINE_MODEL at open; defaults to DEFAULT_BASELINE_MODEL.
+    baseline_model: String,
     inner: Mutex<Inner>,
 }
 
@@ -283,6 +334,14 @@ impl LedgerStore {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| *v >= 0.0)
             .unwrap_or(SURPLUS_TRIAL_CREDITS_DEFAULT);
+        // Baseline model for credit normalization (Dec 20 2026). Model ids
+        // change, so this is configurable; empty/whitespace falls back to
+        // the default rather than disabling normalization.
+        let baseline_model = std::env::var("RELAY_BASELINE_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_BASELINE_MODEL.to_string());
         let store = Self {
             path: path.clone(),
             reserve_ratio,
@@ -294,6 +353,7 @@ impl LedgerStore {
             max_surplus_daily,
             trial_slice,
             trial_credits,
+            baseline_model,
             inner: Mutex::new(Inner::default()),
         };
         if path.exists() {
@@ -457,6 +517,13 @@ impl LedgerStore {
                     owner_days.remove(key);
                 }
             }
+            // Same for per-model buckets (multi-model normalization): the
+            // trailing-window averages must never read trimmed-out history.
+            for model_days in inner.data.model_days.values_mut() {
+                for key in &keys[..excess] {
+                    model_days.remove(key);
+                }
+            }
         }
 
         inner.dirty = true;
@@ -477,6 +544,153 @@ impl LedgerStore {
         let cap = bar * SPEED_CAP_MULT;
         let s_eff = speed.clamp(MIN_CREDIT_TPS, cap.max(MIN_CREDIT_TPS));
         tokens as f64 * (s_eff / bar)
+    }
+
+    /// Baseline model id: all accounting is denominated in this model's
+    /// units (multi-model normalization, Dec 20 2026). Configurable via
+    /// RELAY_BASELINE_MODEL; defaults to DEFAULT_BASELINE_MODEL.
+    pub fn baseline_model(&self) -> &str {
+        &self.baseline_model
+    }
+
+    /// Record one completed chat job's RAW measured stats for `model`
+    /// (multi-model normalization, Dec 20 2026). Called from the SAME guarded
+    /// path as credit recording (tokens > 0, finite seconds > 0) so only jobs
+    /// that affect accounting affect the per-model averages. The job's own
+    /// stats land AFTER its ratio is computed (see RelayCore::record_stats),
+    /// so a job never normalizes against itself. Empty model ids are skipped.
+    pub fn record_model_stats(&self, model: &str, tokens: u64, seconds: f64) {
+        if model.is_empty() || tokens == 0 || !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        let mut inner = self.lock();
+        let bucket = inner.data.model_days
+            .entry(model.to_string())
+            .or_default()
+            .entry(day_key(now()))
+            .or_default();
+        bucket.tokens = bucket.tokens.saturating_add(tokens);
+        bucket.seconds += seconds;
+        bucket.jobs = bucket.jobs.saturating_add(1);
+        // Trim expired days alongside the owner/day buckets so per-model
+        // averages never read trimmed-out history.
+        if inner.data.days.len() > KEEP_DAYS {
+            let mut keys: Vec<String> = inner.data.days.keys().cloned().collect();
+            keys.sort();
+            let excess = keys.len() - KEEP_DAYS;
+            for days in inner.data.model_days.values_mut() {
+                for key in &keys[..excess] {
+                    days.remove(key);
+                }
+            }
+        }
+        inner.dirty = true;
+        let _ = self.save(&inner);
+    }
+
+    /// Windowed (tokens, seconds, jobs) sums for one model over the trailing
+    /// WINDOW_DAYS. None when the model has no usable data in the window.
+    fn model_window_stats(&self, model: &str) -> Option<(u64, f64, u64)> {
+        let inner = self.lock();
+        let days = inner.data.model_days.get(model)?;
+        let cutoff = Self::cutoff_day();
+        let mut tokens = 0u64;
+        let mut seconds = 0f64;
+        let mut jobs = 0u64;
+        for (day, bucket) in days.iter() {
+            if day.as_str() < cutoff.as_str() {
+                continue;
+            }
+            tokens = tokens.saturating_add(bucket.tokens);
+            seconds += bucket.seconds;
+            jobs = jobs.saturating_add(bucket.jobs);
+        }
+        if tokens == 0 || seconds <= 0.0 {
+            return None;
+        }
+        Some((tokens, seconds, jobs))
+    }
+
+    /// Trailing-window average speed for `model` (tok/s): Σtokens / Σseconds
+    /// over the same window as the bar. Windowed rather than all-time so a
+    /// re-quantized model or hardware change adapts instead of being averaged
+    /// against its own past. None when the model has no usable data.
+    pub fn model_avg_speed(&self, model: &str) -> Option<f64> {
+        let (tokens, seconds, _) = self.model_window_stats(model)?;
+        Some(tokens as f64 / seconds)
+    }
+
+    /// Normalization ratio for `model` against the baseline (Dec 20 2026):
+    /// avg_speed(baseline) / avg_speed(model), clamped to
+    /// [MIN_NORMALIZATION_RATIO, MAX_NORMALIZATION_RATIO]. Returns 1.0 — a
+    /// no-op — when: model == baseline; either average is unavailable; or the
+    /// model has fewer than MIN_MODEL_SAMPLES jobs in the window (one noisy
+    /// sample must not set the ratio). Doug's example: XS avg 100, XL avg 80
+    /// -> 1.25, so an XL job at par for its model earns what an XS job at par
+    /// earns.
+    pub fn normalization_ratio(&self, model: &str) -> f64 {
+        if model.is_empty() || model == self.baseline_model {
+            return 1.0;
+        }
+        let Some((_, _, jobs)) = self.model_window_stats(model) else {
+            return 1.0;
+        };
+        if jobs < MIN_MODEL_SAMPLES {
+            return 1.0;
+        }
+        let Some(model_avg) = self.model_avg_speed(model) else {
+            return 1.0;
+        };
+        let Some(baseline_avg) = self.model_avg_speed(&self.baseline_model) else {
+            return 1.0;
+        };
+        if model_avg <= 0.0 || baseline_avg <= 0.0 || !model_avg.is_finite() || !baseline_avg.is_finite() {
+            return 1.0;
+        }
+        (baseline_avg / model_avg).clamp(MIN_NORMALIZATION_RATIO, MAX_NORMALIZATION_RATIO)
+    }
+
+    /// Per-model window snapshot for the status API (Dec 20 2026): raw
+    /// tokens/seconds/jobs + average speed + credit ratio + baseline flag.
+    /// Sorted by model id for stable output. Ratios are computed AFTER the
+    /// lock is released (normalization_ratio re-locks; holding both would
+    /// deadlock).
+    pub fn models_snapshot(&self) -> Vec<(String, serde_json::Value)> {
+        let entries: Vec<(String, u64, f64, u64)> = {
+            let inner = self.lock();
+            let cutoff = Self::cutoff_day();
+            let mut out = Vec::new();
+            for (model, days) in &inner.data.model_days {
+                let mut tokens = 0u64;
+                let mut seconds = 0f64;
+                let mut jobs = 0u64;
+                for (day, bucket) in days.iter() {
+                    if day.as_str() < cutoff.as_str() {
+                        continue;
+                    }
+                    tokens = tokens.saturating_add(bucket.tokens);
+                    seconds += bucket.seconds;
+                    jobs = jobs.saturating_add(bucket.jobs);
+                }
+                out.push((model.clone(), tokens, seconds, jobs));
+            }
+            out
+        };
+        let mut result: Vec<(String, serde_json::Value)> = entries.into_iter()
+            .map(|(model, tokens, seconds, jobs)| {
+                let avg = if seconds > 0.0 { tokens as f64 / seconds } else { 0.0 };
+                (model.clone(), serde_json::json!({
+                    "jobs": jobs,
+                    "tokens": tokens,
+                    "seconds": seconds,
+                    "avg_tok_s": avg,
+                    "credit_ratio": self.normalization_ratio(&model),
+                    "is_baseline": model == self.baseline_model,
+                }))
+            })
+            .collect();
+        result.sort_by(|a, b| a.0.cmp(&b.0));
+        result
     }
 
     /// Current reserve ratio (fraction of earned credits locked).
@@ -1316,6 +1530,209 @@ mod tests {
         // Trial grant is spendable in full (no reserve lock on grants).
         assert!(newbie.locked.abs() < 0.01, "locked={}", newbie.locked);
         assert!((newbie.spendable() - 500.0).abs() < 0.01);
+    }
+
+    // --- Multi-model credit normalization (Dec 20 2026) ------------------
+
+    /// Seed `count` jobs of a model at `speed` tok/s: each job is
+    /// `tokens` tokens taking `tokens / speed` seconds.
+    fn seed_model(store: &LedgerStore, model: &str, count: u64, tokens: u64, speed: f64) {
+        for _ in 0..count {
+            store.record_model_stats(model, tokens, tokens as f64 / speed);
+        }
+    }
+
+    #[test]
+    fn normalization_ratio_no_data_is_one() {
+        // No model data at all: every ratio is a no-op (system behaves
+        // exactly as before this feature).
+        let store = temp_store("norm-nodata");
+        assert_eq!(store.normalization_ratio("any-model"), 1.0);
+        assert_eq!(store.normalization_ratio(""), 1.0);
+        // Baseline itself is always 1.0 even with data.
+        seed_model(&store, store.baseline_model(), 10, 100, 100.0);
+        assert_eq!(store.normalization_ratio(store.baseline_model()), 1.0);
+    }
+
+    #[test]
+    fn normalization_ratio_doug_example() {
+        // Doug's exact example: baseline avg 100 tok/s, XL avg 80 tok/s ->
+        // ratio = 100/80 = 1.25. An XL job at par earns what an XS job at
+        // par earns.
+        let store = temp_store("norm-doug");
+        seed_model(&store, store.baseline_model(), 10, 1000, 100.0);
+        seed_model(&store, "xl-model", 10, 1000, 80.0);
+        let ratio = store.normalization_ratio("xl-model");
+        assert!((ratio - 1.25).abs() < 1e-9, "ratio={ratio}");
+    }
+
+    #[test]
+    fn normalization_ratio_min_samples_guard() {
+        // Below MIN_MODEL_SAMPLES jobs in the window, a model's average is
+        // not trusted: ratio stays 1.0 even with a wildly different speed.
+        let store = temp_store("norm-min");
+        seed_model(&store, store.baseline_model(), 10, 1000, 100.0);
+        seed_model(&store, "xl-model", MIN_MODEL_SAMPLES - 1, 1000, 80.0);
+        assert_eq!(store.normalization_ratio("xl-model"), 1.0);
+        // At the threshold it activates.
+        store.record_model_stats("xl-model", 1000, 12.5);
+        let ratio = store.normalization_ratio("xl-model");
+        assert!((ratio - 1.25).abs() < 1e-9, "ratio={ratio}");
+    }
+
+    #[test]
+    fn normalization_ratio_clamp_bounds() {
+        // Runaway ratios clamp to [0.25, 4.0]. A model SLOWER than the
+        // baseline gets ratio > 1 (baseline_avg / model_avg): 10x slower ->
+        // 10.0, clamped to 4.0. A model FASTER than the baseline gets ratio
+        // < 1: 100x faster -> 0.01, clamped to 0.25.
+        let store = temp_store("norm-clamp");
+        seed_model(&store, store.baseline_model(), 10, 1000, 100.0);
+        seed_model(&store, "slow-model", 10, 1000, 10.0); // 10x slower
+        assert!((store.normalization_ratio("slow-model") - MAX_NORMALIZATION_RATIO).abs() < 1e-9);
+        seed_model(&store, "fast-model", 10, 1000, 10_000.0); // 100x faster
+        assert!((store.normalization_ratio("fast-model") - MIN_NORMALIZATION_RATIO).abs() < 1e-9);
+    }
+
+    #[test]
+    fn normalization_ratio_baseline_without_data_is_one() {
+        // Model has data but the baseline does not: ratio stays 1.0 (the
+        // system is a no-op until baseline data exists).
+        let store = temp_store("norm-nobase");
+        seed_model(&store, "xl-model", 10, 1000, 80.0);
+        assert_eq!(store.normalization_ratio("xl-model"), 1.0);
+    }
+
+    #[test]
+    fn model_stats_record_and_average() {
+        let store = temp_store("model-avg");
+        // 3 jobs: 1000 tok in 10s (100), 500 tok in 5s (100) => avg 100.
+        store.record_model_stats("m", 1000, 10.0);
+        store.record_model_stats("m", 500, 5.0);
+        let avg = store.model_avg_speed("m").unwrap();
+        assert!((avg - 100.0).abs() < 1e-9, "avg={avg}");
+        // Degenerate inputs are rejected (same guard as credits).
+        store.record_model_stats("m", 0, 5.0);
+        store.record_model_stats("m", 100, 0.0);
+        store.record_model_stats("m", 100, -1.0);
+        store.record_model_stats("", 100, 5.0);
+        let avg2 = store.model_avg_speed("m").unwrap();
+        assert!((avg2 - 100.0).abs() < 1e-9, "guards must not pollute: avg={avg2}");
+        assert!(store.model_avg_speed("unknown").is_none());
+    }
+
+    #[test]
+    fn model_stats_persist_across_reload() {
+        let path = std::env::temp_dir()
+            .join(format!("ledger-modeldays-{}.json", now() as u64));
+        {
+            let store = LedgerStore::open(&path).unwrap();
+            seed_model(&store, "m", 6, 1000, 80.0);
+            seed_model(&store, store.baseline_model(), 6, 1000, 100.0);
+        }
+        let store = LedgerStore::open(&path).unwrap();
+        let avg = store.model_avg_speed("m").unwrap();
+        assert!((avg - 80.0).abs() < 1e-9, "avg={avg}");
+        let ratio = store.normalization_ratio("m");
+        assert!((ratio - 1.25).abs() < 1e-9, "ratio={ratio}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_ledger_without_model_days_opens_fine() {
+        // A ledger written before model_days existed must open (serde
+        // default = empty map) and behave as a no-op.
+        let path = std::env::temp_dir()
+            .join(format!("ledger-oldmodel-{}.json", now() as u64));
+        let legacy = serde_json::json!({
+            "owners": {},
+            "days": { "2026-12-15": { "tokens": 1000, "seconds": 20.0 } }
+        });
+        std::fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+        let store = LedgerStore::open(&path).unwrap();
+        assert!(store.model_avg_speed("anything").is_none());
+        assert_eq!(store.normalization_ratio("anything"), 1.0);
+        assert!(store.models_snapshot().is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn credit_value_matches_record_job_on_normalized_speed() {
+        // Parity: for identical inputs, credit_value == record_job credits.
+        // With normalization applied upstream (s_adj), both pricing paths
+        // must agree — Doug's example: XL at 80 tok/s raw, ratio 1.25, bar
+        // 100 => s_adj = 100 => 1.0 credit/token (raw would be 0.8).
+        let store = temp_store("norm-parity");
+        seed_model(&store, store.baseline_model(), 10, 1000, 100.0);
+        seed_model(&store, "xl-model", 10, 1000, 80.0);
+        let ratio = store.normalization_ratio("xl-model");
+        assert!((ratio - 1.25).abs() < 1e-9);
+        // Seed the bar at 100 (baseline-equivalent space).
+        store.record_job("seed", 500, 5.0, 100.0, None);
+        let s_adj = 80.0 * ratio; // = 100.0: XL at par for its model.
+        assert!((s_adj - 100.0).abs() < 1e-9);
+        let credits = store.record_job("alice", 1000, 12.5, s_adj, None);
+        assert!((credits - 1000.0).abs() < 1.0, "credits={credits}");
+        // Pure valuation agrees exactly.
+        let value = store.credit_value(1000, s_adj);
+        assert!((value - credits).abs() < 1e-6, "value={value} credits={credits}");
+    }
+
+    #[test]
+    fn bar_lives_in_normalized_space() {
+        // When a normalized-speed job lands, the bar's eff_seconds is built
+        // from the ADJUSTED speed: numerator and denominator stay in
+        // baseline-equivalent units (Doug's Dec 19 apples-to-apples rule).
+        let store = temp_store("norm-bar");
+        seed_model(&store, store.baseline_model(), 10, 1000, 100.0);
+        seed_model(&store, "xl-model", 10, 1000, 80.0);
+        let ratio = store.normalization_ratio("xl-model");
+        // Seed the bar at 100.
+        store.record_job("seed", 500, 5.0, 100.0, None);
+        // XL job: 1000 raw tokens in 12.5s (80 tok/s raw), s_adj = 100.
+        let s_adj = 80.0 * ratio;
+        store.record_job("alice", 1000, 12.5, s_adj, None);
+        // Bar: 1500 tok / (5 + 10) eff-seconds = 100 — the bar did NOT move
+        // toward the raw 80 tok/s speed.
+        let bar = store.bar().unwrap();
+        assert!((bar - 100.0).abs() < 0.01, "bar={bar}");
+    }
+
+    #[test]
+    fn models_snapshot_reports_window_stats() {
+        let store = temp_store("norm-snapshot");
+        seed_model(&store, store.baseline_model(), 6, 1000, 100.0);
+        seed_model(&store, "xl-model", 6, 1000, 80.0);
+        let snapshot = store.models_snapshot();
+        assert_eq!(snapshot.len(), 2);
+        // Sorted by model id: baseline (qwen...) sorts before "xl-model".
+        let (baseline_id, baseline) = &snapshot[0];
+        assert_eq!(baseline_id, store.baseline_model());
+        assert_eq!(baseline["jobs"], 6);
+        assert_eq!(baseline["tokens"], 6000);
+        assert!((baseline["avg_tok_s"].as_f64().unwrap() - 100.0).abs() < 1e-9);
+        assert!(baseline["is_baseline"].as_bool().unwrap());
+        let (_, xl) = &snapshot[1];
+        assert_eq!(xl["jobs"], 6);
+        assert!((xl["avg_tok_s"].as_f64().unwrap() - 80.0).abs() < 1e-9);
+        assert!((xl["credit_ratio"].as_f64().unwrap() - 1.25).abs() < 1e-9);
+        assert!(!xl["is_baseline"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn baseline_model_env_override() {
+        let _guard = env_lock();
+        unsafe { std::env::set_var("RELAY_BASELINE_MODEL", "custom-baseline") };
+        let path = std::env::temp_dir()
+            .join(format!("ledger-baseline-env-{}.json", now() as u64));
+        let store = LedgerStore::open(&path).unwrap();
+        assert_eq!(store.baseline_model(), "custom-baseline");
+        // Empty env falls back to the default, never disables normalization.
+        unsafe { std::env::set_var("RELAY_BASELINE_MODEL", "  ") };
+        let store2 = LedgerStore::open(&path).unwrap();
+        assert_eq!(store2.baseline_model(), DEFAULT_BASELINE_MODEL);
+        unsafe { std::env::remove_var("RELAY_BASELINE_MODEL") };
+        let _ = fs::remove_file(&path);
     }
 }
 
