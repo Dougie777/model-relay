@@ -511,14 +511,23 @@ fn owner_status(state: &AppState, name: &str) -> Value {
         "bar_tps": state.ledger.bar(),
         "network_total_credits": state.ledger.total_credits(),
     }));
-    // Contribution card (spec Dec 18 2026, corrected Dec 19): rolling
-    // availability score (Capacity Allowance measure, time-normalized by
-    // tenure), PERMANENT earned-credit balance (no expiry), legacy spendable.
+    // Contribution card (design §6.1, pinned contract): the single canonical
+    // Earned Credits number (exchange balance + contribution spendable) with
+    // an audit breakdown, rolling availability score, online flag, and the
+    // Dec 20 uptime block. The old exchange:{...} object and legacy_spendable
+    // are gone from the owner view (reserved stays internal/admin).
     let exchange_balance = state.core.exchange.balance(name);
+    let contribution_spendable = state.ledger.owner(name)
+        .map(|c| c.spendable()).unwrap_or(0.0);
     // Uptime (Dec 20 2026): total eligible time inside the rolling window vs
     // the possible time (tenure since joining, capped at 7 days) + the rate.
     let uptime = state.core.availability.uptime(name);
     object.insert("contribution".to_string(), json!({
+        "earned_credits": state.core.earned_credits(name),
+        "earned_breakdown": {
+            "exchange": exchange_balance,
+            "contribution": contribution_spendable,
+        },
         "availability_score": state.core.availability.score(name),
         "online": state.core.availability.is_online(name),
         "uptime": {
@@ -526,13 +535,6 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "possible_secs": uptime.possible_secs,
             "pct": uptime.pct,
         },
-        "exchange": {
-            "balance": exchange_balance,
-            "supplied_total": state.core.exchange.supplied_total(name),
-            "consumed_total": state.core.exchange.consumed_total(name),
-            "reserved": state.core.exchange.outstanding_reserved(name),
-        },
-        "legacy_spendable": state.ledger.owner(name).map(|c| c.spendable()).unwrap_or(0.0),
     }));
     // Real-time capacity estimate (Dec 19 2026): "how many tokens and how
     // many workers are available to me right now". This is an ESTIMATE, not a

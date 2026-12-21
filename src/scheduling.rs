@@ -47,13 +47,17 @@ pub const RECORD_TTL: f64 = 30.0 * 60.0;
 /// Cap on response bytes accumulated per lease for reply assembly.
 pub const REPLY_CAP: usize = 1024 * 1024;
 
-// --- Contribution / exchange system (spec Dec 18 2026, corrected Dec 19) --
-// Earned credits are a PERMANENT owned balance (they never expire). Capacity
-// Allowance is a separate PERMISSION to use compute capacity, proportional
-// to each member's contribution potential — not currency, not transferable,
-// not withdrawable. Under contention, active requesters share capacity by
-// contribution weight, and unused shares redistribute among them; a sole
-// requester uses all compatible spare capacity. See crate::availability,
+// --- Contribution / exchange system (design Dec 21 2026, earned-credit priority) --
+// Earned Credits are a PERMANENT owned balance (they never expire) and a
+// currency: using the network spends them (reserve/settle as today). The
+// single canonical number is `earned_credits()` = exchange balance +
+// contribution spendable (design D5). Under contention, credit holders are
+// never queued behind members without credits: credit holders claim capacity
+// first (proportional to earned balance — equal balances share 50/50), and
+// the general class splits the remaining capacity by contribution weight
+// (availability score) with unused shares redistributed. When all slots are
+// busy with general work and a credit holder arrives, the most recently
+// started general job is bumped (503 preempted). See crate::availability,
 // crate::exchange, crate::abuse.
 
 /// How often the availability ticker folds worker eligibility + verified
@@ -69,6 +73,22 @@ pub const CREDIT_ESTIMATE_DEFAULT: f64 = 512.0;
 /// request cannot reserve an absurd hold.
 pub const CREDIT_ESTIMATE_MAX_TOKENS: u64 = 4096;
 
+/// Per-worker earned-credit bump cooldown (seconds): at most one bump
+/// preemption per worker per window, so a saturated network cannot thrash.
+/// Overridable via the `PREEMPT_COOLDOWN_SECS` env var.
+pub const PREEMPT_COOLDOWN_SECS: f64 = 30.0;
+
+/// The configured bump-preemption cooldown in milliseconds, read from
+/// `PREEMPT_COOLDOWN_SECS` when set (invalid values fall back to the default).
+fn preempt_cooldown_ms() -> u64 {
+    std::env::var("PREEMPT_COOLDOWN_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| (value * 1000.0) as u64)
+        .unwrap_or((PREEMPT_COOLDOWN_SECS * 1000.0) as u64)
+}
+
 /// Which allocation admitted a lease (drives caller bookkeeping and which
 /// balance a completed request is metered against).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,7 +99,9 @@ pub enum Allocation {
     None,
     /// Availability-based basic share during competition.
     Avail,
-    /// Earned-credit share (positive exchange balance, reservation held).
+    /// Earned-credit share (positive earned credits, reservation held).
+    /// Under contention this is the normal admission path for credit
+    /// holders: they claim capacity before the general class.
     Credit,
     /// Legacy permanent-credit entitlement (kept separate, uncapped).
     Legacy,
@@ -140,7 +162,12 @@ enum TerminalKind {
 
 enum Choice {
     Lease(Arc<Lease>),
+    /// Owner-recall preemption: cancel the victim and reissue its request on
+    /// another worker (existing machinery).
     Preempt(Arc<Lease>),
+    /// Earned-credit bump (§5.2): cancel an in-flight general job to make
+    /// room for a credit holder; the bumped caller gets 503 preempted.
+    Bump(Arc<Lease>),
     Wait,
 }
 
@@ -149,11 +176,14 @@ enum Choice {
 /// held.
 #[derive(Debug)]
 enum Admit {
-    /// Capacity Allowance share (contribution-weighted, with unused-share
-    /// redistribution; negative balance never reduces it).
+    /// General-class admission: the availability-entitlement share
+    /// (contribution-weighted, with unused-share redistribution; negative
+    /// balance never reduces it) over the capacity left after the
+    /// credit-class claim.
     Avail,
-    /// Credit-paid draw on surplus capacity with a held reservation id
-    /// (double-spend safe).
+    /// Credit-paid admission (credit holder within its balance-weighted
+    /// credit-class entitlement) with a held reservation id (double-spend
+    /// safe).
     Credit(String),
     /// Legacy permanent-credit entitlement (separate system, kept).
     Legacy,
@@ -203,6 +233,10 @@ pub struct Session {
     /// "Chat" popup). A disconnected or non-serving worker fails the request
     /// rather than silently spilling to another backend.
     pub pinned: Option<String>,
+    /// Per-request preempt-once flag (bump guard §5.2 #3): set when this
+    /// request is preempted as a victim, so its job — including a reissued
+    /// lease carrying the same session — can never be preempted again.
+    pub preempted: AtomicBool,
 }
 
 impl Session {
@@ -251,6 +285,7 @@ impl Session {
             tx,
             response_started: AtomicBool::new(false),
             pinned,
+            preempted: AtomicBool::new(false),
         });
         (session, rx)
     }
@@ -397,6 +432,9 @@ pub struct WorkerState {
     /// across measured jobs. Powers the owner dashboard's "where does my
     /// compute time go" view.
     timing: Mutex<Timing>,
+    /// Epoch-milliseconds of the last earned-credit bump preemption off this
+    /// worker. Drives the per-worker bump cooldown (PREEMPT_COOLDOWN_SECS).
+    last_preempt_ms: AtomicU64,
 }
 
 impl WorkerState {
@@ -428,6 +466,7 @@ impl WorkerState {
             speed: Mutex::new(Speed::default()),
             cache_stats: Mutex::new(CacheStats::default()),
             timing: Mutex::new(Timing::default()),
+            last_preempt_ms: AtomicU64::new(0),
         }
     }
 
@@ -874,6 +913,9 @@ pub struct RelayCore {
     /// Abuse-pattern monitoring (reciprocal traffic, disposable accounts,
     /// replays, self-service). Visibility only — not enforcement.
     pub abuse: Arc<AbuseMonitor>,
+    /// Earned-credit bump cooldown per worker in milliseconds (initialised
+    /// from PREEMPT_COOLDOWN_SECS). Guards §5.2 #4.
+    preempt_cooldown_ms: AtomicU64,
     changed: Notify,
 }
 
@@ -890,6 +932,7 @@ impl RelayCore {
             exchange,
             availability,
             abuse,
+            preempt_cooldown_ms: AtomicU64::new(preempt_cooldown_ms()),
             changed: Notify::new(),
         });
         tokio::spawn(core.clone().reap_task());
@@ -1063,6 +1106,16 @@ impl RelayCore {
             .any(|w| w.owner == owner && !w.closing.load(Ordering::Relaxed))
     }
 
+    /// Single canonical "Earned Credits" number for `owner` (design D5):
+    /// exchange balance + contribution-ledger spendable. Both stores remain
+    /// the source of truth underneath — no migration; their SUM is the one
+    /// user-facing number that the access gate, scheduler classification,
+    /// dashboard JSON, and spend checks all key off.
+    pub fn earned_credits(&self, owner: &str) -> f64 {
+        self.exchange.balance(owner)
+            + self.ledger.owner(owner).map(|o| o.spendable()).unwrap_or(0.0)
+    }
+
     /// Live network-capacity snapshot for the dashboard (spec: "the number of
     /// tokens available and the number of workers available at the current
     /// time, based on the current network usage"). Throughput uses each
@@ -1138,19 +1191,25 @@ impl RelayCore {
         let mut owner_rows = Vec::new();
         for owner in &owners {
             let exchange_balance = self.exchange.balance_at(owner, now);
-            let reserved = self.exchange.outstanding_reserved(owner);
-            let legacy_spendable = self.ledger.owner(owner)
+            let contribution_spendable = self.ledger.owner(owner)
                 .map(|o| o.spendable()).unwrap_or(0.0);
+            let reserved = self.exchange.outstanding_reserved(owner);
             owner_rows.push(json!({
                 "owner": owner,
                 "availability_score": self.availability.score_at(owner, now),
                 "uptime_pct": self.availability.uptime_at(owner, now).pct,
                 "online": self.availability.is_online_at(owner, now),
-                "exchange_balance": exchange_balance,
+                // Single canonical Earned Credits number (design D5) with an
+                // audit breakdown; replaces the separate exchange-balance and
+                // legacy-spendable columns (design §6.1).
+                "earned_credits": self.earned_credits(owner),
+                "earned_breakdown": {
+                    "exchange": exchange_balance,
+                    "contribution": contribution_spendable,
+                },
                 "supplied_total": self.exchange.supplied_total(owner),
                 "consumed_total": self.exchange.consumed_total(owner),
                 "reserved": reserved,
-                "legacy_spendable": legacy_spendable,
             }));
         }
         let abuse = self.abuse.summary_json();
@@ -1541,6 +1600,10 @@ impl RelayCore {
     pub async fn reserve(&self, session: Arc<Session>, allow_preempt: bool, wait: Duration,
                          exclude: Option<String>) -> Result<Arc<Lease>, RelayError> {
         let deadline = tokio::time::Instant::now() + wait;
+        // Bump guard §5.2 #5: at most one preemption per arriving request —
+        // once this request has bumped a job it queues rather than bumping
+        // again (no chain preemptions).
+        let mut bumped = false;
         loop {
             let fut = self.changed.notified();
             tokio::pin!(fut);
@@ -1597,7 +1660,8 @@ impl RelayCore {
                 if session.pinned.is_some() {
                     match pinned_choice.flatten() {
                         Some(Choice::Lease(lease)) => return Ok(lease),
-                        Some(Choice::Wait) | Some(Choice::Preempt(_)) => pinned_wait = true,
+                        Some(Choice::Wait) | Some(Choice::Preempt(_)) | Some(Choice::Bump(_)) =>
+                            pinned_wait = true,
                         None => {
                             return Err(RelayError::new(503, "worker_unavailable",
                                 "The pinned worker is offline, paused, or does not serve this model."));
@@ -1696,6 +1760,10 @@ impl RelayCore {
                             .filter(|job| job.worker == worker.id
                                 && job.kind == JobKind::Chat
                                 && !job.preempted.load(Ordering::Relaxed)
+                                // Guard §5.2 #3: a job preempted once is
+                                // never preempted again — the per-request
+                                // flag survives reissue on the same session.
+                                && !job.session.preempted.load(Ordering::Relaxed)
                                 && !job.abandoned.load(Ordering::Relaxed)
                                 && job.session.caller.as_deref() != Some(worker.owner.as_str()))
                             .cloned()
@@ -1711,27 +1779,66 @@ impl RelayCore {
                 } else {
                     None
                 };
+                // Earned-credit bumping (§5.2, design D1): LAST RESORT. When
+                // a credit holder's request would otherwise queue — no free
+                // slot on any eligible worker and no owner-recall victim —
+                // and a candidate network worker has an in-flight general
+                // job, cancel that worker's most recently started general
+                // job (LIFO) and grant the freed slot to the credit holder.
+                // The bumped caller gets a retryable 503 "preempted".
+                let bump: Option<Arc<Lease>> = if victim.is_none()
+                    && rest_free.is_none()
+                    && !bumped
+                    && !session.preempted.load(Ordering::Relaxed)
+                    && session.pinned.is_none()
+                    && session.kind == JobKind::Chat
+                {
+                    match session.caller.as_deref() {
+                        Some(caller) if self.earned_credits(caller) > 0.0
+                            && self.credit_can_admit(caller, &session) =>
+                            self.bump_candidate(caller, &rest, &core),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let choice = if let Some(job) = victim {
                     Choice::Preempt(job)
+                } else if let Some(job) = bump {
+                    bumped = true;
+                    Choice::Bump(job)
                 } else if let Some(worker) = rest_free {
-                    // Admission control (contribution system, spec §8-§13): a
-                    // member drawing on NETWORK capacity is admitted through
-                    // the availability share or the earned-credit share; a
-                    // guest is uncapped (no member identity). A capped member
-                    // queues instead of taking a slot. Owners never reach here
+                    // Admission control (contribution system, spec §8-§13;
+                    // priority classes §5.1): a member drawing on NETWORK
+                    // capacity is admitted through the credit-class claim
+                    // (holders of earned credits, proportional to balance)
+                    // or the general class's availability share; a guest is
+                    // uncapped (no member identity). A capped member queues
+                    // instead of taking a slot. Owners never reach here
                     // (their own machines routed above; preemption is unchanged).
                     match session.caller.as_deref() {
                         None => Choice::Lease(self.lease_locked(session.clone(), worker,
                                                                 Allocation::Avail, None, &mut core)),
-                        Some(caller) => match self.admit(caller, &session, &core) {
-                            Admit::Avail => Choice::Lease(self.lease_locked(session.clone(), worker,
-                                                                            Allocation::Avail, None, &mut core)),
-                            Admit::Credit(rid) => Choice::Lease(self.lease_locked(session.clone(), worker,
-                                                                                  Allocation::Credit, Some(rid), &mut core)),
-                            Admit::Legacy => Choice::Lease(self.lease_locked(session.clone(), worker,
-                                                                             Allocation::Legacy, None, &mut core)),
-                            Admit::Wait => Choice::Wait,
-                        },
+                        Some(caller) => {
+                            // A bump just freed a slot for this credit holder:
+                            // force the contended credit-class admission path
+                            // even though the queue has drained. Otherwise use
+                            // the standard admission decision.
+                            let decision = if bumped {
+                                self.admit_inner(caller, &session, &core, true)
+                            } else {
+                                self.admit(caller, &session, &core)
+                            };
+                            match decision {
+                                Admit::Avail => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                                Allocation::Avail, None, &mut core)),
+                                Admit::Credit(rid) => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                                      Allocation::Credit, Some(rid), &mut core)),
+                                Admit::Legacy => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                                 Allocation::Legacy, None, &mut core)),
+                                Admit::Wait => Choice::Wait,
+                            }
+                        }
                     }
                 } else {
                     Choice::Wait
@@ -1753,6 +1860,9 @@ impl RelayCore {
                 Choice::Preempt(job) => {
                     self.kill(&job).await;
                 }
+                Choice::Bump(job) => {
+                    self.bump(&job).await;
+                }
                 Choice::Wait => {
                     let outcome = tokio::time::timeout_at(deadline, fut).await;
                     self.waiting.fetch_sub(1, Ordering::Relaxed);
@@ -1768,21 +1878,42 @@ impl RelayCore {
         let _ = session.tx.try_send(Downstream::Failed(error));
     }
 
-    /// Allocation control (corrected spec Dec 19 2026). Spare capacity (no
-    /// queue / not fully consumed) and sole requesters get everything
-    /// regardless of contribution or balance. Under competition, capacity is
-    /// shared by CONTRIBUTION WEIGHT: each active requester's entitlement is
-    /// its availability score (the Capacity Allowance measure: member
-    /// potential = verified effective throughput x eligible time) divided by
-    /// the total score of all ACTIVE requesters — equal weights when nobody
-    /// has a verified score yet. Entitlements are not hard limits: unused
-    /// shares redistribute among active requesters, and earlier use of
-    /// surplus capacity never reduces future entitlement (the computation is
-    /// fresh at every lease boundary). Members not requesting hold no
-    /// capacity: drop_lease removes their caller_load entry when their load
-    /// returns to zero, and the active>0 filter below keeps idle members out
-    /// of the weight denominator.
+    /// Allocation control with earned-credit priority classes (design §5.1).
+    ///
+    /// Spare capacity (no queue / not fully consumed) and sole requesters
+    /// get everything regardless of contribution or balance. Under
+    /// contention, every active requester is classified at admission time:
+    ///
+    /// - **Credit holder** = `earned_credits(owner) > 0` (exchange balance +
+    ///   contribution spendable). The credit class claims capacity FIRST:
+    ///   its claim is its concurrent demand (active leases + this arrival),
+    ///   capped at total capacity. Entitlement within the class is
+    ///   proportional to earned-credit balance (equal balances => equal
+    ///   shares), with unused credit shares redistributing among active
+    ///   credit holders. A credit holder within entitlement is admitted via
+    ///   the credit path (reservation held, settled on stats). Credit-vs-
+    ///   credit never preempts — proportional admission only.
+    /// - **General class** = everyone else. Gets `total capacity − credit
+    ///   claim` (the capacity left over), split by the EXISTING
+    ///   availability-score entitlement math with unused shares
+    ///   redistributed — general-vs-general sharing is unchanged.
+    ///
+    /// Entitlements are not hard limits: unused shares redistribute among
+    /// active requesters, and earlier use of surplus capacity never reduces
+    /// future entitlement (the computation is fresh at every lease
+    /// boundary). Members not requesting hold no capacity: drop_lease
+    /// removes their caller_load entry when their load returns to zero, and
+    /// the active>0 filter below keeps idle members out of the weight
+    /// denominator.
     fn admit(&self, caller: &str, session: &Session, core: &Core) -> Admit {
+        self.admit_inner(caller, session, core, false)
+    }
+
+    /// [`RelayCore::admit`] with an explicit contention override: `forced`
+    /// treats the request as contended even when the queue has just drained
+    /// (used right after a bump freed a slot for a credit holder, so the
+    /// arrival is still admitted through the credit-class path).
+    fn admit_inner(&self, caller: &str, session: &Session, core: &Core, forced: bool) -> Admit {
         // Active requesters = callers with live leases, plus this caller
         // (they are becoming active right now). A sole requester gets
         // everything.
@@ -1801,34 +1932,81 @@ impl RelayCore {
             .filter(|w| !w.closing.load(Ordering::Relaxed) && !w.paused.load(Ordering::Relaxed))
             .map(|w| w.slots as usize)
             .sum();
-        let contended = self.waiting.load(Ordering::Relaxed) > 0
+        let contended = forced
+            || self.waiting.load(Ordering::Relaxed) > 0
             || core.jobs.len() >= total_capacity;
         if !contended {
             return Admit::Avail;
         }
-        // Contribution weights: availability score / total score of ACTIVE
-        // requesters (equal weights when nobody has a verified score yet).
-        // caller_load aggregates all of a member's connections, so extra
-        // connections never raise a share.
+        // Priority classes (§5.1): credit holder = earned_credits > 0.
+        let balance_of = |member: &str| self.earned_credits(member);
+        let credit_holders: Vec<&str> = requesters.iter().copied()
+            .filter(|member| balance_of(member) > 0.0)
+            .collect();
+        let caller_is_credit = balance_of(caller) > 0.0;
+        // Credit-class claim = min(concurrent credit-holder demand, total
+        // capacity). Demand = active leases held by credit holders plus this
+        // arriving request when its caller is a credit holder.
+        let credit_demand: usize = credit_holders.iter()
+            .map(|member| core.caller_load.get(*member).map(|load| load.active).unwrap_or(0))
+            .sum::<usize>()
+            + usize::from(caller_is_credit);
+        let credit_claim = credit_demand.min(total_capacity);
+        if caller_is_credit {
+            // Balance-weighted entitlement over the credit-class claim, with
+            // unused credit shares redistributed among active credit holders.
+            let total_balance: f64 = credit_holders.iter().map(|member| balance_of(member)).sum();
+            let entitlement = |member: &str| -> f64 {
+                if total_balance > 0.0 {
+                    balance_of(member) / total_balance * credit_claim as f64
+                } else {
+                    credit_claim as f64 / credit_holders.len().max(1) as f64
+                }
+            };
+            let mut effective = entitlement(caller);
+            for member in credit_holders.iter().filter(|member| **member != caller) {
+                let load = core.caller_load.get(*member).copied().unwrap_or_default();
+                effective += (entitlement(member) - load.credit as f64).max(0.0);
+            }
+            let load = core.caller_load.get(caller).copied().unwrap_or_default();
+            if (load.credit as f64) < effective {
+                let est = estimate_request_credits(session);
+                // Spend check keys off the single canonical earned-credits
+                // number (design §5.3).
+                if self.earned_credits(caller) >= est {
+                    if let Ok(res) = self.exchange.reserve(caller, est) {
+                        return Admit::Credit(res.id);
+                    }
+                }
+            }
+            // Legacy permanent credits stay a separate, uncapped entitlement.
+            if self.ledger.owner(caller).map(|o| o.spendable() > 0.0).unwrap_or(false) {
+                return Admit::Legacy;
+            }
+            return Admit::Wait;
+        }
+        // General class: the capacity left after the credit-class claim,
+        // split by the EXISTING availability-score entitlement math (unused
+        // shares redistributed among general requesters). General-vs-general
+        // sharing is unchanged from before earned-credit priority.
+        let general: Vec<&str> = requesters.iter().copied()
+            .filter(|member| balance_of(member) <= 0.0)
+            .collect();
+        let capacity = total_capacity.saturating_sub(credit_claim) as f64;
         let scores = self.availability.scores();
-        let total_score: f64 = requesters.iter()
-            .map(|r| scores.get(*r).copied().unwrap_or(0.0))
+        let total_score: f64 = general.iter()
+            .map(|member| scores.get(*member).copied().unwrap_or(0.0))
             .sum();
         let weight = |member: &str| -> f64 {
             if total_score > 0.0 {
                 scores.get(member).copied().unwrap_or(0.0) / total_score
             } else {
-                1.0 / requesters.len() as f64
+                1.0 / general.len().max(1) as f64
             }
         };
-        let capacity = total_capacity.max(1) as f64;
         let entitlement = |member: &str| weight(member) * capacity;
-        // Redistribution: my effective cap is my entitlement PLUS every
-        // other active requester's unused entitlement. A baseline share is a
-        // floor for sharing, not a hard limit; unused shares are never left
-        // idle, and past surplus use never erodes future entitlement.
         let mut effective = entitlement(caller);
-        for member in requesters.iter().filter(|m| **m != caller) {
+        for member in general.iter().filter(|member| **member != caller) {
             let load = core.caller_load.get(*member).copied().unwrap_or_default();
             effective += (entitlement(member) - load.avail as f64).max(0.0);
         }
@@ -1836,34 +2014,82 @@ impl RelayCore {
         if (load.avail as f64) < effective {
             return Admit::Avail;
         }
-        // Credit-paid path (mechanism unchanged: spendable check, reserve,
-        // settle-on-stats, release-on-drop). With the fixed pool split gone,
-        // credit-paid work draws from capacity NOT covered by active
-        // requesters' entitlements (the surplus), still bounded by the
-        // caller's spendable balance and the held reservation. Interpretation
-        // note: entitlements are proportional shares of the SAME total
-        // capacity, so they tile it — under steady contention this surplus is
-        // empty and earned credits no longer buy busy-network slots beyond
-        // contribution-weighted allowance (the correction: contribution
-        // weights, not balances, govern sharing). The path remains for
-        // capacity entitlements do not cover, and the allowance path above
-        // stays open to everyone: allowance is permission, not currency, so
-        // genuinely free capacity is usable without any balance.
-        let covered: f64 = requesters.iter().map(|m| entitlement(m)).sum();
-        let surplus = (capacity - covered).max(0.0);
-        if (load.credit as f64) < surplus {
-            let est = estimate_request_credits(session);
-            if self.exchange.spendable(caller) >= est {
-                if let Ok(res) = self.exchange.reserve(caller, est) {
-                    return Admit::Credit(res.id);
-                }
-            }
-        }
         // Legacy permanent credits stay a separate, uncapped entitlement (spec §6).
         if self.ledger.owner(caller).map(|o| o.spendable() > 0.0).unwrap_or(false) {
             return Admit::Legacy;
         }
         Admit::Wait
+    }
+
+    /// True when a credit holder can actually take a lease if one is free:
+    /// the credit reservation spend check (canonical earned credits + the
+    /// exchange hold) or the kept-separate legacy entitlement. Prevents a
+    /// bump that could not be followed by an admission.
+    fn credit_can_admit(&self, caller: &str, session: &Session) -> bool {
+        let est = estimate_request_credits(session);
+        if self.earned_credits(caller) >= est && self.exchange.spendable(caller) >= est {
+            return true;
+        }
+        self.ledger.owner(caller).map(|o| o.spendable() > 0.0).unwrap_or(false)
+    }
+
+    /// Pick the bump victim for an earned-credit arrival (§5.2): the most
+    /// recently started preemptible general-class chat job on a candidate
+    /// network worker (`rest`, i.e. workers owned by someone else).
+    ///
+    /// Mandatory guards (all enforced here):
+    /// 1. Never preempt a credit-class job (Allocation::Credit, or any job
+    ///    whose caller holds earned credits).
+    /// 2. Never preempt a machine owner's own work (caller == worker.owner).
+    /// 3. Never preempt a job already preempted once (session preempt flag).
+    /// 4. Per-worker cooldown: skip workers preempted within the window.
+    /// 5. At most one preemption per arriving request is enforced by the
+    ///    caller's `bumped` flag (selection happens under the core lock).
+    fn bump_candidate(&self, caller: &str, rest: &[Arc<WorkerState>], core: &Core)
+        -> Option<Arc<Lease>> {
+        let now_ms = (epoch() * 1000.0) as u64;
+        let cooldown_ms = self.preempt_cooldown_ms.load(Ordering::Relaxed);
+        let mut best: Option<Arc<Lease>> = None;
+        for worker in rest {
+            if worker.owner == caller {
+                continue; // never this owner's own machine (guard 2)
+            }
+            let last = worker.last_preempt_ms.load(Ordering::Relaxed);
+            if last > 0 && now_ms.saturating_sub(last) < cooldown_ms {
+                continue; // guard 4: per-worker cooldown
+            }
+            let victim = core.jobs.values()
+                .filter(|job| job.worker == worker.id
+                    && job.kind == JobKind::Chat
+                    && !job.abandoned.load(Ordering::Relaxed)
+                    && !job.preempted.load(Ordering::Relaxed)
+                    // guard 3: a job preempted once is never preempted again
+                    && !job.session.preempted.load(Ordering::Relaxed)
+                    // guard 1: never a credit-class job
+                    && job.allocation != Allocation::Credit
+                    && job.session.caller.as_deref()
+                        .map(|member| self.earned_credits(member) <= 0.0)
+                        .unwrap_or(true)
+                    // guard 2: never the machine owner's own work
+                    && job.session.caller.as_deref() != Some(worker.owner.as_str()))
+                .max_by(|a, b| a.started.cmp(&b.started)
+                    .then_with(|| a.id.cmp(&b.id)));
+            if let Some(job) = victim {
+                // LIFO across candidate workers: the most recently started
+                // general job overall is the least wasted partial work.
+                if best.as_ref().map(|prev| job.started > prev.started).unwrap_or(true) {
+                    best = Some(job.clone());
+                }
+            }
+        }
+        if let Some(job) = &best {
+            // Start the cooldown at selection time; selection and the
+            // follow-up kill decision happen under the same core lock.
+            if let Some(worker) = core.workers.get(&job.worker) {
+                worker.last_preempt_ms.store(now_ms, Ordering::Relaxed);
+            }
+        }
+        best
     }
 
     async fn wait_release(&self, lease: &Arc<Lease>) -> bool {
@@ -1885,11 +2111,15 @@ impl RelayCore {
         }
     }
 
-    pub async fn kill(&self, lease: &Arc<Lease>) {
+    /// Cancel an in-flight lease on its worker and wait for the slot to be
+    /// released. Marks the lease AND its session preempted (guard §5.2 #3 —
+    /// a job preempted once is never preempted again, even when reissued).
+    /// Returns false when the worker failed to acknowledge the cancel in
+    /// time and had to be closed (its leases are failed by close_worker).
+    async fn cancel_for_preempt(&self, lease: &Arc<Lease>) -> bool {
         lease.preempted.store(true, Ordering::Relaxed);
+        lease.session.preempted.store(true, Ordering::Relaxed);
         lease.abandoned.store(true, Ordering::Relaxed);
-        let session = lease.session.clone();
-        let clean = !session.response_started.load(Ordering::Relaxed);
         let worker = {
             let core = self.lock();
             core.workers.get(&lease.worker).cloned()
@@ -1901,7 +2131,7 @@ impl RelayCore {
             if let Some(worker) = worker {
                 self.close_worker(&worker);
             }
-            return;
+            return false;
         }
         // Cancellation mid-flight: the worker's KV cache may hold a partial
         // conversation — clear its record before any reuse.
@@ -1909,6 +2139,18 @@ impl RelayCore {
         {
             let mut core = self.lock();
             core.counters.preempts += 1;
+        }
+        true
+    }
+
+    /// Owner-recall preemption (existing machinery): cancel the victim and
+    /// reissue its request elsewhere, failing it with 503 preempted when the
+    /// response had already begun or no other slot became free.
+    pub async fn kill(&self, lease: &Arc<Lease>) {
+        let session = lease.session.clone();
+        let clean = !session.response_started.load(Ordering::Relaxed);
+        if !self.cancel_for_preempt(lease).await {
+            return;
         }
         let _ = session.tx.try_send(Downstream::Moved);
         if !clean {
@@ -1938,6 +2180,20 @@ impl RelayCore {
             Err(_) => self.fail_session(&session, RelayError::new(503, "preempted",
                 "Preempted by the machine's owner and no other worker slot became free.")),
         }
+    }
+
+    /// Earned-credit bump preemption (§5.2): cancel one in-flight general job
+    /// to make room for a credit holder. No reissue — no free slot exists
+    /// anywhere (that is the bump trigger), so the bumped caller receives a
+    /// retryable 503 "preempted" (same error shape as owner recall) and the
+    /// freed slot is granted to the arriving credit request on the next pass.
+    async fn bump(&self, lease: &Arc<Lease>) {
+        let session = lease.session.clone();
+        if !self.cancel_for_preempt(lease).await {
+            return;
+        }
+        self.fail_session(&session, RelayError::new(503, "preempted",
+            "A member with earned credits needed this slot; your request was preempted. Please retry."));
     }
 
     fn lookup(&self, worker_id: &str, lease_id: &str) -> Option<Arc<Lease>> {
@@ -2904,6 +3160,7 @@ mod timing_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path("exchange")).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path("availability")).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path("abuse")).unwrap()),
+            preempt_cooldown_ms: AtomicU64::new(30_000),
             changed: Notify::new(),
         })
     }
@@ -3078,6 +3335,7 @@ mod contribution_tests {
             exchange: exchange.clone(),
             availability: availability.clone(),
             abuse,
+            preempt_cooldown_ms: AtomicU64::new(30_000),
             changed: Notify::new(),
         });
         Fixture { core, exchange, availability }
@@ -3182,29 +3440,109 @@ mod contribution_tests {
         assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Wait));
     }
 
-    /// Correction (Dec 19 2026): earned-credit balances do NOT buy scheduling
-    /// slots under contention. Contribution weight governs allowance; a member
-    /// with a large balance who is over their effective cap still waits.
-    /// (The reservation mechanism itself — spendable check, reserve, settle,
-    /// release — is unchanged and remains wired into the credit path.)
+    /// Design §5.1 / §7 test #1 (the core Doug rule): a credit holder under
+    /// contention is admitted AHEAD of a general requester. Capacity 2,
+    /// alice (general, no credits) and carol (credit holder, +5000 earned)
+    /// are both active: the credit class claims both slots (carol's demand =
+    /// her active lease + this arrival), alice's general share drops to 0 so
+    /// she queues, and carol is admitted on the credit path (reservation
+    /// held) — Allocation::Credit is reachable again.
     #[test]
-    fn admit_balance_does_not_buy_slots_under_contention() {
-        let f = fixture("credit");
-        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
+    fn admit_credit_holder_admitted_ahead_of_general_under_contention() {
+        let f = fixture("priority");
+        add_worker(&f, "bob", "w1", 2); // capacity 2
         let now = epoch();
         f.availability.begin("alice", "a1", 100.0, now - 100.0);
-        f.availability.begin("bob", "b1", 100.0, now - 100.0);
-        // alice earns 5000 credit-units (supplied work to bob).
-        f.exchange.record_exchange("alice", "bob", 5000.0, "earn1");
-        assert!(f.exchange.balance("alice") > 4999.0);
+        // carol earned 5000 credit-units (supplied work to bob).
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        assert!(f.exchange.balance("carol") > 4999.0);
         let mut core = f.core.lock();
-        // Both active at their equal entitlement (2 of 4 each): no surplus.
-        core.caller_load.insert("alice".to_string(), load(2, 0));
-        core.caller_load.insert("bob".to_string(), load(2, 0));
+        // alice (general) holds 1 general lease; carol (credit holder) holds
+        // 1 credit lease and is requesting another.
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("carol".to_string(), load(0, 1));
         f.core.waiting.store(1, Ordering::Relaxed);
+        let d = f.core.admit("carol", &session("carol"), &core);
+        assert!(matches!(d, Admit::Credit(_)),
+            "credit holder must be admitted (credit path) under contention, got {d:?}");
+        // The credit claim (carol's active lease + arrival = 2) leaves the
+        // general class zero capacity: alice — admitted on this pool when no
+        // credit holder competes — now queues.
         let d = f.core.admit("alice", &session("alice"), &core);
         assert!(matches!(d, Admit::Wait),
-            "a positive balance must not buy slots beyond contribution-weighted allowance, got {d:?}");
+            "general requester queues behind the credit-class claim, got {d:?}");
+    }
+
+    /// Design §5.1 / §7 test #2: two credit holders splitting the credit
+    /// claim do so proportionally to earned balance — 3:1 balances produce a
+    /// 3:1 entitlement ratio (entitlements 6 and 2 on capacity 8), and the
+    /// admission cap sits exactly at each holder's entitlement.
+    #[test]
+    fn admit_credit_holders_split_by_balance_three_to_one() {
+        let f = fixture("credit-ratio");
+        add_worker(&f, "bob", "w1", 8); // capacity 8
+        f.exchange.record_exchange("carol", "bob", 3000.0, "c3000");
+        f.exchange.record_exchange("dave", "bob", 1000.0, "d1000");
+        let mut core = f.core.lock();
+        // Both credit holders at their entitlement (6 and 2 of 8).
+        core.caller_load.insert("carol".to_string(), load(0, 6));
+        core.caller_load.insert("dave".to_string(), load(0, 2));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Wait),
+            "carol caps at 3/4 of the credit claim (6 of 8)");
+        assert!(matches!(f.core.admit("dave", &session("dave"), &core), Admit::Wait),
+            "dave caps at 1/4 of the credit claim (2 of 8)");
+        // One slot below entitlement each => admitted on the credit path.
+        core.caller_load.insert("dave".to_string(), load(0, 1));
+        assert!(matches!(f.core.admit("dave", &session("dave"), &core), Admit::Credit(_)));
+        core.caller_load.insert("dave".to_string(), load(0, 2));
+        core.caller_load.insert("carol".to_string(), load(0, 5));
+        assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Credit(_)));
+    }
+
+    /// Design §5.1 / §7 test #2: equal balances split the credit claim 50/50
+    /// (entitlement 4 and 4 on capacity 8).
+    #[test]
+    fn admit_credit_holders_equal_balances_split_fifty_fifty() {
+        let f = fixture("credit-even");
+        add_worker(&f, "bob", "w1", 8); // capacity 8
+        f.exchange.record_exchange("carol", "bob", 2000.0, "c2000");
+        f.exchange.record_exchange("dave", "bob", 2000.0, "d2000");
+        let mut core = f.core.lock();
+        core.caller_load.insert("carol".to_string(), load(0, 4));
+        core.caller_load.insert("dave".to_string(), load(0, 4));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Wait),
+            "carol caps at half the claim (4 of 8)");
+        assert!(matches!(f.core.admit("dave", &session("dave"), &core), Admit::Wait),
+            "dave caps at half the claim (4 of 8)");
+        core.caller_load.insert("carol".to_string(), load(0, 3));
+        assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Credit(_)));
+    }
+
+    /// Design §5.1: the general class gets total capacity minus the credit
+    /// class's claim (the idle capacity left over), split by the existing
+    /// availability-entitlement math.
+    #[test]
+    fn admit_general_class_capacity_is_total_minus_credit_claim() {
+        let f = fixture("general-left");
+        add_worker(&f, "bob", "w1", 4); // capacity 4
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let mut core = f.core.lock();
+        // carol holds 1 active credit lease => the credit-class claim is 1
+        // when a general requester asks (her existing demand), leaving the
+        // general class 4 - 1 = 3 slots.
+        core.caller_load.insert("carol".to_string(), load(0, 1));
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        core.caller_load.get_mut("alice").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Avail),
+            "alice under her 3-slot general share is admitted");
+        core.caller_load.get_mut("alice").unwrap().avail = 3;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait),
+            "alice at the 3-slot general share waits");
     }
 
     /// Acceptance (correction Dec 19 2026): unused shares redistribute among
@@ -3369,6 +3707,340 @@ mod contribution_tests {
         w.record(JobKind::Chat, 25.0);
         assert!((w.effective_tps(None) - 25.0).abs() < 1e-9);
     }
+
+    // --- Earned Credits + bump preemption (design Dec 21 2026) ---------------
+
+    /// Design §5.3 / §7 test #6: earned_credits is the single canonical
+    /// number = exchange balance + contribution spendable. Either store
+    /// positive counts; the two stores add; a negative exchange balance
+    /// offsets the contribution side in the sum.
+    #[test]
+    fn earned_credits_sums_exchange_and_contribution_stores() {
+        let f = fixture("earned");
+        assert_eq!(f.core.earned_credits("nobody"), 0.0);
+        // Exchange only.
+        f.exchange.record_exchange("exchange-only", "bob", 250.0, "x1");
+        assert!((f.core.earned_credits("exchange-only") - 250.0).abs() < 1e-9);
+        // Contribution ledger only (earned credits; reserve share locked).
+        f.core.ledger.credit_owner_for_test("ledger-only", 1000.0);
+        let contribution = f.core.ledger.owner("ledger-only").unwrap().spendable();
+        assert!(contribution > 0.0);
+        assert!((f.core.earned_credits("ledger-only") - contribution).abs() < 1e-9);
+        // Both stores add.
+        f.core.ledger.credit_owner_for_test("both", 400.0);
+        f.exchange.record_exchange("both", "bob", 100.0, "b1");
+        let contribution = f.core.ledger.owner("both").unwrap().spendable();
+        assert!((f.core.earned_credits("both") - (100.0 + contribution)).abs() < 1e-9);
+        // A negative exchange balance offsets the ledger in the canonical sum.
+        f.exchange.record_exchange("bob", "both", 120.0, "b2");
+        assert!((f.core.earned_credits("both") - (contribution - 20.0)).abs() < 1e-9);
+    }
+
+    /// §5.3 / §7 test #6 (scheduler side): a member whose only positive store
+    /// is contribution spendable is still classified credit class and is
+    /// never queued behind a general requester.
+    #[test]
+    fn admit_classifies_ledger_only_holder_as_credit_class() {
+        let f = fixture("ledger-credit");
+        add_worker(&f, "bob", "w1", 2);
+        f.core.ledger.credit_owner_for_test("carol", 5000.0);
+        assert!(f.core.earned_credits("carol") > 0.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("carol".to_string(), load(0, 1));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        let d = f.core.admit("carol", &session("carol"), &core);
+        // Contribution spendable holds no exchange reservation, so the credit
+        // class admits it through the kept-separate legacy entitlement.
+        assert!(matches!(d, Admit::Credit(_) | Admit::Legacy), "got {d:?}");
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait));
+    }
+
+    /// Admin contribution overview JSON contract (design §6.1): owner rows
+    /// carry ONE earned_credits field (+ breakdown) instead of the separate
+    /// exchange_balance / legacy_spendable fields, and keep uptime.
+    #[test]
+    fn contribution_overview_reports_single_earned_credits_field() {
+        let f = fixture("overview");
+        let now = epoch();
+        f.availability.begin("carol", "w1", 100.0, now - 100.0);
+        f.exchange.record_exchange("carol", "bob", 300.0, "ov1");
+        f.core.ledger.credit_owner_for_test("carol", 500.0);
+        let contribution = f.core.ledger.owner("carol").unwrap().spendable();
+        let overview = f.core.contribution_overview();
+        let owners = overview["owners"].as_array().expect("owners array");
+        let row = owners.iter().find(|o| o["owner"] == "carol").expect("carol row");
+        assert!(row.get("exchange_balance").is_none(), "exchange_balance removed");
+        assert!(row.get("legacy_spendable").is_none(), "legacy_spendable removed");
+        let earned = row["earned_credits"].as_f64().expect("earned_credits numeric");
+        assert!((earned - (300.0 + contribution)).abs() < 1e-6, "earned={earned}");
+        assert!((row["earned_breakdown"]["exchange"].as_f64().unwrap() - 300.0).abs() < 1e-9);
+        assert!((row["earned_breakdown"]["contribution"].as_f64().unwrap() - contribution).abs() < 1e-9);
+        assert!(row["uptime_pct"].is_number(), "Dec 20 uptime fields stay");
+    }
+
+    /// Attach a worker and hand back its command receiver so preemption tests
+    /// can observe Cancel frames.
+    fn add_worker_with_rx(f: &Fixture, owner: &str, name: &str, slots: u32)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let w = WorkerState::new(
+            name.to_string(), owner.to_string(), slots,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx);
+        let w = f.core.attach(w).unwrap();
+        (w, rx)
+    }
+
+    /// Session with its downstream receiver kept, for asserting the error a
+    /// preempted caller receives.
+    fn session_with_rx(caller: &str) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+        Session::new(
+            Some(caller.to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat)
+    }
+
+    /// Put one in-flight lease on `worker` directly (test setup helper).
+    fn lease_on(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, session: Arc<Session>,
+                allocation: Allocation) -> Arc<Lease> {
+        let mut c = core.lock();
+        core.lease_locked(session, worker, allocation, None, &mut c)
+    }
+
+    /// §5.2 guard 1: never preempt a credit-class job — neither a lease
+    /// admitted on the Credit allocation nor a credit holder's job admitted
+    /// on the avail path while capacity was idle.
+    #[test]
+    fn bump_never_preempts_credit_class_jobs() {
+        let f = fixture("bump-guard1");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 2);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        f.exchange.record_exchange("erin", "bob", 5000.0, "earn-erin");
+        let (s1, _r1) = session_with_rx("carol");
+        let (s2, _r2) = session_with_rx("carol");
+        lease_on(&f.core, &worker, s1, Allocation::Credit);
+        // Same credit holder, but admitted on the avail path while idle.
+        lease_on(&f.core, &worker, s2, Allocation::Avail);
+        let rest = vec![worker.clone()];
+        let core = f.core.lock();
+        assert!(f.core.bump_candidate("erin", &rest, &core).is_none(),
+            "credit-class jobs (Credit allocation or credit-holder caller) are never bumped");
+    }
+
+    /// §5.2 guard 2: never preempt a machine owner's own work.
+    #[test]
+    fn bump_never_preempts_workers_owner_work() {
+        let f = fixture("bump-guard2");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_owner, _r) = session_with_rx("bob");
+        lease_on(&f.core, &worker, s_owner, Allocation::Avail);
+        let rest = vec![worker.clone()];
+        let core = f.core.lock();
+        assert!(f.core.bump_candidate("carol", &rest, &core).is_none(),
+            "the machine owner's own work is never bumped");
+    }
+
+    /// §5.2 guard 3: a job preempted once is never preempted again — the
+    /// flag lives on the session so it survives a reissued lease.
+    #[test]
+    fn bump_never_repreempts_a_previously_preempted_job() {
+        let f = fixture("bump-guard3");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_alice, _r) = session_with_rx("alice");
+        let lease = lease_on(&f.core, &worker, s_alice, Allocation::Avail);
+        lease.session.preempted.store(true, Ordering::Relaxed);
+        let rest = vec![worker.clone()];
+        let core = f.core.lock();
+        assert!(f.core.bump_candidate("carol", &rest, &core).is_none(),
+            "a job already preempted once is never preempted again");
+    }
+
+    /// §5.2 guard 4: per-worker preemption cooldown (default 30 s). The
+    /// candidate selection stamps the worker; inside the window the worker
+    /// is skipped, and once the window has expired it is eligible again.
+    #[test]
+    fn bump_respects_per_worker_cooldown() {
+        let f = fixture("bump-guard4");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_alice, _r) = session_with_rx("alice");
+        lease_on(&f.core, &worker, s_alice, Allocation::Avail);
+        let rest = vec![worker.clone()];
+        {
+            let core = f.core.lock();
+            assert!(f.core.bump_candidate("carol", &rest, &core).is_some(),
+                "no recent preemption => bump allowed");
+        }
+        assert!(worker.last_preempt_ms.load(Ordering::Relaxed) > 0,
+            "selection stamps the per-worker cooldown");
+        {
+            let core = f.core.lock();
+            assert!(f.core.bump_candidate("carol", &rest, &core).is_none(),
+                "within the 30s cooldown => no second bump off this worker");
+        }
+        // Simulate the cooldown window expiring.
+        worker.last_preempt_ms.store(0, Ordering::Relaxed);
+        {
+            let core = f.core.lock();
+            assert!(f.core.bump_candidate("carol", &rest, &core).is_some(),
+                "cooldown expired => bump allowed again");
+        }
+    }
+
+    /// §5.2 victim selection: the MOST RECENTLY STARTED in-flight general
+    /// job is chosen (LIFO), regardless of which candidate worker it runs on.
+    #[test]
+    fn bump_candidate_picks_most_recently_started_general_job() {
+        let f = fixture("bump-lifo");
+        let (w1, _r1) = add_worker_with_rx(&f, "bob", "w1", 1);
+        let (w2, _r2) = add_worker_with_rx(&f, "bob", "w2", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_a, _ra) = session_with_rx("alice");
+        let (s_d, _rd) = session_with_rx("dave");
+        let first = lease_on(&f.core, &w1, s_a, Allocation::Avail);
+        std::thread::sleep(Duration::from_millis(5));
+        let second = lease_on(&f.core, &w2, s_d, Allocation::Avail);
+        let rest = vec![w1.clone(), w2.clone()];
+        let core = f.core.lock();
+        let victim = f.core.bump_candidate("carol", &rest, &core).expect("candidate");
+        assert_eq!(victim.id, second.id, "most recently started general job is bumped");
+        assert_ne!(victim.id, first.id);
+    }
+
+    /// §7 test #4 / §5.2 end-to-end through reserve(): all slots busy with
+    /// general work => a credit holder's arrival bumps exactly ONE job — the
+    /// most recently started — the bumped caller receives 503 "preempted",
+    /// and the freed slot is granted as a credit lease (Allocation::Credit,
+    /// reservation held). Also proves guard 4 at the scheduler level: a
+    /// second credit holder arriving inside the cooldown does NOT bump again.
+    #[tokio::test]
+    async fn credit_holder_bumps_most_recent_general_job_and_gets_credit_lease() {
+        let f = fixture("bump-e2e");
+        let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "w1", 2);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        f.exchange.record_exchange("erin", "bob", 5000.0, "earn-erin");
+        // Two general requests fill both slots (not contended => Avail).
+        let (s_alice, mut rx_alice) = session_with_rx("alice");
+        let lease_alice = f.core.reserve(s_alice, true, Duration::from_millis(50), None)
+            .await.expect("alice admitted");
+        assert_eq!(lease_alice.allocation, Allocation::Avail);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (s_dave, mut rx_dave) = session_with_rx("dave");
+        let session_dave = s_dave.clone();
+        let lease_dave = f.core.reserve(s_dave, true, Duration::from_millis(50), None)
+            .await.expect("dave admitted");
+        assert_eq!(lease_dave.allocation, Allocation::Avail);
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 2);
+        // Credit holder arrives: no free slot anywhere => bump the most
+        // recently started general job (dave's).
+        let (s_carol, mut rx_carol) = session_with_rx("carol");
+        let core = f.core.clone();
+        let task = tokio::spawn(async move {
+            core.reserve(s_carol, true, Duration::from_secs(2), None).await
+        });
+        let frame = tokio::time::timeout(Duration::from_secs(1), cmd_rx.recv()).await
+            .expect("cancel frame within 1s").expect("frame");
+        let ServerFrame::Cancel { id } = frame else { panic!("expected Cancel, got {frame:?}") };
+        assert_eq!(id, lease_dave.id, "the most recently started general job is bumped");
+        f.core.route(&worker.id, WorkerFrame::Cancelled { id }).await;
+        let lease_carol = tokio::time::timeout(Duration::from_secs(2), task).await
+            .expect("reserve completes").expect("join").expect("carol admitted");
+        assert_eq!(lease_carol.allocation, Allocation::Credit,
+            "the freed slot is granted as a credit lease");
+        assert_eq!(lease_carol.worker, worker.id);
+        // Bumped caller gets the retryable 503 "preempted" error; alice is untouched.
+        match rx_dave.try_recv().expect("bumped caller receives an error frame") {
+            Downstream::Failed(err) => {
+                assert_eq!(err.status, 503);
+                assert_eq!(err.code, "preempted");
+            }
+            other => panic!("expected Failed(503 preempted), got {other:?}"),
+        }
+        assert!(session_dave.preempted.load(Ordering::Relaxed),
+            "victim's session is flagged preempted-once");
+        assert!(rx_alice.try_recv().is_err(), "the older general job is not disturbed");
+        assert!(rx_carol.try_recv().is_err(), "the credit lease was granted cleanly");
+        {
+            let core_guard = f.core.lock();
+            assert!(core_guard.jobs.contains_key(&lease_alice.id), "alice still running");
+            assert!(!core_guard.jobs.contains_key(&lease_dave.id), "dave was bumped");
+            assert!(core_guard.jobs.contains_key(&lease_carol.id), "carol granted");
+            assert_eq!(core_guard.counters.preempts, 1, "exactly one preemption");
+        }
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 2);
+        // Guard 4 at the scheduler level: a second credit holder arriving
+        // while the pool is full (alice general + carol credit) inside the
+        // worker cooldown must NOT bump alice — it queues instead.
+        let (s_erin, _rx_erin) = session_with_rx("erin");
+        let outcome = f.core.reserve(s_erin, true, Duration::from_millis(80), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"),
+            "second credit holder within cooldown queues");
+        assert!(cmd_rx.try_recv().is_err(), "no second Cancel frame inside the cooldown");
+        assert!(f.core.lock().jobs.contains_key(&lease_alice.id), "alice survived the cooldown");
+    }
+
+    /// §5.2 guard 1 end-to-end through reserve(): a credit holder arriving to
+    /// a pool full of another credit holder's work never bumps it — the
+    /// request queues (times out) and no Cancel frame is sent.
+    #[tokio::test]
+    async fn reserve_does_not_bump_credit_class_job() {
+        let f = fixture("bump-res-credit");
+        let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        f.exchange.record_exchange("erin", "bob", 5000.0, "earn-erin");
+        let (s_carol, _rx_carol) = session_with_rx("carol");
+        let lease_carol = f.core.reserve(s_carol, true, Duration::from_millis(50), None)
+            .await.expect("carol admitted");
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 1);
+        let (s_erin, _rx_erin) = session_with_rx("erin");
+        let outcome = f.core.reserve(s_erin, true, Duration::from_millis(80), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"));
+        assert!(cmd_rx.try_recv().is_err(), "no Cancel sent for a credit-class job");
+        assert!(f.core.lock().jobs.contains_key(&lease_carol.id), "carol still running");
+    }
+
+    /// §5.2 guard 2 end-to-end through reserve(): the machine owner's own
+    /// work on their own node is never bumped; the credit holder queues.
+    #[tokio::test]
+    async fn reserve_does_not_bump_machine_owners_own_work() {
+        let f = fixture("bump-res-owner");
+        let (_worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        // bob's own request is served on bob's own node (own-priority path,
+        // Allocation::None).
+        let (s_bob, _rx_bob) = session_with_rx("bob");
+        let lease_bob = f.core.reserve(s_bob, true, Duration::from_millis(50), None)
+            .await.expect("bob admitted on own node");
+        assert_eq!(lease_bob.allocation, Allocation::None);
+        // carol (credit holder) would otherwise queue: bob's own job is not
+        // a bump victim, so she waits and no Cancel is sent.
+        let (s_carol, _rx_carol) = session_with_rx("carol");
+        let outcome = f.core.reserve(s_carol, true, Duration::from_millis(80), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"));
+        assert!(cmd_rx.try_recv().is_err(), "no Cancel sent for the owner's own work");
+        assert!(f.core.lock().jobs.contains_key(&lease_bob.id), "bob's job untouched");
+    }
+
+    /// §5.2 guard 5: at most one preemption per arriving request — a request
+    /// that has already been preempted once (the same session reissued after
+    /// an owner recall) queues instead of bumping another job.
+    #[tokio::test]
+    async fn already_preempted_request_does_not_bump_again() {
+        let f = fixture("bump-guard5");
+        let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_alice, _ra) = session_with_rx("alice");
+        let _lease_alice = f.core.reserve(s_alice, true, Duration::from_millis(50), None)
+            .await.expect("alice admitted");
+        let (s_carol, _rc) = session_with_rx("carol");
+        // This arriving request was already preempted once: it must queue.
+        s_carol.preempted.store(true, Ordering::Relaxed);
+        let outcome = f.core.reserve(s_carol, true, Duration::from_millis(80), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"));
+        assert!(cmd_rx.try_recv().is_err(), "no Cancel frame was sent");
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 1, "alice still running");
+    }
 }
 
 #[cfg(test)]
@@ -3393,6 +4065,7 @@ mod normalization_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
+            preempt_cooldown_ms: AtomicU64::new(30_000),
             changed: Notify::new(),
         })
     }

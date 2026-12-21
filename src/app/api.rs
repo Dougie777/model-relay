@@ -295,23 +295,21 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
             })
         })
     };
-    // Contribution gate (spec Dec 18 2026 §13): a member drawing on NETWORK
-    // capacity must currently have a verified contributing node (within the
-    // disconnect grace period) OR a positive exchange balance. Owners with
-    // their own capacity online are always exempt (Doug's Dec 16 rule, kept).
-    // Legacy purchased credits remain a separate entitlement — not converted,
-    // still honored here so existing balances keep working. Availability-based
+    // Contribution gate (spec Dec 18 2026 §13; unified Dec 21 2026 §5.4):
+    // a member drawing on NETWORK capacity must either have a verified
+    // contributing node online (within the disconnect grace period) OR hold
+    // earned credits (positive canonical earned-credits number = exchange
+    // balance + contribution spendable). Owners with their own capacity
+    // online are always exempt (Doug's Dec 16 rule, kept). Availability-based
     // admission is bounded by the scheduler's availability share; the credit
-    // share is bounded there by reserved balances.
+    // class claims capacity first there.
     if let Some(caller) = caller.as_deref() {
         if !own_capacity_online {
             let contributing = state.core.availability.is_online(caller);
-            let credentialed = state.core.exchange.balance(caller) > 0.0
-                || state.ledger.owner(caller)
-                    .map(|o| o.spendable() > 0.0).unwrap_or(false);
-            if !contributing && !credentialed {
+            let has_credits = state.core.earned_credits(caller) > 0.0;
+            if !contributing && !has_credits {
                 return error_response(RelayError::new(403, "no_contribution_access",
-                    "Contribution required: connect a verified node or earn exchange credits to use network capacity."));
+                    "Contribution required: connect a verified node or earn credits to use network capacity."));
             }
         }
     }
