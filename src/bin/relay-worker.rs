@@ -192,12 +192,16 @@ async fn main() -> Result<()> {
 
     let client = reqwest::Client::builder()
         // Hard limits so a wedged local backend cannot hold a job forever:
-        // - 10s to connect and receive response headers (llama-swap/llama.cpp
-        //   model swaps can take a while to load, but headers should arrive
-        //   promptly even while loading; the relay's own JOB budget is 300s)
-        // - 60s max gap between body chunks while streaming
+        // - 10s to connect: a dead/unreachable backend still fails fast.
+        // - read timeout raised 60s -> 300s to MATCH the relay's JOB budget:
+        //   a large fresh prefill legitimately produces a long silent window
+        //   (no body bytes at all when non-streaming, no first token while
+        //   streaming). A healthy-but-long query must not be killed at 60s
+        //   and reported to the relay as a worker failure. The overall cap
+        //   is still 300s — enforced jointly by this client, by the relay's
+        //   per-request budget, and the caller gets a clean 504 at the cap.
         .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(60))
+        .read_timeout(Duration::from_secs(300))
         .build()
         .context("cannot build the HTTP client")?;
 
@@ -449,8 +453,9 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
     let started = Instant::now();
     let response = match client.post(&url).json(&body).send().await {
         Ok(response) => response,
-        Err(_) => {
-            let _ = tx.send(WorkerFrame::Error { id });
+        Err(e) => {
+            let reason = if e.is_timeout() { "timeout" } else { "connect" };
+            let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
             return;
         }
     };
@@ -475,8 +480,9 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
-                Err(_) => {
-                    let _ = tx.send(WorkerFrame::Error { id });
+                Err(e) => {
+                    let reason = if e.is_timeout() { "timeout" } else { "stall" };
+                    let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
                     return;
                 }
             };
@@ -509,8 +515,9 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                     data: STANDARD.encode(text.as_bytes()),
                 });
             }
-            Err(_) => {
-                let _ = tx.send(WorkerFrame::Error { id });
+            Err(e) => {
+                let reason = if e.is_timeout() { "timeout" } else { "stall" };
+                let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
                 return;
             }
         }
