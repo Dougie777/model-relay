@@ -130,7 +130,11 @@ enum AvailTick {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalKind {
     End,
-    Error,
+    /// `budget: true` = the worker reported this failure as a time-budget
+    /// expiry on an otherwise-healthy job (reason "timeout": a long query,
+    /// typically a large fresh prefill). Not a broken-backend failure, so
+    /// it must not count toward suspension.
+    Error { budget: bool },
     Cancelled,
 }
 
@@ -2060,22 +2064,31 @@ impl RelayCore {
         }
         let succeeded = !abandoned && kind == TerminalKind::End && has_headers;
         // Any terminal frame is proof of worker liveness at the relay
-        // protocol level; the worker process is responsive. But an explicit
-        // worker Error frame (backend request failed / timed out) is a
-        // backend failure: count a strike toward suspension. Success clears
-        // the strike counter.
+        // protocol level; the worker process is responsive. An explicit
+        // worker Error frame (backend failed / stream broke) is a backend
+        // failure: count a strike toward suspension. Success clears the
+        // strike counter. EXCEPTION: a "timeout" reason means the job simply
+        // exceeded the overall 300s budget while the backend stayed healthy
+        // (large fresh prefill — a long query, not a broken machine): no
+        // strike. Callers are already protected by the per-request budget.
         {
             let core = self.lock();
             if let Some(worker) = core.workers.get(worker_id) {
                 let worker = worker.clone();
                 drop(core);
                 match kind {
-                    TerminalKind::Error => self.note_failure(&worker, "worker_error"),
+                    TerminalKind::Error { budget: true } => {
+                        tracing::info!(
+                            worker = %worker.name,
+                            "job exceeded the overall time budget on a healthy backend (long query); not counted as a failure"
+                        );
+                    }
+                    TerminalKind::Error { budget: false } => self.note_failure(&worker, "worker_error"),
                     TerminalKind::End | TerminalKind::Cancelled => self.note_success(&worker),
                 }
             }
         }
-        if !abandoned && kind != TerminalKind::Error {
+        if !abandoned && !matches!(kind, TerminalKind::Error { .. }) {
             let item = if kind == TerminalKind::End && has_headers {
                 Downstream::End
             } else {
@@ -2151,7 +2164,12 @@ impl RelayCore {
                 }
             }
             WorkerFrame::End { id } => self.route_terminal(worker_id, &id, TerminalKind::End).await,
-            WorkerFrame::Error { id } => self.route_terminal(worker_id, &id, TerminalKind::Error).await,
+            WorkerFrame::Error { id, reason } => {
+                // Only "timeout" is a healthy-but-long-query signal; anything
+                // else (or absent — old workers) is a plain backend failure.
+                let budget = reason.as_deref() == Some("timeout");
+                self.route_terminal(worker_id, &id, TerminalKind::Error { budget }).await
+            }
             WorkerFrame::Cancelled { id } => self.route_terminal(worker_id, &id, TerminalKind::Cancelled).await,
         }
     }

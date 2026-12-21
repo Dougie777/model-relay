@@ -151,6 +151,17 @@ pub enum WorkerFrame {
     Headers { id: String, status: u16, content_type: String },
     Chunk { id: String, data: String },
     End { id: String },
-    Error { id: String },
+    /// Job failure. `reason` says *how* it failed so the relay can stop
+    /// striking healthy workers that merely hit the overall time budget on
+    /// a long query (large fresh prefill):
+    /// - "timeout" — job ran out of time while the backend stayed responsive
+    /// - "connect" — backend unreachable / request could not be sent
+    /// - "stall"  — response stream broke mid-body
+    /// Old workers omit the field: absent = unknown, strikes as before.
+    Error {
+        id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     Cancelled { id: String },
 }
