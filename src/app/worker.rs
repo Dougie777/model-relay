@@ -127,6 +127,21 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
     let mut last_seen = Instant::now();
     let mut pings = tokio::time::interval(PING_INTERVAL);
     while !closed {
+        // close_worker() may have dropped this worker from the registry while
+        // its socket is still healthy (failover/reaper closing a wedged
+        // worker). Without this check the loop keeps answering the worker's
+        // pings forever: the link never dies, the worker never re-registers,
+        // and it becomes a connected-but-ignored zombie (DougieProArt,
+        // Dec 22 2026). The relay's own 25s ping tick wakes this check even
+        // on an otherwise idle connection.
+        if worker.closing.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "worker {} was closed server-side; terminating its socket so it reconnects",
+                worker.name
+            );
+            let _ = socket.send(Message::Close(None)).await;
+            break;
+        }
         tokio::select! {
             incoming = socket.recv() => {
                 match incoming {

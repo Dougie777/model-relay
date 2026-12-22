@@ -2445,3 +2445,80 @@ async fn comms_endpoint_admin_gate_and_no_critical_leakage() {
 
     let _ = std::fs::remove_file(&server.path);
 }
+
+// --- close_worker must terminate the worker's socket (Dec 22 2026) ------
+
+/// Fake worker that registers, then goes link-alive-but-unresponsive: it
+/// keeps reading (protocol pings are auto-answered by tungstenite) but never
+/// answers Jobs and never acks Cancels — the field shape of the wedged
+/// DougieProArt worker that became a connected-but-ignored zombie.
+async fn zombie_worker(url: String, bearer: String, owner: String, name: String,
+                       ready: mpsc::Sender<()>, closed: mpsc::Sender<()>) {
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
+    let Ok((mut ws, _response)) = connect_async(request).await else { return };
+    let register = WorkerFrame::Register { protocol: PROTOCOL, owner, name, slots: 1,
+        models: vec!["zombie-model".to_string()], contexts: HashMap::new(),
+        vision: HashMap::new(), version: Some("0.8.5-test".to_string()) };
+    if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
+        return;
+    }
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ServerFrame::Registered { .. }) = serde_json::from_str::<ServerFrame>(&text) {
+                    break;
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            _ => {}
+        }
+    }
+    let _ = ready.send(()).await;
+    // Link-alive but unresponsive: read everything, answer nothing.
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(_))) => {}
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+            Some(Ok(_)) => {}
+        }
+    }
+    let _ = closed.send(()).await;
+}
+
+/// Regression (field incident: DougieProArt-Strata, Dec 22 2026):
+/// `close_worker` must TERMINATE the worker's WebSocket, not merely drop
+/// it from routing. Before the fix the relay's connection loop kept
+/// answering the closed worker's pings forever, so the link never died and
+/// the worker never re-registered — a connected-but-ignored zombie for
+/// 45+ minutes. The socket must close within the relay's own 25s ping
+/// cadence (well under the 75s ping-stall that would mask the bug).
+#[tokio::test]
+async fn closing_a_worker_terminates_its_socket() {
+    let server = start_server("close-zombie", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let (closed_tx, mut closed_rx) = mpsc::channel::<()>(1);
+    let w = tokio::spawn(zombie_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "zombie-worker".to_string(), ready_tx, closed_tx));
+    ready_rx.recv().await.unwrap();
+
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    let id = workers.iter().find(|w| w["name"] == "zombie-worker")
+        .map(|w| w["id"].as_str().unwrap().to_string())
+        .expect("worker registered");
+    assert!(server.core.close_worker_by_id(&id), "worker id found and closed");
+
+    tokio::time::timeout(std::time::Duration::from_secs(35), closed_rx.recv()).await
+        .expect("worker socket terminated after close_worker")
+        .unwrap();
+
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    assert!(workers.iter().all(|w| w["name"] != "zombie-worker"),
+        "worker is out of routing after close");
+    w.abort();
+    let _ = std::fs::remove_file(&server.path);
+}

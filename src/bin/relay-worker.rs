@@ -217,7 +217,12 @@ async fn main() -> Result<()> {
                 let cfg = relay::autoupdate::UpdateConfig {
                     manifest_url,
                     interval: Duration::from_secs(minutes.saturating_mul(60)),
-                    exe,
+                    // Stage against the CANONICAL install path, not whatever
+                    // file this process was launched from — otherwise a
+                    // process left running from `<exe>.new` (a previously
+                    // failed promotion) stages its next update as
+                    // `<exe>.new.new` and the suffixes stack.
+                    exe: relay::autoupdate::canonical_exe(&exe),
                     args: std::env::args_os().skip(1).collect(),
                     current_version: env!("CARGO_PKG_VERSION").to_string(),
                 };

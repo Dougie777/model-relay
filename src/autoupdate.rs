@@ -137,7 +137,31 @@ pub fn backoff_delay(base: Duration, failures: u32) -> Duration {
     base.saturating_mul(1u32 << shift)
 }
 
-/// Staged download path next to the current executable.
+/// The canonical install path of the worker binary: `exe` with any number
+/// of `.new` / `.prev` suffixes stripped from its file name. Staging and
+/// promotion always operate on THIS path, never on the running binary's
+/// current path, so a previously failed promotion cannot stack suffixes
+/// (the `relay-worker.exe.new.new` bug seen on DougieProArt, Dec 22 2026:
+/// a process left running from `.new` staged its next update as `.new.new`).
+pub fn canonical_exe(exe: &Path) -> PathBuf {
+    let mut name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    loop {
+        let stripped = [".new", ".prev"].iter().find_map(|s| name.strip_suffix(s));
+        match stripped {
+            Some(rest) => name = rest.to_string(),
+            None => break,
+        }
+    }
+    exe.with_file_name(name)
+}
+
+/// Staged download path next to the canonical executable. Callers pass the
+/// canonical path (see [`canonical_exe`]); the staged file is always
+/// `<canonical>.new` no matter what the running process was launched from.
 pub fn staged_path(exe: &Path) -> PathBuf {
     let mut os = exe.as_os_str().to_os_string();
     os.push(".new");
@@ -158,9 +182,11 @@ pub fn prev_path(exe: &Path) -> PathBuf {
 /// Retries briefly because on Windows the old process may still hold the
 /// canonical executable open for a moment after spawning its successor.
 pub fn promote_pending_update(current_exe: &Path) -> Option<PathBuf> {
-    let name = current_exe.file_name()?.to_str()?;
-    let canonical_name = name.strip_suffix(".new")?;
-    let canonical = current_exe.with_file_name(canonical_name);
+    let canonical = canonical_exe(current_exe);
+    if canonical.as_os_str() == current_exe.as_os_str() {
+        // Launched from the canonical name — nothing staged to promote.
+        return None;
+    }
     let prev = prev_path(&canonical);
     for attempt in 0..20 {
         if attempt > 0 {
@@ -701,6 +727,75 @@ mod tests {
         assert!(!staged.exists());
         // A canonical path (no ".new" suffix) is left alone.
         assert!(promote_pending_update(&canonical).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_exe_strips_stacked_suffixes() {
+        assert_eq!(
+            canonical_exe(Path::new("C:/relay/relay-worker.exe")),
+            PathBuf::from("C:/relay/relay-worker.exe")
+        );
+        assert_eq!(
+            canonical_exe(Path::new("C:/relay/relay-worker.exe.new")),
+            PathBuf::from("C:/relay/relay-worker.exe")
+        );
+        // The Dec 22 2026 field state: a process left running from a
+        // double-suffixed staged file.
+        assert_eq!(
+            canonical_exe(Path::new("C:/relay/relay-worker.exe.new.new")),
+            PathBuf::from("C:/relay/relay-worker.exe")
+        );
+        assert_eq!(
+            canonical_exe(Path::new("C:/relay/relay-worker.exe.new.prev")),
+            PathBuf::from("C:/relay/relay-worker.exe")
+        );
+        assert_eq!(
+            canonical_exe(Path::new("/opt/relay/relay-worker.new")),
+            PathBuf::from("/opt/relay/relay-worker")
+        );
+        // Nothing to strip, no path separator surprises.
+        assert_eq!(
+            canonical_exe(Path::new("/opt/relay/worker")),
+            PathBuf::from("/opt/relay/worker")
+        );
+    }
+
+    #[test]
+    fn staging_targets_the_canonical_path_from_a_suffixed_process() {
+        // A process running from `.new` (failed promotion) must stage the
+        // next update at `<canonical>.new`, NOT `<canonical>.new.new`.
+        let running = Path::new("C:/relay/relay-worker.exe.new");
+        assert_eq!(
+            staged_path(&canonical_exe(running)),
+            PathBuf::from("C:/relay/relay-worker.exe.new")
+        );
+        let running2 = Path::new("C:/relay/relay-worker.exe.new.new");
+        assert_eq!(
+            staged_path(&canonical_exe(running2)),
+            PathBuf::from("C:/relay/relay-worker.exe.new")
+        );
+    }
+
+    #[test]
+    fn promote_recovers_from_stacked_suffixes() {
+        // Field state (DougieProArt, Dec 22 2026): canonical holds a stale
+        // build, the process runs from a `.new.new` file. Promotion must
+        // install the running build at the canonical path and keep the stale
+        // one as the rollback copy.
+        let dir = temp_dir("promote-stacked");
+        let canonical = dir.join("relay-worker.exe");
+        let running = dir.join("relay-worker.exe.new.new");
+        fs::write(&canonical, b"stale-build").unwrap();
+        fs::write(&running, b"current-build").unwrap();
+        // Stale leftovers from earlier failed rounds must not block it.
+        fs::write(dir.join("relay-worker.exe.prev"), b"older-build").unwrap();
+
+        let promoted = promote_pending_update(&running).expect("promotion succeeds");
+        assert_eq!(promoted, canonical);
+        assert_eq!(fs::read(&canonical).unwrap(), b"current-build");
+        assert_eq!(fs::read(prev_path(&canonical)).unwrap(), b"stale-build");
+        assert!(!running.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

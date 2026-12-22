@@ -1488,9 +1488,28 @@ impl RelayCore {
 
     /// Remove the worker and resolve every in-flight lease on it. Dec 22
     /// 2026: chat leases that are still failover-eligible (nothing delivered
-    /// to the client, budget left, not already being failed over) are
-    /// seamlessly reissued on another worker; everything else keeps the
-    /// current 502 worker_disconnected.
+    /// Close a live worker connection by id: removes it from routing and
+    /// terminates its WebSocket (the per-connection loop watches `closing`).
+    /// Returns true when the id was connected. This is the same path the
+    /// failover/reaper machinery uses to drop a wedged worker.
+    pub fn close_worker_by_id(self: &Arc<Self>, worker_id: &str) -> bool {
+        let worker = {
+            let core = self.lock();
+            core.workers.get(worker_id).cloned()
+        };
+        match worker {
+            Some(worker) => {
+                self.close_worker(&worker);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes a worker: every in-flight lease eligible for failover
+    /// (not yet started to the client, budget left, not already being failed
+    /// over) is seamlessly reissued on another worker; everything else keeps
+    /// the current 502 worker_disconnected.
     pub fn close_worker(self: &Arc<Self>, worker: &Arc<WorkerState>) {
         for lease in self.close_worker_sync(worker) {
             // close_worker is sync: the async failover runs detached. The
