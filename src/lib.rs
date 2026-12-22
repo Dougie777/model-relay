@@ -3,6 +3,7 @@ pub mod comms;
 pub mod app;
 pub mod autoupdate;
 pub mod availability;
+pub mod comms;
 pub mod exchange;
 pub mod images;
 pub mod keys;

@@ -35,6 +35,8 @@ struct Server {
     releases: std::path::PathBuf,
     ledger: Arc<relay::ledger::LedgerStore>,
     exchange: Arc<relay::exchange::ExchangeStore>,
+    core: Arc<RelayCore>,
+    comms: Arc<relay::comms::CommsStore>,
 }
 
 /// Log in to the dashboard and return the session cookie value.
@@ -87,13 +89,27 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     let server_exchange = exchange.clone();
     let releases_dir = temp_releases_dir(tag);
     let releases = Arc::new(relay::releases::ReleaseStore::open(&releases_dir).unwrap());
+    // Comms capture is always on in tests (bounded ring, temp file) so the
+    // failover/comms assertions can read it; the drain task mirrors relayd.
+    let comms = Arc::new(relay::comms::CommsStore::new(
+        500, 8192, Some(temp_path(&format!("{tag}-comms")))));
+    let (comms_tx, mut comms_rx) = mpsc::unbounded_channel::<relay::comms::CommsEntry>();
+    let comms_drain = comms.clone();
+    tokio::spawn(async move {
+        while let Some(entry) = comms_rx.recv().await {
+            comms_drain.record(entry);
+        }
+    });
+    let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
+                              comms_tx, 2);
     let state = AppState::new(
-        RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse),
+        core.clone(),
         registry,
         keys,
         usage,
         ledger,
         releases,
+        comms.clone(),
         Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None,
             admin_owners: vec![], public_url: "http://127.0.0.1".to_string() },
         None,
@@ -103,7 +119,8 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
-    Server { port, path, releases: releases_dir, ledger: server_ledger, exchange: server_exchange }
+    Server { port, path, releases: releases_dir, ledger: server_ledger,
+             exchange: server_exchange, core, comms }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -658,7 +675,8 @@ async fn suspension_backoff_ladder_and_reset() {
         Arc::new(relay::ledger::LedgerStore::open(temp_path("backoff-ledger")).unwrap()),
         Arc::new(relay::exchange::ExchangeStore::open(temp_path("backoff-exchange")).unwrap()),
         Arc::new(relay::availability::AvailabilityStore::open(temp_path("backoff-avail")).unwrap()),
-        Arc::new(relay::abuse::AbuseMonitor::open(temp_path("backoff-abuse")).unwrap()));
+        Arc::new(relay::abuse::AbuseMonitor::open(temp_path("backoff-abuse")).unwrap()),
+        mpsc::unbounded_channel().0, 2);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 
@@ -1603,9 +1621,11 @@ async fn admin_owner_sees_network_but_user_does_not() {
     let availability = Arc::new(relay::availability::AvailabilityStore::open(temp_path("admin-availability")).unwrap());
     let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path("admin-abuse")).unwrap());
     let state = AppState::new(
-        RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse),
+        RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
+                       mpsc::unbounded_channel().0, 2),
         registry, keys, usage, ledger,
         Arc::new(relay::releases::ReleaseStore::open(temp_releases_dir("admin")).unwrap()),
+        Arc::new(relay::comms::CommsStore::new(500, 8192, None)),
         Config {
             dashboard_password: "dashboard-password-123".to_string(),
             api_token: None,
@@ -1907,4 +1927,455 @@ async fn earned_credit_holder_bumps_general_job_end_to_end() {
 
     alice_worker.abort();
     let _ = std::fs::remove_file(&server.path);
+}
+
+// --- Failover / headers-hold / comms capture (Dec 22 2026) ---------------
+
+/// Fake worker whose REAL chat jobs always fail with WorkerFrame::Error
+/// {reason: "stall"} — either immediately, or after sending a 200 Headers
+/// frame but no chunk (`stall_after_headers`, the streaming prefill-death
+/// case). Synthetic traffic is answered normally so registration-time
+/// benchmarks and vision probes settle: probes get the text-only 400 (like
+/// fake_worker), benchmarks get a plain completion. Cancel frames are
+/// acknowledged with Cancelled so failover's slot release resolves.
+#[allow(clippy::too_many_arguments)]
+async fn stalling_worker(url: String, bearer: String, owner: String, name: String,
+                         model: String, stall_after_headers: bool,
+                         ready: mpsc::Sender<()>) {
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
+    let Ok((mut ws, _response)) = connect_async(request).await else { return };
+
+    let register = WorkerFrame::Register {
+        protocol: PROTOCOL, owner, name, slots: 2, models: vec![model],
+        contexts: HashMap::new(), vision: HashMap::new(),
+        version: Some("0.8.3-test".to_string()),
+    };
+    if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
+        return;
+    }
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ServerFrame::Registered { .. }) = serde_json::from_str::<ServerFrame>(&text) {
+                    break;
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            _ => {}
+        }
+    }
+    let _ = ready.send(()).await;
+
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else { continue };
+                match frame {
+                    ServerFrame::Job { id, body } => {
+                        // Vision probe: image part + max_tokens 8 => text-only
+                        // 400, same as the plain fake worker.
+                        let max_tokens = body.get("max_tokens").and_then(Value::as_u64);
+                        let is_probe = max_tokens == Some(8)
+                            && body.get("messages").and_then(Value::as_array)
+                                .is_some_and(|msgs| msgs.iter().any(|m| match m.get("content") {
+                                    Some(Value::Array(parts)) => parts.iter().any(|p| {
+                                        p.get("type").and_then(Value::as_str) == Some("image_url")
+                                    }),
+                                    _ => false,
+                                }));
+                        if is_probe {
+                            let payload = serde_json::json!({
+                                "error": { "message": "model does not support image inputs",
+                                           "type": "invalid_request_error" }
+                            });
+                            let frames = [
+                                WorkerFrame::Headers { id: id.clone(), status: 400,
+                                    content_type: "application/json".to_string() },
+                                WorkerFrame::Chunk { id: id.clone(),
+                                    data: STANDARD.encode(payload.to_string().as_bytes()) },
+                                WorkerFrame::End { id },
+                            ];
+                            for frame in frames {
+                                if ws.send(Message::text(serde_json::to_string(&frame).unwrap()))
+                                    .await.is_err() { return; }
+                            }
+                            continue;
+                        }
+                        // Benchmark probe (max_tokens: BENCHMARK_TOKENS): answer
+                        // normally so registration-time traffic settles.
+                        if max_tokens == Some(BENCHMARK_TOKENS as u64) {
+                            for frame in completion_frames(&id, "ok") {
+                                if ws.send(Message::text(serde_json::to_string(&frame).unwrap()))
+                                    .await.is_err() { return; }
+                            }
+                            continue;
+                        }
+                        // Real chat job: die before any content byte. With
+                        // headers-hold, even the Headers-sent variant leaves
+                        // response_started false, so the relay can fail over.
+                        if stall_after_headers {
+                            let headers = WorkerFrame::Headers { id: id.clone(), status: 200,
+                                content_type: "text/event-stream".to_string() };
+                            if ws.send(Message::text(
+                                serde_json::to_string(&headers).unwrap())).await.is_err() {
+                                return;
+                            }
+                        }
+                        let error = WorkerFrame::Error { id, reason: Some("stall".to_string()) };
+                        if ws.send(Message::text(serde_json::to_string(&error).unwrap()))
+                            .await.is_err() { return; }
+                    }
+                    ServerFrame::Cancel { id } => {
+                        let cancelled = WorkerFrame::Cancelled { id };
+                        if ws.send(Message::text(serde_json::to_string(&cancelled).unwrap()))
+                            .await.is_err() { return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(Ok(Message::Ping(payload))) => {
+                if ws.send(Message::Pong(payload)).await.is_err() { return; }
+            }
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+/// (a) A stalled first worker + healthy second worker: the caller gets the
+/// full response (seamless failover), one failover consumed, both attempts
+/// in the comms log, a hang failure on the stalled worker only, and NO
+/// critical failure (the query recovered).
+#[tokio::test]
+async fn failover_seamless_when_first_worker_stalls() {
+    let server = start_server("failover-stall", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    // "w1-stall" sorts before "w2-well" and both start with empty routing
+    // records, so the first request deterministically lands on the stalled
+    // worker; the healthy worker takes the reissue.
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        false, s_tx));
+    let w2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-well".to_string(),
+        vec!["failover-model".to_string()], HashMap::new(),
+        "healthy reply from w2".to_string(), h_tx));
+    s_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+
+    let (status, body) = chat_status(server.port, &key, "failover-model").await;
+    assert_eq!(status, 200, "seamless failover: the caller sees a full response");
+    assert_eq!(body["choices"][0]["message"]["content"], "healthy reply from w2");
+
+    // Comms log: BOTH attempts, ordinals 1 and 2 — i.e. session.attempts
+    // reached exactly 1 — the first dying "stall", the second "ok".
+    let mut attempts: Vec<(u32, String)> = Vec::new();
+    for _ in 0..100 {
+        attempts = server.comms.snapshot(None).into_iter()
+            .map(|entry| (entry.attempt, entry.outcome)).collect();
+        if attempts.len() >= 2 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    attempts.sort_by_key(|(ordinal, _)| *ordinal);
+    assert_eq!(attempts.len(), 2, "one comms entry per lease attempt: {attempts:?}");
+    assert_eq!(attempts[0], (1, "stall".to_string()), "first attempt stalled: {attempts:?}");
+    assert_eq!(attempts[1], (2, "ok".to_string()), "second attempt succeeded: {attempts:?}");
+
+    // Hang failures: cumulative counter on the stalled worker only.
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    let hang = |name: &str| workers.iter().find(|w| w["name"] == name)
+        .map(|w| w["hang_failures"].as_u64().unwrap_or(0)).unwrap_or(u64::MAX);
+    assert_eq!(hang("w1-stall"), 1, "stalled worker carries one hang failure");
+    assert_eq!(hang("w2-well"), 0, "healthy worker carries none");
+
+    // The query recovered on attempt 2: no critical failure.
+    let criticals = server.core.critical_payload();
+    assert!(criticals.as_array().is_some_and(|list| list.is_empty()),
+        "recovered query must not be critical: {criticals}");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// (b) Both workers error the SAME query: the caller gets the error (502,
+/// the last attempt's backend_error), every attempt is logged, and the
+/// query becomes a critical failure listing BOTH workers.
+#[tokio::test]
+async fn both_workers_erroring_same_query_fails_and_becomes_critical() {
+    let server = start_server("failover-critical", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (t1, mut r1) = mpsc::channel::<()>(1);
+    let (t2, mut r2) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        false, t1));
+    let w2 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-stall".to_string(), "failover-model".to_string(),
+        false, t2));
+    r1.recv().await.unwrap();
+    r2.recv().await.unwrap();
+
+    // Default budget of 2 failovers on 2 workers => 3 attempts, then the
+    // final error stands (502 backend_error).
+    let (status, body) = chat_status(server.port, &key, "failover-model").await;
+    assert_eq!(status, 502, "the caller eventually gets the error, got {status}");
+    assert_eq!(body["error"]["code"], "backend_error");
+
+    // Every failed attempt is in the comms log, on both workers.
+    let mut entries = Vec::new();
+    for _ in 0..100 {
+        entries = server.comms.snapshot(None);
+        if entries.len() >= 3 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(entries.len() >= 3, "all attempts logged: {entries:?}");
+    let names: std::collections::HashSet<String> =
+        entries.iter().map(|entry| entry.worker.clone()).collect();
+    assert!(names.contains("w1-stall") && names.contains("w2-stall"),
+        "both workers appear in the attempt log: {entries:?}");
+
+    // The query signature became critical, with both workers in its
+    // attempt list.
+    let criticals = server.core.critical_payload().as_array().cloned().unwrap_or_default();
+    assert_eq!(criticals.len(), 1, "exactly one critical query: {criticals:?}");
+    let attempts = criticals[0]["attempts"].as_array().cloned().unwrap_or_default();
+    assert!(attempts.len() >= 2, "the query failed on 2+ attempts: {attempts:?}");
+    let attempt_workers: std::collections::HashSet<String> = attempts.iter()
+        .map(|a| a["worker"].as_str().unwrap_or("").to_string()).collect();
+    assert!(attempt_workers.contains("w1-stall") && attempt_workers.contains("w2-stall"),
+        "both workers listed in the critical failure: {attempts:?}");
+
+    // Both workers carry hang failures from this query.
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    let hang = |name: &str| workers.iter().find(|w| w["name"] == name)
+        .map(|w| w["hang_failures"].as_u64().unwrap_or(0)).unwrap_or(u64::MAX);
+    assert_eq!(hang("w1-stall"), 2, "w1 stalled on attempts 1 and 3");
+    assert_eq!(hang("w2-stall"), 1, "w2 stalled on attempt 2");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// (c) Streaming job whose first worker sends Headers and then dies before
+/// any chunk: headers-hold kept the response un-started, so the failover
+/// still fires and the client gets a 200 with the full body from the second
+/// worker.
+#[tokio::test]
+async fn streaming_stall_before_first_chunk_fails_over() {
+    let server = start_server("failover-stream", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        true, s_tx));
+    let w2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-well".to_string(),
+        vec!["failover-model".to_string()], HashMap::new(),
+        "streamed-ok".to_string(), h_tx));
+    s_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "model": "failover-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": true,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "client still gets 200 + full body");
+    let text = response.text().await.unwrap();
+    assert!(text.contains("streamed-ok"), "the body came from the second worker: {text}");
+    // Content-type from the replacement worker's headers.
+    // (The stalled worker's text/event-stream headers were never delivered:
+    // headers-hold discarded them with the dead lease.)
+
+    // Both attempts logged; the first stalled even though it had sent 200
+    // headers — stashed headers never counted as response-started.
+    let mut attempts: Vec<(u32, String)> = Vec::new();
+    for _ in 0..100 {
+        attempts = server.comms.snapshot(None).into_iter()
+            .map(|entry| (entry.attempt, entry.outcome)).collect();
+        if attempts.len() >= 2 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    attempts.sort_by_key(|(ordinal, _)| *ordinal);
+    assert_eq!(attempts.len(), 2, "both attempts logged: {attempts:?}");
+    assert_eq!(attempts[0], (1, "stall".to_string()));
+    assert_eq!(attempts[1], (2, "ok".to_string()));
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// (d) A pinned job (X-Relay-Worker) on a failing worker does NOT fail
+/// over: the error is delivered in place, exactly one attempt is logged.
+#[tokio::test]
+async fn pinned_job_on_failing_worker_errors_in_place() {
+    let server = start_server("failover-pinned", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        false, s_tx));
+    s_rx.recv().await.unwrap();
+
+    // Resolve the worker id through the status API, then pin to it.
+    let cookie = dashboard_cookie(server.port).await;
+    let status: serde_json::Value = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let worker_id = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "w1-stall").expect("stalling worker listed")["id"]
+        .as_str().unwrap().to_string();
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .header("X-Relay-Worker", &worker_id)
+        .json(&serde_json::json!({
+            "model": "failover-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 502, "pinned job fails in place, no failover");
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "backend_error");
+
+    // Exactly one attempt, one hang failure — no reissue was attempted.
+    let mut entries = Vec::new();
+    for _ in 0..50 {
+        entries = server.comms.snapshot(None);
+        if entries.len() >= 1 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(entries.len(), 1, "one attempt only: {entries:?}");
+    assert_eq!(entries[0].attempt, 1);
+    assert_eq!(entries[0].outcome, "stall");
+    assert_eq!(entries[0].worker, "w1-stall");
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    let hang = workers.iter().find(|w| w["name"] == "w1-stall")
+        .map(|w| w["hang_failures"].as_u64().unwrap_or(0)).unwrap_or(u64::MAX);
+    assert_eq!(hang, 1, "the pinned failing attempt still counts as a hang");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Unit: Headers-hold — a Headers frame alone never starts the response;
+/// the first valid Chunk releases the stashed Headers immediately before
+/// it, in order; the terminal comms entry is emitted exactly once.
+#[tokio::test]
+async fn headers_hold_stashes_headers_until_first_chunk() {
+    use relay::scheduling::{Downstream, JobKind, Session, WorkerState};
+    let (comms_tx, mut comms_rx) = mpsc::unbounded_channel::<relay::comms::CommsEntry>();
+    let core = RelayCore::new(
+        Arc::new(relay::usage::UsageStore::open(temp_path("hh-usage")).unwrap()),
+        Arc::new(relay::ledger::LedgerStore::open(temp_path("hh-ledger")).unwrap()),
+        Arc::new(relay::exchange::ExchangeStore::open(temp_path("hh-exchange")).unwrap()),
+        Arc::new(relay::availability::AvailabilityStore::open(temp_path("hh-avail")).unwrap()),
+        Arc::new(relay::abuse::AbuseMonitor::open(temp_path("hh-abuse")).unwrap()),
+        comms_tx, 2);
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<ServerFrame>();
+    let worker = core.attach(WorkerState::new(
+        "w1".to_string(), "alice".to_string(), 1,
+        vec!["m".to_string()], HashMap::new(), HashMap::new(), cmd_tx)).unwrap();
+    let (session, mut rx) = Session::new(
+        Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+        "m".to_string(),
+        serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+        JobKind::Chat);
+    let lease = core.reserve(session.clone(), false, std::time::Duration::from_millis(200), None)
+        .await.expect("lease granted");
+
+    // Headers alone: stashed, response NOT started, nothing downstream.
+    core.route(&worker.id, WorkerFrame::Headers { id: lease.id.clone(), status: 200,
+        content_type: "application/json".to_string() }).await;
+    assert!(!session.response_started.load(std::sync::atomic::Ordering::Relaxed),
+        "a Headers frame alone must not start the response");
+    assert!(rx.try_recv().is_err(), "nothing is forwarded while headers are held");
+    assert!(lease.has_headers.load(std::sync::atomic::Ordering::Relaxed),
+        "has_headers still marks a deliverable terminal End");
+
+    // First chunk: the stashed headers precede it, in order.
+    core.route(&worker.id, WorkerFrame::Chunk { id: lease.id.clone(),
+        data: STANDARD.encode(b"hello") }).await;
+    match rx.recv().await {
+        Some(Downstream::Headers { status, content_type }) => {
+            assert_eq!(status, 200);
+            assert_eq!(content_type, "application/json");
+        }
+        other => panic!("stashed headers must precede the first chunk, got {other:?}"),
+    }
+    match rx.recv().await {
+        Some(Downstream::Chunk(bytes)) => assert_eq!(bytes, b"hello".to_vec()),
+        other => panic!("the chunk must follow the headers, got {other:?}"),
+    }
+    assert!(session.response_started.load(std::sync::atomic::Ordering::Relaxed),
+        "the first content byte starts the response");
+
+    // End completes the lease; exactly one comms entry: attempt 1, "ok".
+    core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+    assert!(matches!(rx.recv().await, Some(Downstream::End)));
+    let entry = tokio::time::timeout(std::time::Duration::from_secs(2), comms_rx.recv()).await
+        .expect("comms entry emitted").expect("entry");
+    assert_eq!(entry.outcome, "ok");
+    assert_eq!(entry.attempt, 1);
+    assert_eq!(entry.worker, "w1");
+    assert_eq!(entry.worker_id, worker.id);
+    assert_eq!(entry.caller.as_deref(), Some("alice"));
+    assert!(entry.request.contains("hi"), "request excerpt carries the query");
+    assert!(entry.reply.contains("hello"), "reply excerpt carries the response");
+    assert!(comms_rx.try_recv().is_err(), "exactly one entry per lease attempt");
+
+    for tag in ["hh-usage", "hh-ledger", "hh-exchange", "hh-avail", "hh-abuse"] {
+        let _ = std::fs::remove_file(temp_path(tag));
+    }
+}
+
+/// Unit: the session signature is stable for identical queries and
+/// discriminates on cache key, model, and content.
+#[test]
+fn session_sig_is_stable_and_discriminates() {
+    use relay::scheduling::{JobKind, Session};
+    let body = serde_json::json!({"model": "m",
+        "messages": [{"role": "user", "content": "same query"}]});
+    let make = |cache_key: Option<String>, body: serde_json::Value| {
+        let (session, _rx) = Session::new(
+            None, None, 0, "fast".to_string(), cache_key, false,
+            "m".to_string(), body, JobKind::Chat);
+        session
+    };
+    let a = make(Some("key1".into()), body.clone());
+    let b = make(Some("key1".into()), body.clone());
+    assert_eq!(a.sig, b.sig, "identical queries share a signature");
+    assert_eq!(a.request_text, b.request_text);
+    // A failover reissue carries the SAME session — same sig by construction.
+    assert_ne!(make(Some("key2".into()), body.clone()).sig, a.sig,
+        "cache key participates");
+    let other = serde_json::json!({"model": "m",
+        "messages": [{"role": "user", "content": "different query"}]});
+    assert_ne!(make(Some("key1".into()), other).sig, a.sig, "content participates");
 }

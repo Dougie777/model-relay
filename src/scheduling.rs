@@ -11,6 +11,7 @@ use crate::protocol::{
     BENCHMARK_TOKENS, CHUNK_SIZE, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
     WorkerFrame,
 };
+use crate::comms;
 use crate::routing::{matching_prefix, same_scope, WorkerRecord};
 use crate::ledger::{effective_speed, LedgerStore, MIN_CREDIT_TPS, SPEED_CAP_MULT};
 use crate::usage::UsageStore;
@@ -147,14 +148,16 @@ enum AvailTick {
     Rebase,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TerminalKind {
     End,
     /// `budget: true` = the worker reported this failure as a time-budget
     /// expiry on an otherwise-healthy job (reason "timeout": a long query,
     /// typically a large fresh prefill). Not a broken-backend failure, so
-    /// it must not count toward suspension.
-    Error { budget: bool },
+    /// it must not count toward suspension. `reason` is the worker's raw
+    /// reason string (None for old workers): it feeds the comms outcome
+    /// and the hang-failure tracker verbatim.
+    Error { budget: bool, reason: Option<String> },
     Cancelled,
 }
 
@@ -233,6 +236,23 @@ pub struct Session {
     /// request is preempted as a victim, so its job — including a reissued
     /// lease carrying the same session — can never be preempted again.
     pub preempted: AtomicBool,
+    /// Failover attempts already consumed by this session (Dec 22 2026).
+    /// Headers-hold keeps the entire prefill window — up to the first
+    /// content byte — failover-eligible, so a backend that dies before
+    /// producing tokens costs the caller nothing but latency; this counter
+    /// bounds how many reissues a single request may burn
+    /// (RELAY_FAILOVER_ATTEMPTS, default 2).
+    pub attempts: AtomicU32,
+    /// Stable signature of this query (comms::query_signature over cache
+    /// key + model + body), computed once here. Identical retries and
+    /// failover reissues of the same query share it, powering cross-worker
+    /// hang-failure correlation (comms::FailureTracker).
+    pub sig: String,
+    /// Precomputed request excerpt (comms::extract_request_text, 8 KiB
+    /// cap). The comms log entry (drop_lease) and the failure tracker's
+    /// excerpt read this instead of walking the body under the core lock
+    /// at drop time — the walk happens once, here, before any lock.
+    pub request_text: String,
 }
 
 impl Session {
@@ -267,6 +287,11 @@ impl Session {
         kind: JobKind,
     ) -> (Arc<Self>, mpsc::Receiver<Downstream>) {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        // Signature + request excerpt are computed once, before the session
+        // is shared: every later lease attempt reads the same values without
+        // re-walking the body under the core lock (see drop_lease).
+        let sig = comms::query_signature(cache_key.as_deref(), &model, &body);
+        let request_text = comms::extract_request_text(&body, 8192);
         let session = Arc::new(Self {
             caller,
             key_id,
@@ -282,6 +307,9 @@ impl Session {
             response_started: AtomicBool::new(false),
             pinned,
             preempted: AtomicBool::new(false),
+            attempts: AtomicU32::new(0),
+            sig,
+            request_text,
         });
         (session, rx)
     }
@@ -317,6 +345,28 @@ pub struct Lease {
     /// relay-side lifecycle reconciliation when the lease completes cleanly
     /// (see RelayCore::record_lifecycle). None until the Stats frame arrives.
     backend_secs: Mutex<Option<f64>>,
+    /// Headers-hold (Dec 22 2026): the worker's Headers frame is stashed
+    /// here instead of being forwarded immediately. It is delivered right
+    /// before the first valid Chunk (or before the terminal item when the
+    /// lease ends with an empty body), so `session.response_started` — the
+    /// failover/preemptability line — only flips at the first content byte.
+    /// The whole prefill window stays failover-eligible.
+    stashed_headers: Mutex<Option<(u16, String)>>,
+    /// Comms capture: how this lease attempt ended ("ok", "timeout",
+    /// "stall", "worker_disconnected", "backend_error", "preempted",
+    /// "reaped", "bad_chunk", "abandoned"). First terminal path to write
+    /// wins; read once in drop_lease when the comms entry is emitted.
+    outcome: Mutex<Option<String>>,
+    /// 1-based attempt ordinal of this session this lease is (set in
+    /// lease_locked from session.attempts before any failover increment).
+    pub attempt: u32,
+    /// Worker display name captured at lease time. The worker may already
+    /// be gone when the lease drops (close_worker removes it first), so the
+    /// comms entry cannot look the name up then.
+    pub worker_name: String,
+    /// One-shot guard: exactly one failover per lease, even when two
+    /// terminal paths (reaper + worker frame) race on the same lease.
+    failovering: AtomicBool,
 }
 
 impl Lease {
@@ -336,6 +386,11 @@ impl Lease {
             allocation: Allocation::default(),
             reservation: Mutex::new(None),
             backend_secs: Mutex::new(None),
+            stashed_headers: Mutex::new(None),
+            outcome: Mutex::new(None),
+            attempt: 1,
+            worker_name: String::new(),
+            failovering: AtomicBool::new(false),
         }
     }
 }
@@ -418,6 +473,12 @@ pub struct WorkerState {
     /// Generation counter: bumps on reconnect so a frame from a stale
     /// generation cannot clear the current bad state.
     pub generation: AtomicU64,
+    /// Cumulative hang failures (Dec 22 2026): every chat attempt that died
+    /// on this worker before delivering a completed response — worker Error
+    /// frames, reaps, disconnects mid-flight, bad chunks. Distinct from the
+    /// consecutive `failures` strikes: this counter NEVER resets on success
+    /// (it is a lifetime total for the dashboard), while strikes do.
+    pub hang_failures: AtomicU32,
     /// Bounded prefix-match record: the last successful request's messages
     /// plus its assistant reply (see crate::routing). One record per backend.
     record: Mutex<Option<WorkerRecord>>,
@@ -458,6 +519,7 @@ impl WorkerState {
             suspended_until: AtomicU64::new(0),
             suspensions: AtomicU32::new(0),
             generation: AtomicU64::new(0),
+            hang_failures: AtomicU32::new(0),
             record: Mutex::new(None),
             speed: Mutex::new(Speed::default()),
             cache_stats: Mutex::new(CacheStats::default()),
@@ -872,6 +934,11 @@ struct Core {
     /// transitions (connect/pause/suspend/disconnect) can be applied exactly
     /// once, including workers that vanish between ticks.
     avail_counting: HashMap<String, (String, String, bool)>,
+    /// Query-signature failure tracker (comms capture, Dec 22 2026): the
+    /// same logical query failing on multiple workers/attempts becomes a
+    /// critical failure for admin payloads (critical_payload). Cheap map
+    /// work — safe under the core lock.
+    failures: Mutex<comms::FailureTracker>,
 }
 
 fn epoch() -> f64 {
@@ -912,13 +979,26 @@ pub struct RelayCore {
     /// Earned-credit bump cooldown per worker in milliseconds (initialised
     /// from PREEMPT_COOLDOWN_SECS). Guards §5.2 #4.
     preempt_cooldown_ms: AtomicU64,
+    /// Sender for comms capture entries (Dec 22 2026): exactly one
+    /// comms::CommsEntry per chat lease attempt, emitted in drop_lease.
+    /// The consumer (relayd's drain task) holds the receiver; send errors
+    /// are ignored — when nobody listens, capture is off.
+    comms_tx: mpsc::UnboundedSender<comms::CommsEntry>,
+    /// How many failovers one chat request may burn (RELAY_FAILOVER_ATTEMPTS,
+    /// default 2) before the original error is delivered to the caller.
+    failover_attempts: u32,
     changed: Notify,
 }
 
 impl RelayCore {
+    /// `comms_tx` feeds the comms capture log (chat lease attempts); a
+    /// dropped receiver disables capture silently. `failover_attempts` is
+    /// the per-request failover budget (RELAY_FAILOVER_ATTEMPTS, default 2).
     pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>,
                exchange: Arc<ExchangeStore>, availability: Arc<AvailabilityStore>,
-               abuse: Arc<AbuseMonitor>) -> Arc<Self> {
+               abuse: Arc<AbuseMonitor>,
+               comms_tx: mpsc::UnboundedSender<comms::CommsEntry>,
+               failover_attempts: u32) -> Arc<Self> {
         let core = Arc::new(Self {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
@@ -929,6 +1009,8 @@ impl RelayCore {
             availability,
             abuse,
             preempt_cooldown_ms: AtomicU64::new(preempt_cooldown_ms()),
+            comms_tx,
+            failover_attempts,
             changed: Notify::new(),
         });
         tokio::spawn(core.clone().reap_task());
@@ -997,7 +1079,9 @@ impl RelayCore {
 
     /// Drop leases whose worker has not reported anything for LEASE_REAP,
     /// freeing the slot and failing the still-waiting client, so a wedged
-    /// job cannot pin a worker's slot forever.
+    /// job cannot pin a worker's slot forever. Dec 22 2026: a reaped CHAT
+    /// lease that is still failover-eligible (nothing delivered, budget
+    /// left) is seamlessly reissued on another worker instead.
     async fn reap_task(self: Arc<Self>) {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
@@ -1010,9 +1094,25 @@ impl RelayCore {
                     .collect()
             };
             for lease in doomed {
-                self.abandon(&lease);
-                let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
-                    504, "timeout", "The worker did not respond in time.")));
+                if self.failover_eligible(&lease) {
+                    // Nothing has reached this client in 315s; the reaper
+                    // still strikes the worker (a wedged machine must not
+                    // keep serving) but the caller gets a fresh attempt.
+                    let worker = {
+                        let core = self.lock();
+                        core.workers.get(&lease.worker).cloned()
+                    };
+                    if let Some(worker) = &worker {
+                        self.note_hang_failure(&lease, worker, "timeout");
+                        self.note_failure(worker, "relay_reaped");
+                    }
+                    self.set_outcome(&lease, "reaped");
+                    self.failover(&lease, "timeout", "The worker did not respond in time.").await;
+                } else {
+                    self.abandon(&lease);
+                    let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
+                        504, "timeout", "The worker did not respond in time.")));
+                }
             }
         }
     }
@@ -1252,6 +1352,9 @@ impl RelayCore {
                 worker.paused.store(existing.paused.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.last_client.store(existing.last_client.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.generation.store(existing.generation.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+                // Cumulative hang failures are a lifetime total: a flapping
+                // reconnect must not launder them either.
+                worker.hang_failures.store(existing.hang_failures.load(Ordering::Relaxed), Ordering::Relaxed);
                 tracing::warn!(
                     "reconnecting worker {} (owner {}) inherits {} failure strikes / suspension until {} (pause + last-request state kept)",
                     worker.name, worker.owner,
@@ -1287,8 +1390,13 @@ impl RelayCore {
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
         worker.last_request.store(epoch() as u64, Ordering::Relaxed);
         // Set allocation/reservation BEFORE wrapping in Arc (immutable there).
-        let mut lease = Lease::new(session, worker.id.clone());
+        let mut lease = Lease::new(session.clone(), worker.id.clone());
         lease.allocation = allocation;
+        // Comms capture: this lease's attempt ordinal (1 = first attempt)
+        // and the worker's display name, both read in drop_lease when the
+        // entry is emitted (the worker may be gone by then).
+        lease.attempt = session.attempts.load(Ordering::Relaxed).saturating_add(1);
+        lease.worker_name = worker.name.clone();
         if reservation.is_some() {
             *lease.reservation.get_mut().unwrap_or_else(|e| e.into_inner()) = reservation;
         }
@@ -1341,27 +1449,109 @@ impl RelayCore {
                     self.exchange.release(&rid);
                 }
             }
+            // Comms capture (Dec 22 2026): exactly one entry per CHAT lease
+            // attempt, emitted where the lease actually dies. The request
+            // excerpt was precomputed in Session::new (bounded walk, done
+            // before any lock); only the reply excerpt is assembled here —
+            // capped at 8 KiB of already-accumulated bytes, a lossy-UTF-8
+            // walk under the core lock that stays bounded by construction.
+            if lease.session.kind == JobKind::Chat {
+                let client = lease.session.cache_key.as_deref()
+                    .map(|key| self.client_number_locked(key, core));
+                let reply = if lease.accumulated_too_big.load(Ordering::Relaxed) {
+                    "…[reply too large]".to_string()
+                } else {
+                    let bytes = lease.accumulated.lock().unwrap_or_else(|e| e.into_inner());
+                    let capped: Vec<u8> = bytes.iter().copied().take(8192).collect();
+                    String::from_utf8_lossy(&capped).into_owned()
+                };
+                let outcome = lease.outcome.lock().unwrap_or_else(|e| e.into_inner())
+                    .clone().unwrap_or_else(|| "abandoned".to_string());
+                let _ = self.comms_tx.send(comms::CommsEntry {
+                    ts: epoch(),
+                    lease: lease.id.clone(),
+                    worker: lease.worker_name.clone(),
+                    worker_id: lease.worker.clone(),
+                    client,
+                    caller: lease.session.caller.clone(),
+                    model: lease.session.model.clone(),
+                    attempt: lease.attempt,
+                    request: lease.session.request_text.clone(),
+                    outcome,
+                    reply,
+                    ms: lease.started.elapsed().as_millis() as u64,
+                });
+            }
             self.changed.notify_waiters();
         }
     }
 
-    pub fn close_worker(&self, worker: &Arc<WorkerState>) {
-        worker.closing.store(true, Ordering::Relaxed);
-        let mut core = self.lock();
-        core.workers.remove(&worker.id);
-        core.probing_models.remove(&worker.id);
-        core.probing.retain(|_, (wid, _)| wid != &worker.id);
-        let doomed: Vec<Arc<Lease>> = core.jobs.values()
-            .filter(|lease| lease.worker == worker.id)
-            .cloned()
-            .collect();
-        for lease in doomed {
-            self.drop_lease(&lease, &mut core);
-            lease.abandoned.store(true, Ordering::Relaxed);
-            let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
-                502, "worker_disconnected", "The worker disconnected.")));
+    /// Remove the worker and resolve every in-flight lease on it. Dec 22
+    /// 2026: chat leases that are still failover-eligible (nothing delivered
+    /// to the client, budget left, not already being failed over) are
+    /// seamlessly reissued on another worker; everything else keeps the
+    /// current 502 worker_disconnected.
+    pub fn close_worker(self: &Arc<Self>, worker: &Arc<WorkerState>) {
+        for lease in self.close_worker_sync(worker) {
+            // close_worker is sync: the async failover runs detached. The
+            // lease is already dropped, so its wait_release returns
+            // immediately and the reissue proceeds on a fresh worker.
+            let core = self.clone();
+            tokio::spawn(async move {
+                core.failover(&lease, "worker_disconnected", "The worker disconnected.").await;
+            });
         }
         self.changed.notify_waiters();
+    }
+
+    /// The synchronous part of [`RelayCore::close_worker`]: removes the
+    /// worker, does hang bookkeeping, drops every lease on it, and fails
+    /// every session that is NOT being failed over. Returns the
+    /// failover-eligible leases (already dropped, outcome set) whose
+    /// sessions should be reissued by the caller — either detached
+    /// (close_worker) or awaited (failover/cancel_for_preempt timeout
+    /// paths, which only hold `&self`).
+    fn close_worker_sync(&self, worker: &Arc<WorkerState>) -> Vec<Arc<Lease>> {
+        worker.closing.store(true, Ordering::Relaxed);
+        let doomed: Vec<Arc<Lease>> = {
+            let mut core = self.lock();
+            core.workers.remove(&worker.id);
+            core.probing_models.remove(&worker.id);
+            core.probing.retain(|_, (wid, _)| wid != &worker.id);
+            core.jobs.values()
+                .filter(|lease| lease.worker == worker.id)
+                .cloned()
+                .collect()
+        };
+        let mut reissue: Vec<Arc<Lease>> = Vec::new();
+        for lease in doomed {
+            let already_failing_over = lease.failovering.load(Ordering::Relaxed);
+            if !already_failing_over && lease.session.kind == JobKind::Chat {
+                // Hang-failure bookkeeping for the dead attempt. The worker
+                // is already off the registry, so its Arc comes from the
+                // parameter — do NOT hold the core lock here.
+                self.note_hang_failure(&lease, worker, "worker_disconnected");
+            }
+            let eligible = !already_failing_over && self.failover_eligible(&lease);
+            {
+                let mut core = self.lock();
+                if eligible {
+                    self.set_outcome(&lease, "worker_disconnected");
+                }
+                self.drop_lease(&lease, &mut core);
+            }
+            if eligible {
+                reissue.push(lease);
+            } else if !already_failing_over {
+                lease.abandoned.store(true, Ordering::Relaxed);
+                let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
+                    502, "worker_disconnected", "The worker disconnected.")));
+            }
+            // already_failing_over && !eligible: an in-flight failover owns
+            // this session — it continues its own reissue after the worker
+            // teardown; nothing else may fail it here.
+        }
+        reissue
     }
 
     pub fn record_stats(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64,
@@ -1885,6 +2075,158 @@ impl RelayCore {
         let _ = session.tx.try_send(Downstream::Failed(error));
     }
 
+    /// Set the comms outcome for a lease attempt. First writer wins: the
+    /// earliest terminal path (failover trigger, preemption, route_terminal)
+    /// decides how the attempt is logged.
+    fn set_outcome(&self, lease: &Arc<Lease>, outcome: &str) {
+        let mut guard = lease.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(outcome.to_string());
+        }
+    }
+
+    /// True when this lease's session may be seamlessly reissued on another
+    /// worker: a chat request, not pinned to a specific machine, with no
+    /// content byte delivered yet (headers-hold: stashed headers do NOT
+    /// count as started), an untriggered failover on this lease, and
+    /// failover budget left. Probe/benchmark traffic and already-preempted
+    /// or mid-stream jobs are never eligible.
+    fn failover_eligible(&self, lease: &Arc<Lease>) -> bool {
+        lease.session.kind == JobKind::Chat
+            && lease.session.pinned.is_none()
+            && !lease.session.response_started.load(Ordering::Relaxed)
+            && !lease.abandoned.load(Ordering::Relaxed)
+            && !lease.failovering.load(Ordering::Relaxed)
+            && lease.session.attempts.load(Ordering::Relaxed) < self.failover_attempts
+    }
+
+    /// Hang-failure bookkeeping for one failed CHAT attempt (worker Error
+    /// frame, reap, disconnect, bad chunk — whether or not a failover
+    /// follows): bumps the worker's cumulative hang counter (never reset by
+    /// a success — distinct from the consecutive `failures` strikes) and
+    /// records the attempt on the query-signature failure tracker, so the
+    /// same query failing on multiple workers surfaces as a critical
+    /// failure. Cheap map work under a short core lock — never call this
+    /// while holding the core lock.
+    fn note_hang_failure(&self, lease: &Arc<Lease>, worker: &Arc<WorkerState>, reason: &str) {
+        if lease.session.kind != JobKind::Chat {
+            return;
+        }
+        worker.hang_failures.fetch_add(1, Ordering::Relaxed);
+        let session = &lease.session;
+        let excerpt: String = session.request_text.chars().take(120).collect();
+        let ms = lease.started.elapsed().as_millis() as u64;
+        let core = self.lock();
+        let client = session.cache_key.as_deref()
+            .and_then(|key| core.clients.get(key).copied());
+        core.failures.lock().unwrap_or_else(|e| e.into_inner())
+            .note_failure(&session.sig, client, &session.model, &excerpt,
+                          &worker.name, reason, ms);
+    }
+
+    /// Seamless failover for a chat request whose worker died before any
+    /// content byte reached the client. Cancels the failed attempt's slot,
+    /// tells the still-waiting caller nothing (`Downstream::Moved` — the
+    /// api layer keeps waiting transparently), and reissues the SAME
+    /// session on another worker, excluding the one that just failed.
+    ///
+    /// When no replacement slot can be reserved (or the request is
+    /// ineligible / out of budget), the caller receives the ORIGINAL error:
+    /// `code`/`message` (504 "timeout" / 502 "worker_disconnected" /
+    /// 502 "backend_error"; the status is derived from the code).
+    ///
+    /// Like kill(), the core lock is never held across an await: guards are
+    /// dropped before reserve()/wait_release() run.
+    pub async fn failover(&self, lease: &Arc<Lease>, code: &'static str, message: &str) {
+        let session = lease.session.clone();
+        // Exactly one failover attempt per lease, even when two terminal
+        // paths (reaper + worker frame) race on it.
+        if lease.failovering.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let status = if code == "timeout" { 504 } else { 502 };
+        // Re-check eligibility (callers check too, but attempts can move):
+        // out of budget or ineligible => the original error stands.
+        if session.kind != JobKind::Chat
+            || session.pinned.is_some()
+            || session.response_started.load(Ordering::Relaxed)
+            || session.attempts.load(Ordering::Relaxed) >= self.failover_attempts
+        {
+            self.fail_session(&session, RelayError::new(status, code, message));
+            return;
+        }
+        session.attempts.fetch_add(1, Ordering::Relaxed);
+        // Release the failed attempt: mark the lease abandoned (any further
+        // frames for it are ignored), ask the worker to cancel, and wait for
+        // the lease to leave the jobs table. NOTE: unlike cancel_for_preempt
+        // this deliberately does NOT set the session's `preempted` flag —
+        // that flag carries preemption semantics (never-preempt-again,
+        // 503 "preempted" reporting) that a failover must not trigger.
+        lease.abandoned.store(true, Ordering::Relaxed);
+        let worker = {
+            let core = self.lock();
+            core.workers.get(&lease.worker).cloned()
+        };
+        if let Some(worker) = &worker {
+            let _ = worker.cmd.send(ServerFrame::Cancel { id: lease.id.clone() });
+        }
+        if !self.wait_release(lease).await {
+            // The worker would not even acknowledge the cancel: tear it down
+            // (its other leases are resolved by close_worker_sync — this
+            // lease is already guarded by failovering and will not be failed
+            // there) and continue: the reissue below only needs a slot
+            // elsewhere. The other eligible leases fail over here because
+            // this path only holds `&self` (no Arc to spawn detached).
+            if let Some(worker) = worker {
+                for dead in self.close_worker_sync(&worker) {
+                    Box::pin(self.failover(&dead, "worker_disconnected",
+                        "The worker disconnected.")).await;
+                }
+                self.changed.notify_waiters();
+            }
+        }
+        // Cancellation mid-flight: the worker's KV cache may hold a partial
+        // conversation — clear its record before any reuse.
+        self.clear_record(&lease.worker);
+        let _ = session.tx.try_send(Downstream::Moved);
+        match Box::pin(self.reserve(session.clone(), false, REISSUE_WAIT,
+                                    Some(lease.worker.clone()))).await {
+            Ok(job) => {
+                {
+                    let mut core = self.lock();
+                    core.counters.reissued += 1;
+                }
+                let command = {
+                    let core = self.lock();
+                    core.workers.get(&job.worker).map(|w| w.cmd.clone())
+                };
+                match command {
+                    Some(cmd) => {
+                        let _ = cmd.send(ServerFrame::Job { id: job.id.clone(), body: session.body.clone() });
+                    }
+                    None => self.fail_session(&session, RelayError::new(502, "worker_disconnected",
+                        "The replacement worker disconnected.")),
+                }
+            }
+            Err(_) => self.fail_session(&session, RelayError::new(status, code, message)),
+        }
+    }
+
+    /// Admin-only critical-failure payload (Dec 22 2026): queries whose
+    /// signature has failed on 2+ attempts (typically 2+ different
+    /// workers), pruned to the tracking window. NOT part of status() —
+    /// dashboard.rs calls this separately for admin payloads only.
+    pub fn critical_payload(&self) -> serde_json::Value {
+        let now = epoch();
+        let core = self.lock();
+        let mut tracker = core.failures.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.prune(now);
+        let criticals = tracker.criticals();
+        drop(tracker);
+        drop(core);
+        serde_json::to_value(&criticals).unwrap_or(serde_json::Value::Null)
+    }
+
     /// Allocation control with earned-credit priority classes (design §5.1).
     ///
     /// Spare capacity (no queue / not fully consumed) and sole requesters
@@ -2122,6 +2464,8 @@ impl RelayCore {
         lease.preempted.store(true, Ordering::Relaxed);
         lease.session.preempted.store(true, Ordering::Relaxed);
         lease.abandoned.store(true, Ordering::Relaxed);
+        // Comms outcome: this attempt died because it was preempted.
+        self.set_outcome(lease, "preempted");
         let worker = {
             let core = self.lock();
             core.workers.get(&lease.worker).cloned()
@@ -2131,7 +2475,14 @@ impl RelayCore {
         }
         if !self.wait_release(lease).await {
             if let Some(worker) = worker {
-                self.close_worker(&worker);
+                // Same teardown as close_worker, awaited inline: this path
+                // only holds `&self`, so the other eligible leases' failovers
+                // run here instead of detached.
+                for dead in self.close_worker_sync(&worker) {
+                    Box::pin(self.failover(&dead, "worker_disconnected",
+                        "The worker disconnected.")).await;
+                }
+                self.changed.notify_waiters();
             }
             return false;
         }
@@ -2351,29 +2702,92 @@ impl RelayCore {
         // exceeded the overall 300s budget while the backend stayed healthy
         // (large fresh prefill — a long query, not a broken machine): no
         // strike. Callers are already protected by the per-request budget.
-        {
+        let worker: Option<Arc<WorkerState>> = {
             let core = self.lock();
-            if let Some(worker) = core.workers.get(worker_id) {
-                let worker = worker.clone();
-                drop(core);
+            let worker = core.workers.get(worker_id).cloned();
+            drop(core);
+            if let Some(worker) = &worker {
                 match kind {
-                    TerminalKind::Error { budget: true } => {
+                    TerminalKind::Error { budget: true, .. } => {
                         tracing::info!(
                             worker = %worker.name,
                             "job exceeded the overall time budget on a healthy backend (long query); not counted as a failure"
                         );
                     }
-                    TerminalKind::Error { budget: false } => self.note_failure(&worker, "worker_error"),
-                    TerminalKind::End | TerminalKind::Cancelled => self.note_success(&worker),
+                    TerminalKind::Error { budget: false, .. } =>
+                        self.note_failure(worker, "worker_error"),
+                    TerminalKind::End | TerminalKind::Cancelled => self.note_success(worker),
                 }
             }
+            worker
+        };
+        // Hang-failure bookkeeping (Dec 22 2026): EVERY failed chat attempt
+        // counts — the worker's cumulative hang counter (never reset by a
+        // success) and the query-signature failure tracker (same query
+        // failing repeatedly => critical failure for admin payloads).
+        if matches!(&kind, TerminalKind::Error { .. }) {
+            if let Some(worker) = &worker {
+                let reason = match &kind {
+                    TerminalKind::Error { budget: true, .. } => "timeout",
+                    TerminalKind::Error { budget: false, reason } =>
+                        reason.as_deref().unwrap_or("backend_error"),
+                    _ => unreachable!(),
+                };
+                self.note_hang_failure(&lease, worker, reason);
+            }
         }
-        if !abandoned && !matches!(kind, TerminalKind::Error { .. }) {
-            let item = if kind == TerminalKind::End && has_headers {
-                Downstream::End
-            } else {
-                Downstream::Failed(self.backend_failed())
+        // Failover (Dec 22 2026): a worker Error frame of ANY reason, while
+        // nothing has reached the client yet (headers-hold keeps the whole
+        // prefill window eligible), reissues the SAME session on another
+        // worker instead of failing the caller. Strike rules above are
+        // unchanged. The lease must be dropped BEFORE awaiting failover —
+        // its wait_release polls for the lease leaving the jobs table.
+        if !abandoned
+            && matches!(&kind, TerminalKind::Error { .. })
+            && self.failover_eligible(&lease)
+        {
+            let (code, message) = match &kind {
+                TerminalKind::Error { budget: true, .. } =>
+                    ("timeout", "The worker did not respond in time."),
+                _ => ("backend_error", "The worker could not complete the local model request."),
             };
+            let outcome = match &kind {
+                TerminalKind::Error { budget: true, .. } => "timeout".to_string(),
+                TerminalKind::Error { reason, .. } =>
+                    reason.clone().unwrap_or_else(|| "backend_error".to_string()),
+                _ => unreachable!(),
+            };
+            self.set_outcome(&lease, &outcome);
+            // Failure: never trust the worker's cached conversation state.
+            self.clear_record(&lease.worker);
+            {
+                let mut core = self.lock();
+                self.drop_lease(&lease, &mut core);
+            }
+            self.failover(&lease, code, message).await;
+            return;
+        }
+        if !abandoned {
+            // Error frames now fail the caller immediately (504 for a
+            // healthy-backend time budget, 502 otherwise) instead of leaving
+            // the session to the 300s job timeout — and failover-eligible
+            // errors never reach here at all.
+            let item = match &kind {
+                TerminalKind::End if has_headers => Downstream::End,
+                TerminalKind::End | TerminalKind::Cancelled =>
+                    Downstream::Failed(self.backend_failed()),
+                TerminalKind::Error { budget: true, .. } => Downstream::Failed(RelayError::new(
+                    504, "timeout", "The worker did not respond in time.")),
+                TerminalKind::Error { budget: false, .. } =>
+                    Downstream::Failed(self.backend_failed()),
+            };
+            // Headers-hold: deliver the stashed Headers right before the
+            // terminal item, so a lease that ended without any chunk still
+            // reaches the client as a real (possibly 200) response.
+            let stashed = lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((status, content_type)) = stashed {
+                self.forward(&lease, Downstream::Headers { status, content_type }).await;
+            }
             self.forward(&lease, item).await;
         }
         if lease.session.kind == JobKind::Chat {
@@ -2385,12 +2799,29 @@ impl RelayCore {
                 // response has been fully relayed back, so A spans the whole
                 // request as the client experienced it.
                 self.record_lifecycle(&lease);
+                // The query recovered: clear its failure-tracker history and
+                // prune stale entries while we are at it.
+                {
+                    let core = self.lock();
+                    let mut tracker = core.failures.lock().unwrap_or_else(|e| e.into_inner());
+                    tracker.note_success(&lease.session.sig);
+                    tracker.prune(epoch());
+                }
             } else {
                 // Failure, cancellation, or disconnect: never trust the
                 // worker's cached conversation state again.
                 self.clear_record(&lease.worker);
             }
         }
+        let outcome = match &kind {
+            TerminalKind::End if succeeded => "ok",
+            TerminalKind::End => "backend_error",
+            TerminalKind::Cancelled => "preempted",
+            TerminalKind::Error { budget: true, .. } => "timeout",
+            TerminalKind::Error { reason, .. } =>
+                reason.as_deref().unwrap_or("backend_error"),
+        };
+        self.set_outcome(&lease, outcome);
         let mut core = self.lock();
         self.drop_lease(&lease, &mut core);
     }
@@ -2427,19 +2858,55 @@ impl RelayCore {
                 let media = content_type.split(';').next().unwrap_or("")
                     .trim().to_ascii_lowercase();
                 let status = status.clamp(100, 599);
-                self.forward(&lease, Downstream::Headers { status, content_type: media }).await;
+                // Headers-hold (Dec 22 2026): stash the worker's Headers
+                // frame on the lease instead of forwarding it. It is
+                // forwarded right before the first valid Chunk (or before
+                // the terminal item on an empty body), so the client's
+                // first-byte timing is unchanged while the ENTIRE prefill
+                // window stays failover-eligible: response_started flips
+                // only when content actually flows. Probe leases never get
+                // here (handled above).
+                *lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((status, media));
             }
             WorkerFrame::Chunk { id, data } => {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
                 match STANDARD.decode(data.as_bytes()) {
                     Ok(bytes) if !bytes.is_empty() && bytes.len() <= CHUNK_SIZE => {
+                        // Headers-hold: this is the first content byte of
+                        // the lease — release the stashed Headers right
+                        // before it, in order.
+                        let stashed = lease.stashed_headers
+                            .lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some((status, content_type)) = stashed {
+                            self.forward(&lease, Downstream::Headers { status, content_type }).await;
+                        }
                         self.accumulate(&lease, &bytes);
                         self.forward(&lease, Downstream::Chunk(bytes)).await;
                     }
                     _ => {
-                        self.fail_session(&lease.session,
-                            RelayError::new(502, "bad_chunk", "The worker sent an invalid chunk."));
-                        self.abandon(&lease);
+                        // A garbage chunk is a failed attempt on this worker:
+                        // hang bookkeeping, then a seamless reissue when the
+                        // client has seen nothing yet, else the old 502.
+                        let worker = {
+                            let core = self.lock();
+                            core.workers.get(&lease.worker).cloned()
+                        };
+                        if let Some(worker) = &worker {
+                            self.note_hang_failure(&lease, worker, "bad_chunk");
+                        }
+                        self.set_outcome(&lease, "bad_chunk");
+                        if self.failover_eligible(&lease) {
+                            {
+                                let mut core = self.lock();
+                                self.drop_lease(&lease, &mut core);
+                            }
+                            self.failover(&lease, "bad_chunk", "The worker sent an invalid chunk.").await;
+                        } else {
+                            self.fail_session(&lease.session,
+                                RelayError::new(502, "bad_chunk", "The worker sent an invalid chunk."));
+                            self.abandon(&lease);
+                        }
                     }
                 }
             }
@@ -2448,9 +2915,10 @@ impl RelayCore {
                 // Only "timeout" is a healthy-but-long-query signal; anything
                 // else (or absent — old workers) is a plain backend failure.
                 let budget = reason.as_deref() == Some("timeout");
-                self.route_terminal(worker_id, &id, TerminalKind::Error { budget }).await
+                self.route_terminal(worker_id, &id, TerminalKind::Error { budget, reason }).await
             }
-            WorkerFrame::Cancelled { id } => self.route_terminal(worker_id, &id, TerminalKind::Cancelled).await,
+            WorkerFrame::Cancelled { id } =>
+                self.route_terminal(worker_id, &id, TerminalKind::Cancelled).await,
         }
     }
 
@@ -2860,6 +3328,10 @@ impl RelayCore {
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
                 "failures": failures,
+                // Cumulative lifetime hang failures (never reset by success,
+                // unlike the consecutive strikes above). Visible to all
+                // roles: your machine's reliability history.
+                "hang_failures": worker.hang_failures.load(Ordering::Relaxed),
                 "suspended_until": suspended_until,
                 "suspensions": worker.suspensions.load(Ordering::Relaxed),
                 "suspended_remaining_secs": suspended_remaining_secs,
@@ -3163,6 +3635,8 @@ mod timing_tests {
             availability: Arc::new(AvailabilityStore::open(temp_path("availability")).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path("abuse")).unwrap()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
             changed: Notify::new(),
         })
     }
@@ -3338,6 +3812,8 @@ mod contribution_tests {
             availability: availability.clone(),
             abuse,
             preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
             changed: Notify::new(),
         });
         Fixture { core, exchange, availability }
@@ -4069,6 +4545,8 @@ mod normalization_tests {
             availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
             changed: Notify::new(),
         })
     }
