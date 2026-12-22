@@ -2368,6 +2368,12 @@ fn session_sig_is_stable_and_discriminates() {
             "m".to_string(), body, JobKind::Chat);
         session
     };
+    let make_model = |model: String, body: serde_json::Value| {
+        let (session, _rx) = Session::new(
+            None, None, 0, "fast".to_string(), None, false,
+            model, body, JobKind::Chat);
+        session
+    };
     let a = make(Some("key1".into()), body.clone());
     let b = make(Some("key1".into()), body.clone());
     assert_eq!(a.sig, b.sig, "identical queries share a signature");
@@ -2375,9 +2381,19 @@ fn session_sig_is_stable_and_discriminates() {
     // A failover reissue carries the SAME session — same sig by construction.
     assert_ne!(make(Some("key2".into()), body.clone()).sig, a.sig,
         "cache key participates");
+    // With a cache key, the sig IS the cache key (the relay's stable
+    // "Client N" identity — the same conversation appends turns under one
+    // key, so the tracker groups them). Content only participates when
+    // there is no cache key to anchor on.
     let other = serde_json::json!({"model": "m",
         "messages": [{"role": "user", "content": "different query"}]});
-    assert_ne!(make(Some("key1".into()), other).sig, a.sig, "content participates");
+    assert_eq!(make(Some("key1".into()), other.clone()).sig, a.sig,
+        "same cache key groups the conversation");
+    assert_ne!(make(None, other).sig, make(None, body.clone()).sig,
+        "content participates when no cache key is present");
+    assert_ne!(make_model("m2".into(), serde_json::json!({
+        "messages": [{"role": "user", "content": "same query"}]})).sig,
+        make(None, body.clone()).sig, "model participates without a cache key");
 }
 // --- comms endpoint + critical-payload gating (worktree wip/api; single
 // appended block to minimize merge conflict) ---
