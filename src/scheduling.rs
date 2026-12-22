@@ -90,6 +90,17 @@ fn preempt_cooldown_ms() -> u64 {
         .unwrap_or((PREEMPT_COOLDOWN_SECS * 1000.0) as u64)
 }
 
+/// Suspension rounds without recovery before a worker is auto-paused
+/// (quarantined out of routing until a human un-pauses it). 0 disables.
+/// Set via RELAY_AUTO_PAUSE_SUSPENSIONS.
+fn auto_pause_suspensions() -> u32 {
+    std::env::var("RELAY_AUTO_PAUSE_SUSPENSIONS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| *value <= 50)
+        .unwrap_or(3)
+}
+
 /// Which allocation admitted a lease (drives caller bookkeeping and which
 /// balance a completed request is metered against).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -987,6 +998,9 @@ pub struct RelayCore {
     /// How many failovers one chat request may burn (RELAY_FAILOVER_ATTEMPTS,
     /// default 2) before the original error is delivered to the caller.
     failover_attempts: u32,
+    /// Suspension rounds without recovery before a worker is auto-paused
+    /// (RELAY_AUTO_PAUSE_SUSPENSIONS, default 3, 0 disables).
+    auto_pause_suspensions: u32,
     changed: Notify,
 }
 
@@ -1011,6 +1025,7 @@ impl RelayCore {
             preempt_cooldown_ms: AtomicU64::new(preempt_cooldown_ms()),
             comms_tx,
             failover_attempts,
+            auto_pause_suspensions: auto_pause_suspensions(),
             changed: Notify::new(),
         });
         tokio::spawn(core.clone().reap_task());
@@ -1054,6 +1069,21 @@ impl RelayCore {
                 "worker {} ({}) suspended as bad after {strikes} consecutive failures ({reason}); \
                  out of routing for {span}s (suspension #{rung}, backoff ladder resets on recovery)",
                 worker.name, worker.id);
+            // Auto-quarantine (Dec 22 2026, Doug): a worker that has cycled
+            // through `auto_pause_suspensions` suspension ROUNDS without a
+            // single success is deterministically broken (dead backend,
+            // wedged engine). The backoff ladder alone re-admits it forever
+            // at the 1h cap — aaron-pc burned jobs all day that way. Pause
+            // it exactly like a manual dashboard pause: out of routing until
+            // a human un-pauses (toggle also clears strikes/ladder).
+            let auto_pause = self.auto_pause_suspensions;
+            if !still_suspended && auto_pause > 0 && rung >= auto_pause {
+                worker.paused.store(true, Ordering::Relaxed);
+                tracing::warn!(
+                    "worker {} ({}) AUTO-PAUSED after {rung} suspension rounds without recovery; \
+                     out of routing until un-paused on the dashboard",
+                    worker.name, worker.id);
+            }
         }
         self.changed.notify_waiters();
     }
@@ -3656,8 +3686,55 @@ mod timing_tests {
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
+            auto_pause_suspensions: 0,
             changed: Notify::new(),
         })
+    }
+
+    #[test]
+    fn repeated_suspension_rounds_auto_pause_the_worker() {
+        // Dec 22 2026 (Doug): a worker that keeps failing WITHOUT a single
+        // success must eventually be quarantined (paused, like a manual
+        // dashboard pause) instead of being re-admitted forever at the
+        // backoff ladder's 1h cap. Field case: aaron-pc burned jobs all day.
+        let core = Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage: Arc::new(UsageStore::open(temp_path("usage-ap")).unwrap()),
+            ledger: Arc::new(LedgerStore::open(temp_path("ledger-ap")).unwrap()),
+            exchange: Arc::new(ExchangeStore::open(temp_path("exchange-ap")).unwrap()),
+            availability: Arc::new(AvailabilityStore::open(temp_path("avail-ap")).unwrap()),
+            abuse: Arc::new(AbuseMonitor::open(temp_path("abuse-ap")).unwrap()),
+            preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
+            auto_pause_suspensions: 3,
+            changed: Notify::new(),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = Arc::new(WorkerState::new(
+            "w-auto-pause".to_string(), "owner".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx));
+
+        // Three full ladder rounds: BAD_STRIKES failures each; force each
+        // previous suspension to have expired so every round is a fresh rung.
+        for round in 1..=3u32 {
+            worker.suspended_until.store(0, Ordering::Relaxed);
+            for _ in 0..3 {
+                core.note_failure(&worker, "worker_error");
+            }
+            assert_eq!(worker.suspensions.load(Ordering::Relaxed), round);
+            assert_eq!(
+                worker.paused.load(Ordering::Relaxed),
+                round >= 3,
+                "auto-paused exactly at the third unrecovered suspension round"
+            );
+        }
+        // A success (note_success) resets the ladder — an auto-paused worker
+        // is recovered the same way as a manual one: un-pause on the dashboard.
+        core.note_success(&worker);
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -3833,6 +3910,7 @@ mod contribution_tests {
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
+            auto_pause_suspensions: 0,
             changed: Notify::new(),
         });
         Fixture { core, exchange, availability }
@@ -4566,6 +4644,7 @@ mod normalization_tests {
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
+            auto_pause_suspensions: 0,
             changed: Notify::new(),
         })
     }
