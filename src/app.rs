@@ -65,9 +65,6 @@ pub struct AppState {
     /// Transactional mailer (verification + reset emails). None when SMTP
     /// credentials are not configured; handlers degrade gracefully.
     pub mail: Option<Arc<Mailer>>,
-    /// Comms capture store (Dec 22 2026): bounded log of chat lease
-    /// attempts, wired from relayd via RELAY_COMMS_* env vars.
-    pub comms: Arc<crate::comms::CommsStore>,
 }
 
 impl AppState {

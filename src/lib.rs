@@ -1,5 +1,4 @@
 pub mod abuse;
-pub mod comms;
 pub mod app;
 pub mod autoupdate;
 pub mod availability;
