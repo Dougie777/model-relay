@@ -442,6 +442,26 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
     Ok(())
 }
 
+/// Post-first-token decode idle limit in seconds: once the first
+/// content-bearing delta has arrived, decoding is continuous (>=10 tok/s
+/// fleet-wide), so silence longer than this means the backend is wedged
+/// mid-generation. Env `RELAY_WORKER_DECODE_IDLE_SECS`, parsed as u64
+/// seconds; 0 disables the detector. Unset or unparseable values fall
+/// back to the default of 60.
+fn decode_idle_secs() -> u64 {
+    parse_decode_idle_secs(std::env::var("RELAY_WORKER_DECODE_IDLE_SECS").ok().as_deref())
+}
+
+/// Pure parser behind `decode_idle_secs` so the fallback rules are testable
+/// without touching process-global env.
+fn parse_decode_idle_secs(raw: Option<&str>) -> u64 {
+    const DEFAULT: u64 = 60;
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => value.parse().unwrap_or(DEFAULT),
+        None => DEFAULT,
+    }
+}
+
 async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Client,
                    tx: mpsc::UnboundedSender<WorkerFrame>) {
     let url = format!("{}/chat/completions", backend.trim_end_matches('/'));
@@ -477,7 +497,38 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
     if streaming {
         let mut stream = response.bytes_stream();
         let mut buffer = String::new();
-        while let Some(chunk) = stream.next().await {
+        // Post-first-token stall detector: silence BEFORE the first
+        // content-bearing delta is legal prefill (large prompts take
+        // minutes), so the idle timeout only arms once `added > 0` has
+        // been observed (the same condition that records ttft). After
+        // that, no bytes for `decode_idle` seconds means the backend is
+        // wedged mid-generation — fail fast with reason "stall" so the
+        // relay can fail the job over to another worker. reqwest's
+        // 300s client-level read timeout remains the outer cap.
+        let decode_idle = decode_idle_secs();
+        let mut decoding = false;
+        loop {
+            let next = if decoding && decode_idle > 0 {
+                match tokio::time::timeout(
+                    Duration::from_secs(decode_idle),
+                    stream.next(),
+                ).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        tracing::warn!(
+                            "backend stalled mid-generation (no bytes for {decode_idle}s); job {id} aborted"
+                        );
+                        let _ = tx.send(WorkerFrame::Error {
+                            id,
+                            reason: Some("stall".to_string()),
+                        });
+                        return;
+                    }
+                }
+            } else {
+                stream.next().await
+            };
+            let Some(chunk) = next else { break; };
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => {
@@ -490,8 +541,11 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                 continue;
             }
             let added = count_deltas(&mut buffer, &chunk, &mut usage);
-            if added > 0 && ttft.is_none() {
-                ttft = Some(started.elapsed().as_secs_f64());
+            if added > 0 {
+                if ttft.is_none() {
+                    ttft = Some(started.elapsed().as_secs_f64());
+                }
+                decoding = true;
             }
             tokens += added;
             for piece in chunk.chunks(CHUNK_SIZE) {
@@ -526,6 +580,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         tokens = usage.completion.unwrap_or(tokens);
     }
     let seconds = started.elapsed().as_secs_f64();
+    tracing::info!("job {id} completed: {tokens} tokens in {seconds:.1}s");
     if tokens > 0 || usage.prompt.is_some() {
         // Prefill measurement: only meaningful when the job streamed and the
         // first content token landed strictly before the request completed.
@@ -623,7 +678,22 @@ fn delta_tokens(line: &str, usage: &mut StreamUsage) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{delta_tokens, valid_server, worker_endpoint, StreamUsage};
+    use super::{delta_tokens, parse_decode_idle_secs, valid_server, worker_endpoint, StreamUsage};
+
+    #[test]
+    fn decode_idle_parsing_default_override_disable() {
+        // Default 60s when the env var is absent or blank.
+        assert_eq!(parse_decode_idle_secs(None), 60);
+        assert_eq!(parse_decode_idle_secs(Some("")), 60);
+        assert_eq!(parse_decode_idle_secs(Some("   ")), 60);
+        // "0" disables the stall detector.
+        assert_eq!(parse_decode_idle_secs(Some("0")), 0);
+        // Explicit override.
+        assert_eq!(parse_decode_idle_secs(Some("90")), 90);
+        // Garbage falls back to the default rather than disabling.
+        assert_eq!(parse_decode_idle_secs(Some("garbage")), 60);
+        assert_eq!(parse_decode_idle_secs(Some("-5")), 60);
+    }
 
     #[test]
     fn reasoning_deltas_count_as_output_tokens() {
