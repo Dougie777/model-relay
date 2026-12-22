@@ -2379,3 +2379,53 @@ fn session_sig_is_stable_and_discriminates() {
         "messages": [{"role": "user", "content": "different query"}]});
     assert_ne!(make(Some("key1".into()), other).sig, a.sig, "content participates");
 }
+// --- comms endpoint + critical-payload gating (worktree wip/api; single
+// appended block to minimize merge conflict) ---
+
+#[tokio::test]
+async fn comms_endpoint_admin_gate_and_no_critical_leakage() {
+    let server = start_server("comms-gate", &[("alice", "alice-password-1")]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // Master (admin) session: 200 with the {entries, kept} shape.
+    let cookie = dashboard_cookie(server.port).await;
+    let response = client.get(format!("{base}/api/comms"))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200, "admin session reaches /api/comms");
+    let body: Value = response.json().await.unwrap();
+    assert!(body["entries"].is_array(), "response carries an entries array");
+    assert!(body["kept"].is_u64(), "response carries kept");
+
+    // Optional ?worker=<name> filter is accepted.
+    let response = client.get(format!("{base}/api/comms?worker=gpu-a"))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let filtered: Value = response.json().await.unwrap();
+    assert!(filtered["entries"].is_array());
+
+    // The admin status payload DOES carry the critical field.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert!(status.get("critical").is_some(), "admin status carries critical");
+
+    // Non-admin owner session: the SAME admin-gate rejection the other
+    // admin endpoints return (401 unauthorized), not a new shape.
+    let alice_cookie = owner_cookie(server.port, "alice", "alice-password-1").await;
+    let response = client.get(format!("{base}/api/comms"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 401, "scoped owner is rejected from /api/comms");
+    let rejected: Value = response.json().await.unwrap();
+    assert_eq!(rejected["error"]["code"], "unauthorized");
+
+    // Their scoped status payload leaks nothing new: no "critical" key and
+    // no comms data anywhere in the serialized payload.
+    let response = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert!(!text.contains("\"critical\""), "owner status has no critical field");
+    assert!(!text.contains("comms"), "owner status has no comms data");
+
+    let _ = std::fs::remove_file(&server.path);
+}

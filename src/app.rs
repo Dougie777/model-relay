@@ -29,7 +29,7 @@ pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_own
                     signup_owner, dashboard_me, create_key, revoke_key,
                     verify_email, resend_verification, forgot_password, reset_password,
                     toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision,
-                    signup_agent, verify_email_code, get_agent_key};
+                    signup_agent, verify_email_code, get_agent_key, comms_log};
 pub use release::{worker_release_manifest, release_binary};
 pub use worker::worker_upgrade;
 
@@ -58,6 +58,9 @@ pub struct AppState {
     pub ledger: Arc<crate::ledger::LedgerStore>,
     /// Worker release directory scanner (manifest + binary downloads).
     pub releases: Arc<crate::releases::ReleaseStore>,
+    /// Comms log (request/reply capture for the admin dashboard). The
+    /// construction lives in relayd; this declaration is the HTTP layer's.
+    pub comms: Arc<crate::comms::CommsStore>,
     pub config: Arc<Config>,
     /// Transactional mailer (verification + reset emails). None when SMTP
     /// credentials are not configured; handlers degrade gracefully.
@@ -221,6 +224,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{p1}/v1/models", get(list_models))
         .route("/{p1}/{p2}/v1/models", get(list_models))
         .route("/api/status", get(dashboard_status))
+        .route("/api/comms", get(comms_log))
         .route("/api/login", post(dashboard_login))
         .route("/api/login-owner", post(dashboard_owner_login))
         .route("/api/logout", post(dashboard_logout))

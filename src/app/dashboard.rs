@@ -265,6 +265,10 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
                 "grant": state.ledger.trial_credits(),
             },
         }));
+        // Critical failure records (admin-only). This is the ONLY place the
+        // field is inserted: the scoped owner path early-returns above and
+        // never touches it, so non-admin payloads cannot leak it.
+        object.insert("critical".to_string(), state.core.critical_payload());
         // Network capacity snapshot: tokens/workers available right now.
         object.insert("capacity".to_string(),
             serde_json::to_value(state.core.capacity()).unwrap_or_else(|_| json!({})));
@@ -1045,6 +1049,32 @@ pub async fn set_cooldown(State(state): State<AppState>, headers: HeaderMap,
     };
     state.core.cooldown_minutes.store(minutes, std::sync::atomic::Ordering::Relaxed);
     (StatusCode::OK, Json(json!({"ok": true, "cooldown_minutes": minutes}))).into_response()
+}
+
+/// GET /api/comms — admin-only comms log (request/reply capture).
+/// Master sessions and RELAY_ADMIN_OWNERS see it; every other session gets
+/// the same 401 admin-gate rejection the other admin endpoints return.
+/// Optional `?worker=<name>` filters entries to that worker. Entries come
+/// back newest-first, capped at 200 per response even when the store holds
+/// more; `kept` reports the store's full retained size. No locks are held
+/// across an await: the snapshot is taken synchronously before responding.
+pub async fn comms_log(State(state): State<AppState>, headers: HeaderMap,
+                       Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
+    }
+    let worker = query.get("worker").map(String::as_str)
+        .filter(|name| !name.is_empty());
+    let mut entries = state.comms.snapshot(worker);
+    entries.sort_by(|a, b| b.ts.partial_cmp(&a.ts).unwrap_or(std::cmp::Ordering::Equal));
+    entries.truncate(200);
+    let entries: Vec<Value> = entries.iter()
+        .map(|entry| serde_json::to_value(entry).unwrap_or_else(|_| Value::Null))
+        .collect();
+    (StatusCode::OK, Json(json!({
+        "entries": entries,
+        "kept": state.comms.kept(),
+    }))).into_response()
 }
 
 #[cfg(test)]
