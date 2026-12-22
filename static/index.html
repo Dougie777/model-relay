@@ -137,10 +137,10 @@
         <span class="connection" id="connection" role="status">Connecting</span>
       </header>
       <div class="metrics">
-        <article><p>Workers online</p><strong id="worker-count">0</strong></article>
-        <article><p>Requests queued</p><strong id="waiting">0</strong></article>
-        <article><p>Requests served</p><strong id="succeeded">0</strong></article>
-        <article><p>Preemptions</p><strong id="preempts">0</strong></article>
+        <article title="Machines connected to the relay right now, across every owner — the whole network, not just your own machines (yours are flagged 'yours' in the Workers table)."><p>Workers online (network)</p><strong id="worker-count">0</strong></article>
+        <article title="Requests currently waiting for a slot, network-wide."><p>Requests queued</p><strong id="waiting">0</strong></article>
+        <article title="Requests completed network-wide since the relay last restarted (the counter resets on restart)."><p>Requests served</p><strong id="succeeded">0</strong></article>
+        <article title="Running general jobs bumped for arriving credit holders, network-wide, since the last restart."><p>Preemptions</p><strong id="preempts">0</strong></article>
       </div>
       <section id="capacity" class="panel" hidden>
         <header class="section-header"><h2>Network capacity right now</h2><span>Live pool throughput and idle capacity</span></header>
@@ -153,7 +153,7 @@
             <h3>Earned Credits &amp; contribution</h3>
             <div class="stat-row">
               <article><p>Availability score</p><strong id="oc-score">—</strong></article>
-              <article title="Your time-normalized availability score ÷ every owner's scores — your proportional slice of network capacity. The score is normalized for the time since you joined (capped at 7 days), so new members are not penalized for the time before they joined."><p>Your share</p><strong id="oc-share">—</strong></article>
+              <article title="Your time-normalized availability score ÷ every member's scores — your standing share of contribution potential, before any current demand. The score is normalized for the time since you joined (capped at 7 days), so new members are not penalized for the time before they joined."><p>Availability share</p><strong id="oc-share">—</strong></article>
               <article title="Credits earned by contributing your machine to the network. They never expire. Spend them to use the network with priority."><p>Earned Credits</p><strong id="oc-earned">—</strong></article>
               <article><p>Status</p><strong id="oc-status">—</strong></article>
             </div>
@@ -167,16 +167,17 @@
             <div id="oc-capacity-estimate" hidden>
               <h3 style="margin:18px 0 12px">Open Network Capacity</h3>
               <div class="stat-row">
+                <article title="Your share of the network's idle capacity RIGHT NOW: with nobody else requesting, all of it is yours (100%); when other members request, idle capacity is split by contribution potential (uptime × measured speed). Credit holders keep their separate guaranteed priority either way."><p>Your share right now</p><strong id="oc-share-now">—</strong></article>
                 <article title="Share of the network's throughput that is free right now: available tok/s ÷ total tok/s (measured from real chat jobs, weighted by slots). Shows — until a chat job has been measured since the relay last restarted. When nobody else is requesting you can use all of the free capacity."><p>Network available</p><strong id="oc-net-idle">—</strong></article>
                 <article title="Machines with at least one free slot right now ÷ machines online. Your own machines are always available to you in addition to these."><p>Nodes available</p><strong id="oc-net-nodes">—</strong></article>
               </div>
               <h3 style="margin:18px 0 12px">Your capacity right now (estimate)</h3>
               <div class="stat-row">
-                <article title="Your share × the network's currently-idle throughput (free slots × measured speeds from real chat jobs). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity</p><strong id="oc-est-tok">—</strong></article>
-                <article title="Your share × the workers with a free slot right now. Estimate only."><p>Estimated workers</p><strong id="oc-est-workers">—</strong></article>
-                <article title="Your share × the free slots across the network right now. Estimate only."><p>Estimated slots</p><strong id="oc-est-slots">—</strong></article>
+                <article title="Your share right now × the network's currently-idle throughput (free slots × measured speeds from real chat jobs). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity</p><strong id="oc-est-tok">—</strong></article>
+                <article title="Your share right now × the workers with a free slot right now. Estimate only."><p>Estimated workers</p><strong id="oc-est-workers">—</strong></article>
+                <article title="Your share right now × the free slots across the network right now. Estimate only."><p>Estimated slots</p><strong id="oc-est-slots">—</strong></article>
               </div>
-              <p class="my-stats-note">Estimate, not a reservation — earn credits for guaranteed priority when the network is busy; anyone can use Open Network Capacity (idle capacity now) shared by contribution.</p>
+              <p class="my-stats-note">Right now: if nobody else is requesting, all idle capacity is available to you; when others request, it is shared by contribution potential (uptime × measured speed). Estimate, not a reservation — earned credits buy guaranteed priority when the network is busy, and your own machines are always yours to use.</p>
             </div>
             <p class="explainer" style="padding-left:0;padding-right:0">Earned Credits are permanent and never expire. Holding earned credits is guaranteed priority — you are never queued behind members without credits, and when multiple credit holders compete, access scales with your balance: a place in line, not a fixed quota. Anyone may also use Open Network Capacity (capacity idle right now) in proportion to their availability score, which is normalized for the time since they joined (capped at 7 days). <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
           </div>

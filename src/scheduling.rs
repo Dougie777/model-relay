@@ -1160,6 +1160,19 @@ impl RelayCore {
         info
     }
 
+    /// Members currently holding at least one active lease — the set of
+    /// requesters the scheduler's contention math competes against. Empty
+    /// when nobody is requesting right now (the dashboard's Open Network
+    /// Capacity "right now" estimate keys off this: a sole requester can
+    /// use all idle capacity).
+    pub fn active_requesters(&self) -> Vec<String> {
+        let core = self.lock();
+        core.caller_load.iter()
+            .filter(|(_, load)| load.active > 0)
+            .map(|(member, _)| member.clone())
+            .collect()
+    }
+
     /// Contribution overview for the dashboard (admin view): per-owner
     /// availability score (the Capacity Allowance measure), online status,
     /// PERMANENT earned-credit balance, and the abuse-monitor summary.

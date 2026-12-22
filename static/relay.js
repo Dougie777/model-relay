@@ -404,6 +404,21 @@ function renderOwnerCapacity(capacity) {
   const share = Number(owner.share);
   setText('oc-share', Number.isFinite(total) && total > 0 && Number.isFinite(share)
     ? `${(share * 100).toFixed(1)}%` : '—');
+  // Right-now share (Dec 22 2026): the competition set is the members
+  // actually requesting, so a sole requester sees 100% of idle capacity.
+  const shareNow = Number(owner.share_now);
+  const activeCount = Number(owner.active_requesters);
+  const shareNowTile = byId('oc-share-now');
+  if (Number.isFinite(shareNow)) {
+    setText('oc-share-now', `${Math.round(shareNow * 100)}%`);
+    if (shareNowTile && Number.isFinite(activeCount)) {
+      shareNowTile.title = activeCount === 0
+        ? 'Nobody else is requesting right now — all of the network\'s idle capacity is available to you.'
+        : `${activeCount} other member${activeCount === 1 ? '' : 's'} requesting right now — idle capacity splits by contribution potential (uptime × measured speed).`;
+    }
+  } else {
+    setText('oc-share-now', '—');
+  }
   // Network right now (Dec 20 2026): live idle share of the pool and how
   // many nodes have a free slot — the "what is available to me at this
   // moment" context above the fair-share estimate.
@@ -697,6 +712,19 @@ function render(data) {
   // My stats block. The server already strips other owners' data, so this
   // is presentation, not enforcement.
   if (mySession && mySession.role !== 'admin') {
+    // Top overview metrics are network-wide and were previously left at
+    // their HTML placeholder zeros in the scoped view (Doug, Dec 22 2026:
+    // "all the numbers on top there are zeros for that user").
+    const onlineWorkers = (data.workers || []).length;
+    const ownOnline = (data.own_workers || []).filter(w => !w.paused).length;
+    setText('worker-count', onlineWorkers);
+    const workerTile = byId('worker-count');
+    if (workerTile && onlineWorkers > 0) {
+      workerTile.title = `Machines connected across the whole network right now — ${ownOnline} of ${onlineWorkers} ${ownOnline === 1 ? 'is' : 'are'} yours.`;
+    }
+    setText('waiting', data.waiting ?? 0);
+    setText('succeeded', data.counts?.succeeded ?? 0);
+    setText('preempts', data.counts?.preempts ?? 0);
     renderMyStats(data.my_stats);
     renderOwnerContribution(data.contribution);
     renderOwnerCapacity(data.capacity);

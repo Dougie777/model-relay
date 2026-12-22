@@ -592,17 +592,30 @@ fn delta_tokens(line: &str, usage: &mut StreamUsage) -> u64 {
     };
     let mut count = 0u64;
     for choice in choices {
-        let Some(content) = choice.get("delta").and_then(|delta| delta.get("content")) else {
+        let Some(delta) = choice.get("delta") else {
             continue;
         };
-        match content {
-            Value::String(text) if !text.is_empty() => count += 1,
-            Value::Array(parts) => {
-                count += parts.iter()
-                    .filter(|part| part.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()))
-                    .count() as u64;
+        // Thinking models (strata) stream reasoning tokens FIRST, in
+        // `delta.reasoning_content`, before any `delta.content` answer
+        // token. Counting only `content` made the worker's time-to-first-
+        // token swallow the whole thinking phase and left "generation
+        // time" as the short answer tail — while usage.completion_tokens
+        // still included the thinking tokens, so the derived decode speed
+        // was wildly inflated (502 tok/s on a ~25-100 tok/s box, Doug,
+        // Dec 22 2026). Reasoning deltas count as first/output tokens too.
+        for key in ["content", "reasoning_content", "reasoning"] {
+            let Some(content) = delta.get(key) else {
+                continue;
+            };
+            match content {
+                Value::String(text) if !text.is_empty() => count += 1,
+                Value::Array(parts) => {
+                    count += parts.iter()
+                        .filter(|part| part.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()))
+                        .count() as u64;
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     count
@@ -610,7 +623,23 @@ fn delta_tokens(line: &str, usage: &mut StreamUsage) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{valid_server, worker_endpoint};
+    use super::{delta_tokens, valid_server, worker_endpoint, StreamUsage};
+
+    #[test]
+    fn reasoning_deltas_count_as_output_tokens() {
+        // Thinking models stream reasoning_content before content; it must
+        // count, or time-to-first-token lands after the whole thinking
+        // phase and the derived decode speed is inflated.
+        let mut usage = StreamUsage::default();
+        let think = r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking..."}}]}"#;
+        assert_eq!(delta_tokens(think, &mut usage), 1, "reasoning delta counts");
+        let answer = r#"data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}"#;
+        assert_eq!(delta_tokens(answer, &mut usage), 1, "content delta counts");
+        let empty = r#"data: {"choices":[{"index":0,"delta":{"content":""}}]}"#;
+        assert_eq!(delta_tokens(empty, &mut usage), 0, "empty delta ignored");
+        let done = "data: [DONE]";
+        assert_eq!(delta_tokens(done, &mut usage), 0, "[DONE] ignored");
+    }
 
     #[test]
     fn root_urls_map_to_worker_path() {

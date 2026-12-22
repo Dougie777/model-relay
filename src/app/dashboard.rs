@@ -307,6 +307,38 @@ fn capacity_estimate(owner_score: f64, network_availability_total: f64,
     )
 }
 
+/// Live Open Network Capacity estimate for one owner (Doug, Dec 22 2026):
+/// the share of the network's currently-idle capacity they could use RIGHT
+/// NOW. The competition set is the members ACTUALLY holding active requests
+/// — not every member's score — so with nobody else requesting the whole
+/// idle capacity is available (100%); when others request, idle capacity is
+/// split by availability score (contribution potential: uptime × measured
+/// speed). Estimate only — the scheduler remains the source of truth, and
+/// earned credits keep their separate guaranteed priority.
+/// Returns (share_now, est_tok_s, est_workers, est_slots, competitors).
+fn open_capacity_estimate(owner_score: f64, competitor_scores: &[f64],
+                           available_tok_s: f64, workers_available: usize,
+                           available_slots: usize) -> (f64, f64, f64, f64, usize) {
+    let share_now = if competitor_scores.is_empty() {
+        1.0
+    } else {
+        let total: f64 = owner_score + competitor_scores.iter().sum::<f64>();
+        if total > 0.0 {
+            (owner_score / total).min(1.0)
+        } else {
+            // No scores on either side: split evenly among the requesters.
+            1.0 / (competitor_scores.len() + 1) as f64
+        }
+    };
+    (
+        share_now,
+        share_now * available_tok_s,
+        share_now * workers_available as f64,
+        share_now * available_slots as f64,
+        competitor_scores.len(),
+    )
+}
+
 /// Owner-level time allocation from the per-worker timing aggregates the
 /// core status carries (see `scheduling::Timing`). Pure math over worker
 /// JSON, split out for testability: sums measured job time across the
@@ -536,20 +568,33 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "pct": uptime.pct,
         },
     }));
-    // Real-time capacity estimate (Dec 19 2026): "how many tokens and how
-    // many workers are available to me right now". This is an ESTIMATE, not a
-    // reservation: the owner's proportional share of the network's currently
-    // idle capacity, mirroring the Capacity Allowance rule that share follows
-    // the time-normalized availability score. Throughput comes from measured
-    // speeds of real chat jobs (not benchmark probes). Actual access is still
-    // governed by the contribution gate and scheduler.
+    // Real-time capacity estimate (Dec 19 2026, revised Dec 22): "how many
+    // tokens and how many workers are available to me right now". Two views:
+    // the standing availability share (score ÷ every member's scores) and
+    // the "right now" share over the members ACTUALLY requesting — nobody
+    // else requesting means the whole idle capacity is available (Doug,
+    // Dec 22: "if nobody else is using the servers it should show the
+    // entire network capacity is available to me"). Estimates ride on the
+    // right-now share; the scheduler stays the source of truth and earned
+    // credits keep their separate guaranteed priority.
     let capacity = state.core.capacity();
     let owner_score = state.core.availability.score(name);
     let network_availability: f64 = state.core.availability.scores().values().sum();
-    let (share, est_tok_s, est_workers, est_slots) = capacity_estimate(
+    let (share, _static_tok_s, _static_workers, _static_slots) = capacity_estimate(
         owner_score, network_availability, capacity.available_tok_s,
         capacity.workers_available, capacity.available_slots,
     );
+    let competitors: Vec<String> = state.core.active_requesters().into_iter()
+        .filter(|member| member != name)
+        .collect();
+    let competitor_scores: Vec<f64> = competitors.iter()
+        .map(|member| state.core.availability.score(member))
+        .collect();
+    let (share_now, est_tok_s, est_workers, est_slots, active_requesters) =
+        open_capacity_estimate(
+            owner_score, &competitor_scores, capacity.available_tok_s,
+            capacity.workers_available, capacity.available_slots,
+        );
     object.insert("capacity".to_string(), json!({
         "network": {
             "workers_online": capacity.workers_online,
@@ -566,6 +611,8 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "availability_score": owner_score,
             "network_availability_total": network_availability,
             "share": share,
+            "share_now": share_now,
+            "active_requesters": active_requesters,
             "estimated_available_tok_s": est_tok_s,
             "estimated_workers_available": est_workers,
             "estimated_available_slots": est_slots,
@@ -1002,7 +1049,7 @@ pub async fn set_cooldown(State(state): State<AppState>, headers: HeaderMap,
 
 #[cfg(test)]
 mod tests {
-    use super::{capacity_estimate, owner_time_allocation};
+    use super::{capacity_estimate, open_capacity_estimate, owner_time_allocation};
     use serde_json::{json, Value};
 
     /// Worker JSON shaped exactly like the core status payload (timing +
@@ -1189,6 +1236,39 @@ mod tests {
         assert_eq!(tok_s, 0.0);
         assert_eq!(workers, 0.0);
         assert_eq!(slots, 0.0);
+    }
+
+    #[test]
+    fn open_capacity_estimate_sole_requester_gets_everything() {
+        // Doug, Dec 22 2026: "if nobody else is using the servers it should
+        // show the entire network capacity is available to me."
+        let (share, tok_s, workers, slots, n) = open_capacity_estimate(5.0, &[], 100.0, 4, 8);
+        assert!((share - 1.0).abs() < 1e-9, "no competitors -> 100%");
+        assert!((tok_s - 100.0).abs() < 1e-9);
+        assert!((workers - 4.0).abs() < 1e-9);
+        assert!((slots - 8.0).abs() < 1e-9);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn open_capacity_estimate_splits_by_availability_among_requesters() {
+        // One other requester with 3x my contribution potential: I see a
+        // quarter of the idle capacity, they three quarters.
+        let (share, tok_s, workers, slots, n) =
+            open_capacity_estimate(10.0, &[30.0], 100.0, 4, 8);
+        assert!((share - 0.25).abs() < 1e-9, "share is score/(my+their score)");
+        assert!((tok_s - 25.0).abs() < 1e-9);
+        assert!((workers - 1.0).abs() < 1e-9);
+        assert!((slots - 2.0).abs() < 1e-9);
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn open_capacity_estimate_no_scores_anywhere_splits_evenly() {
+        // Neither side has availability history: equal split, never NaN or 0.
+        let (share, _tok, _w, _s, n) = open_capacity_estimate(0.0, &[0.0, 0.0], 60.0, 3, 6);
+        assert!((share - 1.0 / 3.0).abs() < 1e-9, "even split among requesters");
+        assert_eq!(n, 2);
     }
 
     #[test]

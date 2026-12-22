@@ -1448,6 +1448,11 @@ async fn owner_login_and_scoped_status() {
     let share = owner_cap["share"].as_f64().expect("share is numeric");
     assert!((0.0..=1.0).contains(&share), "share stays within [0, 1]");
     assert_eq!(share, 0.0, "no availability history yet -> zero share");
+    // Right-now share (Dec 22 2026): with nobody else requesting, the whole
+    // idle capacity is available — 100% even before any score exists.
+    let share_now = owner_cap["share_now"].as_f64().expect("share_now is numeric");
+    assert_eq!(share_now, 1.0, "no active requesters -> full idle capacity");
+    assert_eq!(owner_cap["active_requesters"].as_u64(), Some(0));
     assert_eq!(owner_cap["estimated_available_tok_s"].as_f64(), Some(0.0));
     assert_eq!(owner_cap["estimated_workers_available"].as_f64(), Some(0.0));
     assert_eq!(owner_cap["estimated_available_slots"].as_f64(), Some(0.0));
