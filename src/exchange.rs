@@ -26,8 +26,9 @@
 //!   EXCHANGE_MAX_ENTRIES, pruned oldest-first). Pruning bounds the audit
 //!   log only — it NEVER affects balances, because totals are maintained
 //!   independently of entries. `recent` is the audit view.
-//! - Legacy purchased/permanent credits are a SEPARATE system and are
-//!   deliberately not referenced, converted, or merged here.
+//! - Contribution-ledger spendable credits are folded into the same credit
+//!   path via `reserve_with_credit` (extra credit line on the hold), so all
+//!   earned credits are spendable through one reservation mechanism.
 //!
 //! Each completed exchange is stored as TWO entries sharing one
 //! `exchange_id` (the relay lease id): a provider-side entry and a
@@ -416,9 +417,18 @@ impl ExchangeStore {
     /// spendable negative; `Err("invalid_credits")` on non-positive or
     /// non-finite input (garbage in, never a hold).
     pub fn reserve(&self, owner: &str, credits: f64) -> Result<Reservation, &'static str> {
+        self.reserve_with_credit(owner, credits, 0.0)
+    }
+
+    /// Same as [`Self::reserve`] with an extra spendable credit line: the
+    /// hold may draw on `balance + extra_spendable` (e.g. the contribution
+    /// ledger's spendable credits, folded into the unified earned-credits
+    /// number). Negative/non-finite extra is ignored.
+    pub fn reserve_with_credit(&self, owner: &str, credits: f64, extra_spendable: f64) -> Result<Reservation, &'static str> {
         if !credits.is_finite() || credits <= 0.0 {
             return Err("invalid_credits");
         }
+        let extra = if extra_spendable.is_finite() && extra_spendable > 0.0 { extra_spendable } else { 0.0 };
         let mut inner = self.lock();
         let now = now();
         // Crash safety: stale holds (job dead, never released) free balance.
@@ -438,7 +448,7 @@ impl ExchangeStore {
             .map(|r| r.credits)
             .sum();
         // Epsilon: float sums of clean credit values can drift by ~1e-13.
-        if credits > balance - outstanding + 1e-9 {
+        if credits > balance + extra - outstanding + 1e-9 {
             return Err("insufficient_balance");
         }
         let reservation = Reservation {

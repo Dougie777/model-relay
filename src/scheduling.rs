@@ -103,8 +103,6 @@ pub enum Allocation {
     /// Under contention this is the normal admission path for credit
     /// holders: they claim capacity before the general class.
     Credit,
-    /// Legacy permanent-credit entitlement (kept separate, uncapped).
-    Legacy,
 }
 
 /// Per-caller live bookkeeping for allocation control (spec: aggregate all of
@@ -185,8 +183,6 @@ enum Admit {
     /// credit-class entitlement) with a held reservation id (double-spend
     /// safe).
     Credit(String),
-    /// Legacy permanent-credit entitlement (separate system, kept).
-    Legacy,
     /// Capped for now: queue instead of taking a slot.
     Wait,
 }
@@ -1834,8 +1830,6 @@ impl RelayCore {
                                                                                 Allocation::Avail, None, &mut core)),
                                 Admit::Credit(rid) => Choice::Lease(self.lease_locked(session.clone(), worker,
                                                                                       Allocation::Credit, Some(rid), &mut core)),
-                                Admit::Legacy => Choice::Lease(self.lease_locked(session.clone(), worker,
-                                                                                 Allocation::Legacy, None, &mut core)),
                                 Admit::Wait => Choice::Wait,
                             }
                         }
@@ -1972,16 +1966,16 @@ impl RelayCore {
             if (load.credit as f64) < effective {
                 let est = estimate_request_credits(session);
                 // Spend check keys off the single canonical earned-credits
-                // number (design §5.3).
+                // number (design §5.3), with the contribution-ledger
+                // spendable part folded in as a credit line on the
+                // reservation hold (fold: one credit path for all holders).
                 if self.earned_credits(caller) >= est {
-                    if let Ok(res) = self.exchange.reserve(caller, est) {
+                    let ledger_spendable = self.ledger.owner(caller)
+                        .map(|o| o.spendable()).unwrap_or(0.0);
+                    if let Ok(res) = self.exchange.reserve_with_credit(caller, est, ledger_spendable) {
                         return Admit::Credit(res.id);
                     }
                 }
-            }
-            // Legacy permanent credits stay a separate, uncapped entitlement.
-            if self.ledger.owner(caller).map(|o| o.spendable() > 0.0).unwrap_or(false) {
-                return Admit::Legacy;
             }
             return Admit::Wait;
         }
@@ -2014,23 +2008,18 @@ impl RelayCore {
         if (load.avail as f64) < effective {
             return Admit::Avail;
         }
-        // Legacy permanent credits stay a separate, uncapped entitlement (spec §6).
-        if self.ledger.owner(caller).map(|o| o.spendable() > 0.0).unwrap_or(false) {
-            return Admit::Legacy;
-        }
         Admit::Wait
     }
 
     /// True when a credit holder can actually take a lease if one is free:
-    /// the credit reservation spend check (canonical earned credits + the
-    /// exchange hold) or the kept-separate legacy entitlement. Prevents a
-    /// bump that could not be followed by an admission.
+    /// the unified earned-credits spend check (exchange balance + ledger
+    /// spendable − outstanding holds). Prevents a bump that could not be
+    /// followed by an admission.
     fn credit_can_admit(&self, caller: &str, session: &Session) -> bool {
         let est = estimate_request_credits(session);
-        if self.earned_credits(caller) >= est && self.exchange.spendable(caller) >= est {
-            return true;
-        }
-        self.ledger.owner(caller).map(|o| o.spendable() > 0.0).unwrap_or(false)
+        let ledger_spendable = self.ledger.owner(caller).map(|o| o.spendable()).unwrap_or(0.0);
+        self.earned_credits(caller) >= est
+            && self.exchange.spendable(caller) + ledger_spendable >= est
     }
 
     /// Pick the bump victim for an earned-credit arrival (§5.2): the most
@@ -3750,9 +3739,10 @@ mod contribution_tests {
         core.caller_load.insert("carol".to_string(), load(0, 1));
         f.core.waiting.store(1, Ordering::Relaxed);
         let d = f.core.admit("carol", &session("carol"), &core);
-        // Contribution spendable holds no exchange reservation, so the credit
-        // class admits it through the kept-separate legacy entitlement.
-        assert!(matches!(d, Admit::Credit(_) | Admit::Legacy), "got {d:?}");
+        // Folded model: contribution-ledger spendable credits ride through
+        // the same credit reservation path (extra credit line on the hold),
+        // so a ledger-only holder gets a real Admit::Credit reservation.
+        assert!(matches!(d, Admit::Credit(_)), "got {d:?}");
         assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait));
     }
 
