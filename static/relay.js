@@ -90,6 +90,19 @@ function applyRole(role, owner) {
   byId('capacity').hidden = !admin;
   byId('nav-contribution').hidden = !admin;
   byId('contribution').hidden = !admin;
+  // Admin-only Communication logs panel (collapsed by default) — scoped
+  // users never see it; /api/comms would reject them anyway.
+  byId('nav-comms').hidden = !admin;
+  byId('comms').hidden = !admin;
+  // Role change also resets the admin-only critical banner (hidden until the
+  // admin render path paints a non-empty "critical" array).
+  if (!admin) {
+    const critBanner = byId('critical-banner');
+    if (critBanner) {
+      critBanner.hidden = true;
+      critBanner.replaceChildren();
+    }
+  }
   // Key owner select: scoped users create keys for themselves only.
   byId('key-owner').hidden = !admin;
   byId('identity-line').textContent = owner
@@ -706,6 +719,237 @@ function openChatWindow(workerId, workerName) {
     'width=560,height=760,menubar=no,toolbar=no');
 }
 
+// --- Admin-only: critical-failure banner + communication logs (Dec 22) ---
+// Backend contract: admin /api/status gains "critical": [{ts, client, model,
+// excerpt, attempts:[{worker,reason,ms,ts}], first_ts, last_ts}] (absent for
+// non-admin sessions and when no incidents); workers[] rows gain
+// "hang_failures" for every role (may be absent on old payloads -> "—");
+// GET /api/comms?worker=<name> (admin session) returns the per-backend
+// request/reply log, newest first, max 200. Everything below renders only
+// from the admin branch of render()/applyRole — scoped users never execute
+// it and their payloads carry none of the fields.
+
+// Local HH:MM (banner headline rows) / HH:MM:SS (expanded detail, comms).
+function clockText(ts, withSeconds = false) {
+  const date = new Date(Number(ts) * 1000);
+  const two = n => String(n).padStart(2, '0');
+  if (isNaN(date.getTime())) return '—';
+  return `${two(date.getHours())}:${two(date.getMinutes())}`
+    + (withSeconds ? `:${two(date.getSeconds())}` : '');
+}
+
+function incidentClient(incident) {
+  const client = Number(incident?.client);
+  return Number.isFinite(client) && incident?.client != null
+    ? `Client ${incident.client}` : 'unknown';
+}
+
+function attemptText(attempt) {
+  const ms = Number(attempt?.ms);
+  return `${attempt?.worker || '—'} — ${attempt?.reason || '—'} — `
+    + (Number.isFinite(ms) ? `${Math.round(ms).toLocaleString()} ms` : '—');
+}
+
+// All text goes through textContent — excerpt/model/reason are user content.
+// Expanded incidents survive the 3s status re-render: the open/closed state
+// is tracked by a stable key (client|model|first attempt) instead of DOM
+// state, which renderCriticalBanner rebuilds on every poll.
+const critExpandedKeys = new Set();
+
+function critKey(incident) {
+  return `${incident?.client ?? 'unknown'}|${incident?.model ?? ''}|${incident?.first_ts ?? incident?.ts ?? ''}`;
+}
+
+function buildCriticalIncident(incident) {
+  const block = document.createElement('article');
+  block.className = 'crit-incident';
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'crit-toggle';
+  const open = critExpandedKeys.has(critKey(incident));
+  toggle.setAttribute('aria-expanded', String(open));
+  const headLine = document.createElement('span');
+  headLine.className = 'crit-head-line';
+  headLine.textContent = `${incidentClient(incident)} · ${incident?.model || '—'} · ${clockText(incident?.ts)}`;
+  const chevron = document.createElement('span');
+  chevron.className = 'crit-chevron';
+  chevron.textContent = open ? '▾' : '▸';
+  toggle.append(headLine, chevron);
+  const excerpt = document.createElement('p');
+  excerpt.className = 'crit-excerpt';
+  excerpt.textContent = `“${incident?.excerpt || ''}”`;
+  const attempts = document.createElement('p');
+  attempts.className = 'crit-attempts';
+  attempts.textContent = (Array.isArray(incident?.attempts) ? incident.attempts : [])
+    .map(attemptText).join('   ·   ');
+  // Expanded detail: full per-attempt timing and the first/last-seen window.
+  const detail = document.createElement('div');
+  detail.className = 'crit-detail';
+  detail.hidden = !open;
+  const detailList = document.createElement('ul');
+  for (const attempt of (Array.isArray(incident?.attempts) ? incident.attempts : [])) {
+    const item = document.createElement('li');
+    item.textContent = `${attemptText(attempt)} @ ${clockText(attempt?.ts, true)}`;
+    detailList.append(item);
+  }
+  const span = document.createElement('p');
+  span.className = 'crit-span';
+  const first = Number(incident?.first_ts);
+  const last = Number(incident?.last_ts);
+  span.textContent = [
+    Number.isFinite(first) ? `first attempt ${clockText(first, true)}` : '',
+    Number.isFinite(last) ? `last attempt ${clockText(last, true)}` : '',
+  ].filter(Boolean).join(' · ');
+  detail.append(detailList, span);
+  toggle.addEventListener('click', () => {
+    const key = critKey(incident);
+    const openNow = detail.hidden;
+    if (openNow) critExpandedKeys.add(key);
+    else critExpandedKeys.delete(key);
+    detail.hidden = !openNow;
+    toggle.setAttribute('aria-expanded', String(openNow));
+    chevron.textContent = openNow ? '▾' : '▸';
+  });
+  block.append(toggle, excerpt, attempts, detail);
+  return block;
+}
+
+function renderCriticalBanner(critical) {
+  const banner = byId('critical-banner');
+  if (!banner) return;
+  const incidents = Array.isArray(critical) ? critical : [];
+  banner.replaceChildren();
+  if (!incidents.length) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  const head = document.createElement('p');
+  head.className = 'crit-head';
+  head.textContent = `CRITICAL FAILURE — ${incidents.length} `
+    + `${incidents.length === 1 ? 'query' : 'queries'} failed on multiple servers`;
+  banner.append(head);
+  for (const incident of incidents) banner.append(buildCriticalIncident(incident));
+}
+
+// Communication logs: fetched ONLY when the panel is opened or refreshed —
+// never on the 3s status poll. Non-admin sessions hit the admin-gate
+// rejection; that shows as an inline error, never a crash.
+let commsOpened = false;
+
+function updateCommsFilter(workers) {
+  const select = byId('comms-worker');
+  if (!select) return;
+  const names = (Array.isArray(workers) ? workers : [])
+    .map(worker => worker?.name).filter(name => typeof name === 'string' && name);
+  const fingerprint = names.join('\n');
+  if (select.dataset.workers === fingerprint) return;
+  const previous = select.value;
+  select.dataset.workers = fingerprint;
+  select.replaceChildren(new Option('All backends', ''),
+    ...names.map(name => new Option(name, name)));
+  if (names.includes(previous)) select.value = previous;
+}
+
+async function loadComms() {
+  const content = byId('comms-content');
+  const tbody = byId('comms-rows');
+  if (!content || content.hidden || !tbody) return;
+  setText('comms-error', '');
+  tbody.replaceChildren(emptyRow('Loading…', 7));
+  const worker = byId('comms-worker')?.value || '';
+  try {
+    const response = await api(`/api/comms${worker ? `?worker=${encodeURIComponent(worker)}` : ''}`,
+      { signal: AbortSignal.timeout(8000) });
+    const data = await response.json();
+    renderCommsEntries(Array.isArray(data?.entries) ? data.entries : []);
+    const note = byId('comms-note');
+    if (note) {
+      const kept = Number(data?.kept);
+      note.textContent = Number.isFinite(kept)
+        ? `${Math.round(kept)} ${kept === 1 ? 'entry' : 'entries'} kept (newest first, max 200)` : '';
+    }
+  } catch (error) {
+    // Admin-gate rejection (401/403) lands here: inline message, no crash.
+    tbody.replaceChildren();
+    setText('comms-error', error.message || 'Could not load communication logs.');
+  }
+}
+
+// Rows are clickable: an inline detail row (request + reply <pre>) is
+// inserted right after the clicked row; opening one collapses the previous.
+function renderCommsEntries(entries) {
+  const tbody = byId('comms-rows');
+  if (!tbody) return;
+  tbody.replaceChildren();
+  if (!entries.length) {
+    tbody.append(emptyRow('No communication entries kept for this backend.', 7));
+    return;
+  }
+  for (const entry of entries) {
+    const tr = document.createElement('tr');
+    tr.className = 'comms-row';
+    tr.title = 'Click to show the request and reply contents';
+    const cells = [
+      clockText(entry?.ts, true),
+      entry?.client != null && Number.isFinite(Number(entry.client))
+        ? `Client ${entry.client}` : '—',
+      String(entry?.model ?? '—'),
+      String(entry?.attempt ?? '—'),
+      String(entry?.outcome ?? '—'),
+      Number.isFinite(Number(entry?.ms)) ? Math.round(Number(entry.ms)).toLocaleString() : '—',
+      String(entry?.worker ?? '—'),
+    ];
+    for (const text of cells) tr.insertCell().textContent = text;
+    const detail = document.createElement('tr');
+    detail.className = 'comms-detail-row';
+    detail.hidden = true;
+    const detailCell = detail.insertCell();
+    detailCell.colSpan = 7;
+    const wrap = document.createElement('div');
+    wrap.className = 'comms-detail';
+    for (const [label, value] of [['Request', entry?.request], ['Reply', entry?.reply]]) {
+      const heading = document.createElement('p');
+      heading.className = 'comms-detail-label';
+      heading.textContent = label;
+      const pre = document.createElement('pre');
+      pre.textContent = value == null || value === '' ? '(empty)' : String(value);
+      wrap.append(heading, pre);
+    }
+    detailCell.append(wrap);
+    tr.addEventListener('click', () => {
+      const open = detail.hidden;
+      for (const other of tbody.querySelectorAll('tr.comms-detail-row:not([hidden])')) {
+        other.hidden = true;
+      }
+      detail.hidden = !open;
+    });
+    tbody.append(tr, detail);
+  }
+}
+
+function setCommsOpen(open) {
+  const content = byId('comms-content');
+  const toggle = byId('comms-toggle');
+  if (!content || !toggle) return;
+  content.hidden = !open;
+  const refresh = byId('comms-refresh');
+  if (refresh) refresh.hidden = !open;
+  toggle.textContent = open ? 'Hide logs' : 'Show logs';
+  toggle.setAttribute('aria-expanded', String(open));
+  if (open && !commsOpened) {
+    commsOpened = true;
+    loadComms();
+  }
+}
+
+byId('comms-toggle')?.addEventListener('click', () =>
+  setCommsOpen(Boolean(byId('comms-content')?.hidden)));
+byId('comms-refresh')?.addEventListener('click', () => loadComms());
+byId('comms-worker')?.addEventListener('change', () => {
+  if (!byId('comms-content')?.hidden) loadComms();
+});
+
 function render(data) {
   lastStatus = data;
   // Per-user view: hide admin-only panels for scoped users and render the
@@ -733,6 +977,14 @@ function render(data) {
     // own machines flagged first.
     const workers = [...(data.own_workers || []), ...(data.other_workers || [])];
     renderWorkerTable(workers, data);
+    // No trace of the admin-only critical banner for scoped users: their
+    // payload carries no "critical" field, and this clears any stale DOM
+    // left in the tab by a previous admin session. Presentation only.
+    const critBanner = byId('critical-banner');
+    if (critBanner) {
+      critBanner.hidden = true;
+      critBanner.replaceChildren();
+    }
     // Prompt cache view for scoped users: list every machine they own plus the
     // servers handling their requests — shown even with zero cache activity so
     // the section is never silently empty.
@@ -757,6 +1009,16 @@ function render(data) {
   setText('succeeded', data.counts?.succeeded ?? 0);
   setText('preempts', data.counts?.preempts ?? 0);
   renderWorkerTable(workers, data);
+  // Admin-only surfaces: the critical-failure banner (only when the payload
+  // carries a non-empty "critical" array) and the Communication logs panel.
+  renderCriticalBanner(data.critical);
+  updateCommsFilter(workers);
+  if (mySession && mySession.role === 'admin') {
+    const commsSection = byId('comms');
+    if (commsSection) commsSection.hidden = false;
+    const commsNav = byId('nav-comms');
+    if (commsNav) commsNav.hidden = false;
+  }
   renderOwners(data.owners || []);
   renderKeys(data.keys || [], data.owners || []);
   renderLedger(data.ledger);
@@ -859,16 +1121,30 @@ function renderWorkerTable(workers, data) {
         + (known && known.key ? `\nCache key: ${known.key}` : '');
       nameCell.append(document.createTextNode(' '), chip);
     }
+    // Cumulative failed attempts attributed to this backend — public to every
+    // role; "—" when the field is absent (old relay payloads).
+    const hangCell = document.createElement('span');
+    const hang = worker.hang_failures;
+    if (hang == null) {
+      hangCell.textContent = '—';
+      hangCell.title = 'Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs) — not reported by this relay version';
+    } else {
+      const hangCount = Number(hang);
+      hangCell.className = 'hang-count' + (Number.isFinite(hangCount) && hangCount > 0 ? ' nonzero' : '');
+      hangCell.textContent = Number.isFinite(hangCount) ? String(Math.max(0, Math.round(hangCount))) : '—';
+      hangCell.title = 'Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs)';
+    }
     return row([
       nameCell, worker.owner, modelsCell,
       `${worker.busy} / ${worker.slots}`, lastCell,
       speedCell(worker.prefill_avg, 'Prompt tokens ÷ time-to-first-token, last 10 chat jobs'),
       speedCell(worker.raw_avg, 'Completion tokens ÷ generation time (prompt processing excluded) — the machine\'s raw decode speed'),
       speedCell(worker.effective_avg, 'Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on', true),
+      hangCell,
       pill,
     ]);
   });
-  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 10));
+  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 11));
   byId('worker-rows').replaceChildren(...workerRows);
 }
 

@@ -238,3 +238,39 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 .key-gs-code pre{margin:0;min-width:0;padding:11px 12px;background:#f8faf7;border:1px solid var(--line);border-radius:9px;overflow-x:auto;font-size:12px;line-height:1.5;color:var(--ink)}
 .key-gs-code code{white-space:pre}
 #key-getstarted .copy-dyn{flex:none}
+
+/* ---- Admin-only: critical-failure banner (Dec 22) ---- */
+/* #critical-banner sits at the very top of the dashboard (above the metrics
+   row) and only the admin render path ever un-hides it. */
+#critical-banner{border:1px solid #f0b6b1;border-left:4px solid #b3261e;border-radius:12px;background:#fdecec;padding:15px 18px;display:grid;gap:11px;min-width:0}
+#critical-banner .crit-head{margin:0;color:#b3261e;font-weight:700;font-size:15px;letter-spacing:-.02em}
+#critical-banner .crit-incident{border:1px solid #f0b6b1;border-radius:9px;background:#fff;padding:10px 13px;display:grid;gap:7px;min-width:0}
+#critical-banner .crit-toggle{display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;padding:0;border:0;background:none;color:var(--ink);font-weight:630;font-size:13px;text-align:left}
+#critical-banner .crit-toggle:hover{color:#b3261e}
+#critical-banner .crit-head-line{min-width:0;overflow-wrap:anywhere}
+#critical-banner .crit-chevron{color:#b3261e;flex:none;font-size:12px}
+#critical-banner .crit-excerpt{margin:0;font-size:13px;line-height:1.45;color:#4a1f1b;overflow-wrap:anywhere}
+#critical-banner .crit-attempts{margin:0;font-size:12px;line-height:1.55;color:var(--muted);overflow-wrap:anywhere}
+#critical-banner .crit-detail{border-top:1px dashed #f0b6b1;padding-top:8px;display:grid;gap:6px}
+#critical-banner .crit-detail ul{margin:0;padding-left:18px;font-size:12px;line-height:1.6;color:var(--muted)}
+#critical-banner .crit-detail li{overflow-wrap:anywhere}
+#critical-banner .crit-span{margin:0;font-size:12px;color:var(--muted)}
+
+/* ---- Admin-only: Communication logs panel (Dec 22) ---- */
+#comms .comms-controls{display:flex;flex-wrap:wrap;gap:9px;align-items:center;padding:14px 19px}
+#comms .comms-controls select{width:auto;min-width:180px;max-width:100%}
+#comms .comms-controls .secondary{flex:none}
+#comms #comms-error{padding:0 19px;margin:0}
+#comms #comms-error:empty{display:none}
+#comms .table-wrap tr.comms-row{cursor:pointer}
+#comms .table-wrap tr.comms-row:hover td{background:#f6faf4}
+#comms tr.comms-detail-row td{white-space:normal}
+#comms .comms-detail{display:grid;gap:8px;background:#f8faf7;border:1px solid var(--line);border-radius:9px;padding:12px 13px;min-width:0}
+#comms .comms-detail-label{margin:0;font-size:11px;font-weight:680;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+#comms .comms-detail pre{margin:0;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 11px;font-size:12px;line-height:1.5;color:var(--ink)}
+#comms .comms-note{margin:0;padding:10px 19px 14px;font-size:12px;color:var(--muted)}
+#comms .comms-note:empty{display:none}
+
+/* Worker-table "Failed" column (all roles): cumulative failed attempts. */
+.hang-count{font-variant-numeric:tabular-nums}
+.hang-count.nonzero{color:#b3261e;font-weight:650}

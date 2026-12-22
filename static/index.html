@@ -121,6 +121,7 @@
         <a href="#mystats" id="nav-mystats" hidden>My stats</a>
         <a href="#cache">Prompt cache</a>
         <a href="#workers">Workers</a>
+        <a href="#comms" id="nav-comms" hidden>Comm logs</a>
         <a href="#owners" id="nav-owners">Owners</a>
         <a href="#keys">Keys &amp; usage</a>
         <a href="#ledger" id="nav-ledger">Contributions</a>
@@ -132,6 +133,7 @@
       <button id="logout" class="ghost" type="button">Sign out</button>
     </aside>
     <main id="overview">
+      <div id="critical-banner" hidden></div>
       <header class="page-header">
         <div><h1>Overview</h1><p id="identity-line">Owner-prioritized capacity and request activity</p></div>
         <span class="connection" id="connection" role="status">Connecting</span>
@@ -269,9 +271,25 @@
       <section id="workers" class="panel">
         <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span><button id="rediscover-vision" type="button" class="secondary" title="Re-probe every worker backend for vision support">Rediscover vision</button></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th title="Prompt tokens ÷ time-to-first-token, last 10 chat jobs">Prefill tok/s</th><th title="Completion tokens ÷ generation time (prompt processing excluded) — the machine's raw decode speed">Raw tok/s</th><th class="effective" title="Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s</th><th>Status</th></tr></thead>
+          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th title="Prompt tokens ÷ time-to-first-token, last 10 chat jobs">Prefill tok/s</th><th title="Completion tokens ÷ generation time (prompt processing excluded) — the machine's raw decode speed">Raw tok/s</th><th class="effective" title="Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s</th><th title="Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs)">Failed</th><th>Status</th></tr></thead>
           <tbody id="worker-rows"></tbody>
         </table></div>
+      </section>
+      <section id="comms" class="panel" hidden>
+        <header class="section-header"><h2>Communication logs</h2><span>Per-backend request and reply contents</span></header>
+        <div class="comms-controls">
+          <button id="comms-toggle" type="button" class="secondary" aria-expanded="false" aria-controls="comms-content">Show logs</button>
+          <select id="comms-worker" aria-label="Filter communication logs by backend"><option value="">All backends</option></select>
+          <button id="comms-refresh" type="button" class="secondary" hidden title="Fetch the log again for the selected backend">Refresh</button>
+        </div>
+        <p class="feedback" id="comms-error" role="status"></p>
+        <div id="comms-content" hidden>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Time</th><th>Client</th><th>Model</th><th>Attempt</th><th>Outcome</th><th>ms</th><th>Worker</th></tr></thead>
+            <tbody id="comms-rows"></tbody>
+          </table></div>
+          <p class="comms-note" id="comms-note"></p>
+        </div>
       </section>
       <section id="owners" class="panel">
         <header class="section-header"><h2>Owners</h2><span>Each owner routes to their own machines first</span></header>
