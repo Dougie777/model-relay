@@ -150,18 +150,12 @@
         <header class="section-header"><h2>My stats</h2><span>Your contribution and usage — only your data</span></header>
         <div class="stats-body">
           <div class="stat-group" id="owner-contribution" hidden>
-            <h3>Contribution &amp; exchange</h3>
+            <h3>Earned Credits &amp; contribution</h3>
             <div class="stat-row">
               <article><p>Availability score</p><strong id="oc-score">—</strong></article>
               <article title="Your time-normalized availability score ÷ every owner's scores — your proportional slice of network capacity. The score is normalized for the time since you joined (capped at 7 days), so new members are not penalized for the time before they joined."><p>Your share</p><strong id="oc-share">—</strong></article>
-              <article title="Permanent earned credits from the exchange ledger (supplied − consumed). Speed-weighted; never expires."><p>Exchange balance</p><strong id="oc-balance">—</strong></article>
+              <article title="Credits earned by contributing your machine to the network. They never expire. Spend them to use the network with priority."><p>Earned Credits</p><strong id="oc-earned">—</strong></article>
               <article><p>Status</p><strong id="oc-status">—</strong></article>
-            </div>
-            <div class="stat-row" style="margin-top:12px">
-              <article><p>Legacy spendable</p><strong id="oc-legacy">—</strong></article>
-              <article><p>Supplied (total)</p><strong id="oc-supplied">—</strong></article>
-              <article><p>Consumed (total)</p><strong id="oc-consumed">—</strong></article>
-              <article><p>Reserved</p><strong id="oc-reserved">—</strong></article>
             </div>
             <h3 style="margin:18px 0 12px">Uptime</h3>
             <div class="stat-row">
@@ -171,7 +165,7 @@
             </div>
             <p class="my-stats-note">Prorated over the time since you joined (capped at 7 days): time before you joined is never counted against you. Offline, paused, and suspended time counts as down.</p>
             <div id="oc-capacity-estimate" hidden>
-              <h3 style="margin:18px 0 12px">Network right now</h3>
+              <h3 style="margin:18px 0 12px">Open Network Capacity</h3>
               <div class="stat-row">
                 <article title="Share of the network's throughput that is free right now: available tok/s ÷ total tok/s (measured from real chat jobs, weighted by slots). Shows — until a chat job has been measured since the relay last restarted. When nobody else is requesting you can use all of the free capacity."><p>Network available</p><strong id="oc-net-idle">—</strong></article>
                 <article title="Machines with at least one free slot right now ÷ machines online. Your own machines are always available to you in addition to these."><p>Nodes available</p><strong id="oc-net-nodes">—</strong></article>
@@ -182,16 +176,16 @@
                 <article title="Your share × the workers with a free slot right now. Estimate only."><p>Estimated workers</p><strong id="oc-est-workers">—</strong></article>
                 <article title="Your share × the free slots across the network right now. Estimate only."><p>Estimated slots</p><strong id="oc-est-slots">—</strong></article>
               </div>
-              <p class="my-stats-note">Estimate, not a reservation: your availability share of the network's idle capacity at this moment. Your own machines are always available to you on top of this.</p>
+              <p class="my-stats-note">Estimate, not a reservation — earn credits for guaranteed priority when the network is busy; anyone can use Open Network Capacity (idle capacity now) shared by contribution.</p>
             </div>
-            <p class="explainer" style="padding-left:0;padding-right:0">Earned credits are permanent — earnings and spending accumulate and never expire. The availability score (7-day rolling) measures contribution potential and sets your Capacity Allowance: permission to use capacity, not currency — not transferable, not withdrawable. It is normalized for the time since you joined (capped at 7 days) so new members are not penalized for the time before they joined. <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
+            <p class="explainer" style="padding-left:0;padding-right:0">Earned Credits are permanent and never expire. Holding earned credits is guaranteed priority — you are never queued behind members without credits, and when multiple credit holders compete, access scales with your balance: a place in line, not a fixed quota. Anyone may also use Open Network Capacity (capacity idle right now) in proportion to their availability score, which is normalized for the time since they joined (capped at 7 days). <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
           </div>
           <div class="stat-group">
-            <h3>Credits &amp; surplus</h3>
+            <h3>Contribution credits</h3>
             <div class="stat-row">
-              <article title="Speed-weighted credits banked from your machines' contribution — not a raw token count."><p>Banked Token Credits</p><strong id="ms-credits">0</strong></article>
-              <article><p>Surplus allowance</p><strong id="ms-allowance">0</strong></article>
-              <article><p>Surplus drawn today</p><strong id="ms-drawn-today">0</strong></article>
+              <article title="Speed-weighted credits earned from your machines' contribution — not a raw token count."><p>Credits from contributions</p><strong id="ms-credits">0</strong></article>
+              <article><p>Extra allowance</p><strong id="ms-allowance">0</strong></article>
+              <article><p>Extra allowance used today</p><strong id="ms-drawn-today">0</strong></article>
             </div>
           </div>
           <div class="stat-group">
@@ -204,7 +198,7 @@
             <div class="stat-row" style="margin-top:12px">
               <article><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
               <article><p>Network bar (30d)</p><strong id="ms-bar">—</strong></article>
-              <article><p>Contribution rights</p><strong id="ms-fresh">—</strong></article>
+              <article><p>Contribution status</p><strong id="ms-fresh">—</strong></article>
             </div>
           </div>
           <div class="stat-group">
@@ -254,7 +248,7 @@
             <p class="my-stats-note">Measured on jobs where time-to-first-token was captured (streaming requests); totals cover your own servers only. Cache-read time isn&#39;t measured separately — cached tokens are served from the backend&#39;s prefix cache inside time-to-first-token, so the cache is shown as a hit rate, not a time slice. The work/overhead reconciliation times each completed request end-to-end at the relay (routing start → response fully relayed back) and subtracts the backend&#39;s own measured job time; the remainder is allocation, connection, queue, and transfer overhead.</p>
           </div>
           <p class="my-stats-note">Your own servers are always available to you — no credits needed.
-          Credits and surplus limits only apply when drawing on other members&#39; capacity.</p>
+          Earned credits priority applies only when drawing on other members&#39; capacity.</p>
         </div>
       </section>
       <section id="mission" class="panel">
@@ -262,7 +256,6 @@
         <div class="mission-copy">
           <p>OpenMyToken is an open network for sharing AI compute. Machines join the pool running a shared model backend &mdash; today that is Qwen 35B &mdash; and every request you send is matched to a machine that can serve it.</p>
           <p><strong>Swap your tokens.</strong> Use them at the same speed you contributed, trade down for more tokens at a slower speed, trade up for faster but fewer, or trade out to run several agents in parallel.</p>
-          <p><em>Note to self: design the token-value equation &mdash; token value scales with withdrawal speed tier. Contribute slow = cheap tokens; withdraw fast = fewer, premium tokens.</em></p>
         </div>
       </section>
       <section id="cache" class="panel">
@@ -341,8 +334,8 @@
         <header class="section-header"><h2>Token contributions</h2><span>Speed-weighted credits: machines at the network average earn 1 credit per token generated; faster machines earn more</span></header>
         <div class="stat-row">
           <article><p>Network speed bar (30-day avg)</p><strong id="ledger-bar">—</strong></article>
-          <article title="Speed-weighted credits banked across the whole network — not a raw token count."><p>Total Banked Token Credits</p><strong id="ledger-total">0</strong></article>
-          <article><p>Surplus drawn / generated</p><strong id="ledger-surplus">—</strong></article>
+          <article title="Speed-weighted credits earned across the whole network — not a raw token count."><p>Total contribution credits</p><strong id="ledger-total">0</strong></article>
+          <article><p>Extra allowance drawn / generated</p><strong id="ledger-surplus">—</strong></article>
           <article><p>Trial pool</p><strong id="ledger-trial">—</strong></article>
         </div>
         <div class="table-wrap"><table>
@@ -353,11 +346,11 @@
       <section id="contribution" class="panel" hidden>
         <header class="section-header"><h2>Contribution &amp; exchange</h2><span>Permanent earned credits · rolling availability scores</span></header>
         <div class="contribution-head">
-          <p class="explainer" id="contribution-explainer">Earned credits are permanent — earnings AND consumption accumulate and never expire. The availability score is a 7-day rolling measure of contribution potential; it sets Capacity Allowance — permission to use capacity, not currency (not transferable, not withdrawable). It is normalized for the time since the member joined (capped at 7 days) so new members are not penalized for the time before they joined.</p>
+          <p class="explainer" id="contribution-explainer">Earned Credits = exchange balance + contribution credits — one number per member, permanent and never expiring. The availability score is the 7-day rolling contribution measure used for Open Network Capacity sharing; it is normalized for the time since the member joined (capped at 7 days) so new members are not penalized for the time before they joined.</p>
           <div class="abuse-row" id="abuse-row" hidden></div>
         </div>
         <div class="table-wrap"><table>
-          <thead><tr><th>Owner</th><th>Availability</th><th>Uptime</th><th>Exchange balance</th><th>Supplied (total)</th><th>Consumed (total)</th><th>Reserved</th><th>Legacy spendable</th></tr></thead>
+          <thead><tr><th>Owner</th><th>Availability</th><th>Uptime</th><th>Earned Credits</th><th>Supplied (total)</th><th>Consumed (total)</th><th>Reserved</th></tr></thead>
           <tbody id="contribution-rows"></tbody>
         </table></div>
       </section>

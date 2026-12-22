@@ -320,7 +320,7 @@ function renderAdminContribution(contribution) {
   tbody.replaceChildren();
   const owners = Array.isArray(contribution.owners) ? contribution.owners : [];
   if (!owners.length) {
-    tbody.append(emptyRow('No contribution data yet.', 8));
+    tbody.append(emptyRow('No contribution data yet.', 7));
     return;
   }
   for (const owner of owners) {
@@ -330,15 +330,19 @@ function renderAdminContribution(contribution) {
     dot.title = owner.online ? 'Online' : 'Offline';
     name.append(dot, document.createTextNode(String(owner.owner ?? 'unknown')));
     const uptimePct = owner.uptime_pct == null ? NaN : Number(owner.uptime_pct);
+    const breakdown = owner.earned_breakdown && typeof owner.earned_breakdown === 'object'
+      ? owner.earned_breakdown : {};
+    const earnedCell = document.createElement('span');
+    earnedCell.textContent = fmtAmount(owner.earned_credits);
+    earnedCell.title = `Exchange: ${fmtAmount(breakdown.exchange)} + Contribution: ${fmtAmount(breakdown.contribution)}`;
     tbody.append(row([
       name,
       fmtNum(owner.availability_score, 1) ?? '—',
       Number.isFinite(uptimePct) ? `${Math.round(uptimePct)}%` : '—',
-      fmtAmount(owner.exchange_balance),
+      earnedCell,
       fmtAmount(owner.supplied_total),
       fmtAmount(owner.consumed_total),
       fmtAmount(owner.reserved),
-      fmtAmount(owner.legacy_spendable),
     ]));
   }
 }
@@ -347,19 +351,20 @@ function renderOwnerContribution(contribution) {
   const group = byId('owner-contribution');
   if (!group) return;
   const valid = contribution && typeof contribution === 'object' && !Array.isArray(contribution)
-    && contribution.exchange && typeof contribution.exchange === 'object';
+    && Number.isFinite(Number(contribution.earned_credits));
   if (!valid) {
     group.hidden = true;
     return;
   }
   group.hidden = false;
-  const exchange = contribution.exchange;
   setText('oc-score', fmtNum(contribution.availability_score, 1) ?? '—');
-  setText('oc-balance', fmtAmount(exchange.balance));
-  setText('oc-supplied', fmtAmount(exchange.supplied_total));
-  setText('oc-consumed', fmtAmount(exchange.consumed_total));
-  setText('oc-reserved', fmtAmount(exchange.reserved));
-  setText('oc-legacy', fmtAmount(contribution.legacy_spendable));
+  const breakdown = contribution.earned_breakdown && typeof contribution.earned_breakdown === 'object'
+    ? contribution.earned_breakdown : {};
+  const earned = byId('oc-earned');
+  if (earned) {
+    earned.textContent = fmtAmount(contribution.earned_credits);
+    earned.title = `Exchange: ${fmtAmount(breakdown.exchange)} · Contribution: ${fmtAmount(breakdown.contribution)}`;
+  }
   const status = byId('oc-status');
   if (status) {
     status.replaceChildren();
