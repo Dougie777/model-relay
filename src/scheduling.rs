@@ -264,6 +264,13 @@ pub struct Session {
     /// excerpt read this instead of walking the body under the core lock
     /// at drop time — the walk happens once, here, before any lock.
     pub request_text: String,
+    /// Opt-in per-request relay_stats SSE event (`x-relay-stats: 1`).
+    /// True only when the client sent the header; when the response is a
+    /// streaming chat completion (text/event-stream), one extra
+    /// `data: {"relay_stats":{...}}` event is emitted at the end of the
+    /// stream. False everywhere else, keeping the OpenAI-compatible
+    /// surface byte-for-byte unchanged for other clients.
+    pub stats_optin: bool,
 }
 
 impl Session {
@@ -280,7 +287,7 @@ impl Session {
         kind: JobKind,
     ) -> (Arc<Self>, mpsc::Receiver<Downstream>) {
         let (session, rx) = Self::with_pin(None, caller, key_id, min_context, preference,
-                                             cache_key, vision, model, body, kind);
+                                             cache_key, vision, model, body, kind, false);
         (session, rx)
     }
 
@@ -296,6 +303,7 @@ impl Session {
         model: String,
         body: serde_json::Value,
         kind: JobKind,
+        stats_optin: bool,
     ) -> (Arc<Self>, mpsc::Receiver<Downstream>) {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         // Signature + request excerpt are computed once, before the session
@@ -321,9 +329,46 @@ impl Session {
             attempts: AtomicU32::new(0),
             sig,
             request_text,
+            stats_optin,
         });
         (session, rx)
     }
+}
+
+/// Worker-selection timing recorded on each lease at assignment time
+/// (Feature D). Durations are milliseconds. `select_ms` is the TOTAL find
+/// time from request acceptance (reserve() entry) until the worker was
+/// assigned, INCLUDING any queue wait; `queue_ms` is the waiting-for-a-free
+/// worker portion (0.0 when one was immediately available); `cache_ms` is
+/// the WorkerRecord prefix/cache-matching time within selection (None when
+/// no matching ran — e.g. pinned routing or a body with no messages).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SelectionTiming {
+    pub select_ms: f64,
+    pub queue_ms: f64,
+    pub cache_ms: Option<f64>,
+}
+
+fn selection_timing(find_start: Instant, queue_ms: f64, cache_ms: Option<f64>) -> SelectionTiming {
+    SelectionTiming {
+        select_ms: find_start.elapsed().as_secs_f64() * 1000.0,
+        queue_ms,
+        cache_ms,
+    }
+}
+
+/// Per-request stats snapshot stashed on the lease when the worker's Stats
+/// frame arrives (Feature A: opt-in relay_stats SSE event).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RelayStatsSnapshot {
+    pub tokens: u64,
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub seconds: f64,
+    pub ttft_secs: Option<f64>,
+    pub queue_ms: Option<f64>,
+    pub select_ms: Option<f64>,
+    pub cache_ms: Option<f64>,
 }
 
 pub struct Lease {
@@ -352,6 +397,16 @@ pub struct Lease {
     /// completion Stats frame arrives (record_stats) and released here if the
     /// lease ends without stats (failure/abandon), so a hold can never leak.
     pub reservation: Mutex<Option<String>>,
+    /// Selection timing for this lease's assignment (Feature D). None for
+    /// leases created outside reserve() (probes, failover reissues).
+    pub selection: Option<SelectionTiming>,
+    /// True when the worker replied with a streaming content type
+    /// (`text/event-stream`). Gates the opt-in relay_stats event so
+    /// non-streaming responses never get an SSE event.
+    pub streaming: AtomicBool,
+    /// Snapshot of this lease's Stats frame (Feature A), set when the Stats
+    /// frame arrives; None until then.
+    pub stats_snapshot: Mutex<Option<RelayStatsSnapshot>>,
     /// Backend job seconds reported by the worker's Stats frame, stashed for
     /// relay-side lifecycle reconciliation when the lease completes cleanly
     /// (see RelayCore::record_lifecycle). None until the Stats frame arrives.
@@ -396,6 +451,9 @@ impl Lease {
             warm_score: AtomicUsize::new(0),
             allocation: Allocation::default(),
             reservation: Mutex::new(None),
+            selection: None,
+            streaming: AtomicBool::new(false),
+            stats_snapshot: Mutex::new(None),
             backend_secs: Mutex::new(None),
             stashed_headers: Mutex::new(None),
             outcome: Mutex::new(None),
@@ -503,6 +561,13 @@ pub struct WorkerState {
     /// Epoch-milliseconds of the last earned-credit bump preemption off this
     /// worker. Drives the per-worker bump cooldown (PREEMPT_COOLDOWN_SECS).
     last_preempt_ms: AtomicU64,
+    /// Most recent job assignment's selection timing (Feature D). Stored
+    /// under one mutex as Option<SelectionTiming> in ms (chosen over an
+    /// AtomicU64 microsecond counter so "never assigned" is a clean null
+    /// and cache_ms keeps its None-vs-0 distinction). Updated at assignment
+    /// in lease_locked; exposed as last_select_ms / last_queue_ms /
+    /// last_select_cache_ms in /api/status.
+    last_selection: Mutex<Option<SelectionTiming>>,
 }
 
 impl WorkerState {
@@ -536,6 +601,7 @@ impl WorkerState {
             cache_stats: Mutex::new(CacheStats::default()),
             timing: Mutex::new(Timing::default()),
             last_preempt_ms: AtomicU64::new(0),
+            last_selection: Mutex::new(None),
         }
     }
 
@@ -1415,13 +1481,18 @@ impl RelayCore {
 
     fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>,
                     allocation: Allocation, reservation: Option<String>,
-                    core: &mut Core) -> Arc<Lease> {
+                    core: &mut Core,
+                    selection: Option<SelectionTiming>) -> Arc<Lease> {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
         worker.last_request.store(epoch() as u64, Ordering::Relaxed);
         // Set allocation/reservation BEFORE wrapping in Arc (immutable there).
         let mut lease = Lease::new(session.clone(), worker.id.clone());
         lease.allocation = allocation;
+        lease.selection = selection;
+        if let Some(sel) = selection {
+            *worker.last_selection.lock().unwrap_or_else(|e| e.into_inner()) = Some(sel);
+        }
         // Comms capture: this lease's attempt ordinal (1 = first attempt)
         // and the worker's display name, both read in drop_lease when the
         // entry is emitted (the worker may be gone by then).
@@ -1848,6 +1919,13 @@ impl RelayCore {
     pub async fn reserve(&self, session: Arc<Session>, allow_preempt: bool, wait: Duration,
                          exclude: Option<String>) -> Result<Arc<Lease>, RelayError> {
         let deadline = tokio::time::Instant::now() + wait;
+        // Feature D selection timing: find_start is request acceptance into
+        // the scheduler; queue_ms accumulates only the waiting-for-a-slot
+        // portion; cache_ms accumulates prefix/cache matching time (None
+        // until ranking actually runs).
+        let find_start = Instant::now();
+        let mut queue_ms: f64 = 0.0;
+        let mut cache_ms: Option<f64> = None;
         // Bump guard §5.2 #5: at most one preemption per arriving request —
         // once this request has bumped a job it queues rather than bumping
         // again (no chain preemptions).
@@ -1901,7 +1979,8 @@ impl RelayCore {
                     match free {
                         Some(worker) => Some(Choice::Lease(
                             self.lease_locked(session.clone(), &worker,
-                                              Allocation::None, None, &mut core))),
+                                              Allocation::None, None, &mut core,
+                                              Some(selection_timing(find_start, queue_ms, cache_ms))))),
                         None => Some(Choice::Wait),
                     }
                 });
@@ -1969,6 +2048,7 @@ impl RelayCore {
                         rest.push(worker.clone());
                     }
                 }
+                let cache_started = Instant::now();
                 own.sort_by(|a, b| {
                     let (ka, kb) = (rank(a), rank(b));
                     ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
@@ -1977,6 +2057,13 @@ impl RelayCore {
                     let (ka, kb) = (rank(a), rank(b));
                     ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
                 });
+                // Prefix/cache-match timing only when there were incoming
+                // messages to match against (null otherwise, e.g. pinned
+                // routing or a body without messages).
+                if incoming.is_some() {
+                    let elapsed_ms = cache_started.elapsed().as_secs_f64() * 1000.0;
+                    cache_ms = Some(cache_ms.unwrap_or(0.0) + elapsed_ms);
+                }
                 if pinned_wait {
                     // Pinned sessions re-enter this loop on every wake-up;
                     // only the pinned worker's slot matters here.
@@ -1988,12 +2075,14 @@ impl RelayCore {
                         .cloned();
                     if let Some(worker) = free {
                         return Ok(self.lease_locked(session.clone(), &worker,
-                                                    Allocation::None, None, &mut core));
+                                                    Allocation::None, None, &mut core,
+                                                    Some(selection_timing(find_start, queue_ms, cache_ms))));
                     }
                 }
                 if let Some(worker) = own.iter().find(|w| w.free()) {
                     return Ok(self.lease_locked(session.clone(), worker,
-                                                Allocation::None, None, &mut core));
+                                                Allocation::None, None, &mut core,
+                                                Some(selection_timing(find_start, queue_ms, cache_ms))));
                 }
                 // Owner-priority preemption (Doug, Dec 18): when an owner's
                 // request arrives and their own nodes are busy, check whether
@@ -2066,7 +2155,8 @@ impl RelayCore {
                     // (their own machines routed above; preemption is unchanged).
                     match session.caller.as_deref() {
                         None => Choice::Lease(self.lease_locked(session.clone(), worker,
-                                                                Allocation::Avail, None, &mut core)),
+                                                                Allocation::Avail, None, &mut core,
+                                                                Some(selection_timing(find_start, queue_ms, cache_ms)))),
                         Some(caller) => {
                             // A bump just freed a slot for this credit holder:
                             // force the contended credit-class admission path
@@ -2079,9 +2169,11 @@ impl RelayCore {
                             };
                             match decision {
                                 Admit::Avail => Choice::Lease(self.lease_locked(session.clone(), worker,
-                                                                                Allocation::Avail, None, &mut core)),
+                                                                                Allocation::Avail, None, &mut core,
+                                                                                Some(selection_timing(find_start, queue_ms, cache_ms)))),
                                 Admit::Credit(rid) => Choice::Lease(self.lease_locked(session.clone(), worker,
-                                                                                      Allocation::Credit, Some(rid), &mut core)),
+                                                                                      Allocation::Credit, Some(rid), &mut core,
+                                                                                      Some(selection_timing(find_start, queue_ms, cache_ms)))),
                                 Admit::Wait => Choice::Wait,
                             }
                         }
@@ -2110,7 +2202,9 @@ impl RelayCore {
                     self.bump(&job).await;
                 }
                 Choice::Wait => {
+                    let wait_started = Instant::now();
                     let outcome = tokio::time::timeout_at(deadline, fut).await;
+                    queue_ms += wait_started.elapsed().as_secs_f64() * 1000.0;
                     self.waiting.fetch_sub(1, Ordering::Relaxed);
                     if outcome.is_err() {
                         return Err(RelayError::new(503, "workers_busy", "All matching worker slots are busy."));
@@ -2880,7 +2974,45 @@ impl RelayCore {
             WorkerFrame::Register { .. } => {}
             WorkerFrame::Stats { id, tokens, seconds, prompt_tokens, cached_tokens, ttft_secs } => {
                 if let Some(lease) = self.lookup(worker_id, &id) {
+                    let selection = lease.selection;
+                    let snapshot = RelayStatsSnapshot {
+                        tokens,
+                        prompt_tokens,
+                        cached_tokens,
+                        seconds,
+                        ttft_secs,
+                        queue_ms: selection.map(|s| s.queue_ms),
+                        select_ms: selection.map(|s| s.select_ms),
+                        cache_ms: selection.and_then(|s| s.cache_ms),
+                    };
+                    *lease.stats_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
                     self.record_stats(&lease, tokens, seconds, prompt_tokens, cached_tokens, ttft_secs);
+                    // Feature A: opt-in relay_stats SSE event. The worker sends
+                    // Stats before End, so this lands after every content chunk
+                    // (including the backend's data: [DONE]) and before the
+                    // stream closes. Only requests with `x-relay-stats: 1` on a
+                    // streaming response emit it; all other responses are
+                    // byte-for-byte unchanged.
+                    if lease.session.stats_optin && lease.streaming.load(Ordering::Relaxed) {
+                        let event = serde_json::json!({
+                            "relay_stats": {
+                                "tokens": snapshot.tokens,
+                                "prompt_tokens": snapshot.prompt_tokens,
+                                "cached_tokens": snapshot.cached_tokens,
+                                "seconds": snapshot.seconds,
+                                "ttft_secs": snapshot.ttft_secs,
+                                "queue_ms": snapshot.queue_ms,
+                                "select_ms": snapshot.select_ms,
+                                "cache_ms": snapshot.cache_ms,
+                            }
+                        });
+                        let line = format!("data: {event}\n\n").into_bytes();
+                        // Ignore send errors: the client may already be gone.
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            lease.session.tx.send(Downstream::Chunk(line)),
+                        ).await;
+                    }
                 }
             }
             WorkerFrame::Headers { id, status, content_type } => {
@@ -2906,6 +3038,7 @@ impl RelayCore {
                 lease.has_headers.store(true, Ordering::Relaxed);
                 let media = content_type.split(';').next().unwrap_or("")
                     .trim().to_ascii_lowercase();
+                lease.streaming.store(media == "text/event-stream", Ordering::Relaxed);
                 let status = status.clamp(100, 599);
                 // Headers-hold (Dec 22 2026): stash the worker's Headers
                 // frame on the lease instead of forwarding it. It is
@@ -3054,7 +3187,7 @@ impl RelayCore {
                 Some(w) if !w.closing.load(Ordering::Relaxed) => w.clone(),
                 _ => return,
             };
-            self.lease_locked(session.clone(), &target, Allocation::None, None, &mut core)
+            self.lease_locked(session.clone(), &target, Allocation::None, None, &mut core, None)
         };
         let command = { 
             let core = self.lock();
@@ -3316,6 +3449,7 @@ impl RelayCore {
             drop(known);
             let now_epoch = epoch() as u64;
             let failures = worker.failures.load(Ordering::Relaxed);
+            let last_selection = *worker.last_selection.lock().unwrap_or_else(|e| e.into_inner());
             let suspended_until = worker.suspended_until.load(Ordering::Relaxed);
             let suspended_remaining_secs = if suspended_until > now_epoch {
                 suspended_until - now_epoch
@@ -3373,6 +3507,13 @@ impl RelayCore {
                 // overhead). Cache-read time is not measured separately;
                 // see the cache.hit_rate above.
                 "timing": timing_json(&worker.timing_view()),
+                // Most recent assignment's selection timing (Feature D):
+                // select_ms is TOTAL find time incl. queue wait; queue_ms is
+                // its waiting portion; select_cache_ms is prefix/cache-match
+                // time (null when no matching ran). Null before first assign.
+                "last_select_ms": last_selection.map(|s| s.select_ms),
+                "last_queue_ms": last_selection.map(|s| s.queue_ms),
+                "last_select_cache_ms": last_selection.and_then(|s| s.cache_ms),
                 "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
@@ -4379,7 +4520,7 @@ mod contribution_tests {
     fn lease_on(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, session: Arc<Session>,
                 allocation: Allocation) -> Arc<Lease> {
         let mut c = core.lock();
-        core.lease_locked(session, worker, allocation, None, &mut c)
+        core.lease_locked(session, worker, allocation, None, &mut c, None)
     }
 
     /// §5.2 guard 1: never preempt a credit-class job — neither a lease
@@ -4763,5 +4904,182 @@ mod normalization_tests {
         core.record_stats(&lease, 1000, 20.0, None, None, None);
         let alice = core.ledger.owner("alice").unwrap();
         assert!((alice.credits - 1000.0).abs() < 1.0, "credits={}", alice.credits);
+    }
+}
+
+#[cfg(test)]
+mod stats_features_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("sched-stats-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn fixture(tag: &str) -> Arc<RelayCore> {
+        Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage: Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap()),
+            ledger: Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap()),
+            exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
+            availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
+            abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
+            preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
+            auto_pause_suspensions: 0,
+            changed: Notify::new(),
+        })
+    }
+
+    fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str) -> Arc<WorkerState> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        core.attach(WorkerState::new(
+            name.to_string(), owner.to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap()
+    }
+
+    fn chat_session(stats_optin: bool) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+        Session::with_pin(
+            None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat, stats_optin)
+    }
+
+    #[test]
+    fn assignment_records_last_selection_timing_on_worker_and_status() {
+        let core = fixture("sel-assign");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let timing = SelectionTiming { select_ms: 12.5, queue_ms: 4.25, cache_ms: Some(1.5) };
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, Some(timing))
+        };
+        assert_eq!(lease.selection.map(|s| s.select_ms), Some(12.5));
+        let last = *worker.last_selection.lock().unwrap();
+        assert_eq!(last.map(|s| s.queue_ms), Some(4.25));
+        let status = core.status();
+        let w = &status["workers"][0];
+        assert_eq!(w["last_select_ms"].as_f64(), Some(12.5));
+        assert_eq!(w["last_queue_ms"].as_f64(), Some(4.25));
+        assert_eq!(w["last_select_cache_ms"].as_f64(), Some(1.5));
+    }
+
+    #[tokio::test]
+    async fn reserve_stamps_total_select_time_and_zero_queue_when_immediate() {
+        let core = fixture("sel-reserve");
+        let _worker = attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(100), None).await.unwrap();
+        let timing = lease.selection.expect("reserve stamps selection timing");
+        assert!(timing.select_ms >= 0.0);
+        assert_eq!(timing.queue_ms, 0.0, "worker was immediately available");
+        assert!(timing.cache_ms.is_none(), "no messages => no matching ran");
+        let w = &core.status()["workers"][0];
+        assert!(w["last_select_ms"].is_number());
+        assert_eq!(w["last_queue_ms"].as_f64(), Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn reserve_records_queue_wait_inside_total_select_time() {
+        let core = fixture("sel-queue");
+        let _worker = attach_worker(&core, "alice", "w1");
+        let (s1, _r1) = chat_session(false);
+        let lease1 = core.reserve(s1, false, Duration::from_millis(100), None).await.unwrap();
+        let core2 = core.clone();
+        let lease_id = lease1.id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let mut c = core2.lock();
+            if let Some(l) = c.jobs.get(&lease_id).cloned() {
+                core2.drop_lease(&l, &mut c);
+            }
+        });
+        let (s2, _r2) = chat_session(false);
+        let lease2 = core.reserve(s2, false, Duration::from_millis(1000), None).await.unwrap();
+        let timing = lease2.selection.unwrap();
+        assert!(timing.queue_ms >= 10.0, "waited for the busy slot: {}", timing.queue_ms);
+        assert!(timing.select_ms >= timing.queue_ms, "select_ms is TOTAL find time (incl. queue)");
+    }
+
+    #[tokio::test]
+    async fn relay_stats_event_only_with_optin_and_streaming() {
+        // Opt-in + streaming => exactly one relay_stats event chunk.
+        let core = fixture("relay-stats");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, mut rx) = chat_session(true);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c,
+                Some(SelectionTiming { select_ms: 2.0, queue_ms: 0.0, cache_ms: None }))
+        };
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200,
+            content_type: "text/event-stream".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Stats {
+            id: lease.id.clone(), tokens: 42, seconds: 1.5,
+            prompt_tokens: Some(100), cached_tokens: Some(20), ttft_secs: Some(0.2) }).await;
+        let mut chunks = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            if let Downstream::Chunk(bytes) = item {
+                chunks.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        let events: Vec<&String> = chunks.iter().filter(|c| c.contains("relay_stats")).collect();
+        assert_eq!(events.len(), 1, "exactly one relay_stats event");
+        let event = events[0];
+        assert!(event.starts_with("data: {"), "SSE data frame: {event}");
+        assert!(event.ends_with("}\n\n"), "blank line terminates the event");
+        let payload: serde_json::Value =
+            serde_json::from_str(event.trim_start_matches("data: ").trim_end()).unwrap();
+        let stats = &payload["relay_stats"];
+        assert_eq!(stats["tokens"], 42);
+        assert_eq!(stats["prompt_tokens"], 100);
+        assert_eq!(stats["cached_tokens"], 20);
+        assert!((stats["seconds"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert!((stats["ttft_secs"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+        assert_eq!(stats["queue_ms"].as_f64(), Some(0.0));
+        assert!((stats["select_ms"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+        assert!(stats["cache_ms"].is_null(), "unmeasured cache_ms is null");
+
+        // Non-opt-in + streaming => no relay_stats chunk (byte-identical).
+        let core2 = fixture("relay-stats-nooptin");
+        let worker2 = attach_worker(&core2, "alice", "w2");
+        let (session2, mut rx2) = chat_session(false);
+        let lease2 = { let mut c = core2.lock();
+            core2.lease_locked(session2, &worker2, Allocation::None, None, &mut c, None) };
+        core2.route(&worker2.id, WorkerFrame::Headers {
+            id: lease2.id.clone(), status: 200,
+            content_type: "text/event-stream".to_string() }).await;
+        core2.route(&worker2.id, WorkerFrame::Stats {
+            id: lease2.id.clone(), tokens: 5, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        let mut saw_chunk = false;
+        while let Ok(item) = rx2.try_recv() {
+            if let Downstream::Chunk(_) = item { saw_chunk = true; }
+        }
+        assert!(!saw_chunk, "non-opt-in response must not get an extra chunk");
+
+        // Opt-in + non-streaming => no relay_stats chunk either.
+        let core3 = fixture("relay-stats-nonstream");
+        let worker3 = attach_worker(&core3, "alice", "w3");
+        let (session3, mut rx3) = chat_session(true);
+        let lease3 = { let mut c = core3.lock();
+            core3.lease_locked(session3, &worker3, Allocation::None, None, &mut c, None) };
+        core3.route(&worker3.id, WorkerFrame::Headers {
+            id: lease3.id.clone(), status: 200,
+            content_type: "application/json".to_string() }).await;
+        core3.route(&worker3.id, WorkerFrame::Stats {
+            id: lease3.id.clone(), tokens: 5, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        let mut saw_chunk3 = false;
+        while let Ok(item) = rx3.try_recv() {
+            if let Downstream::Chunk(_) = item { saw_chunk3 = true; }
+        }
+        assert!(!saw_chunk3, "non-streaming response must not get an SSE event");
     }
 }

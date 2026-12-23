@@ -313,9 +313,15 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
             }
         }
     }
+    // Opt-in per-request relay_stats SSE event: only the explicit
+    // `x-relay-stats: 1` header enables it; everything else is unchanged.
+    let stats_optin = headers.get("x-relay-stats")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
     let (session, rx) = Session::with_pin(
         pinned, caller, key_id, options.min_context, preference.clone(), cache_key, vision,
-        model.clone(), parsed, JobKind::Chat);
+        model.clone(), parsed, JobKind::Chat, stats_optin);
     let started = Instant::now();
     let lease = match state.core.reserve(session.clone(), allow_preempt,
                                          crate::scheduling::WAIT, None).await {
