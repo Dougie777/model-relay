@@ -711,6 +711,92 @@ function activitySpeedCell(item) {
   return cell;
 }
 
+// Humanized selection timing (ms): under 1000 ms stays as-is with one decimal;
+// at/above 1000 rolls to seconds — mirrors the fmtRate threshold pattern.
+function fmtMs(value) {
+  if (!Number.isFinite(value) || value < 0) return null;
+  if (value >= 1000) {
+    const s = value / 1000;
+    return `${s % 1 === 0 ? s.toFixed(0) : s.toFixed(1)} s`;
+  }
+  return `${value.toFixed(1)} ms`;
+}
+
+// "Find" cell: worker-selection time (acceptance -> assignment, includes any
+// queue wait). Older relay payloads lack select_ms — render "—" instead of
+// breaking the row, per the graceful-degradation contract.
+function activityFindCell(item) {
+  const cell = document.createElement('span');
+  const select = item.select_ms;
+  const text = fmtMs(select);
+  if (text == null) {
+    cell.textContent = '—';
+    cell.title = 'Not measured — failed request or older relay';
+    return cell;
+  }
+  cell.textContent = text;
+  let title = `Time to find a worker for this request: ${text} total`;
+  const queue = item.queue_ms;
+  if (queue != null && Number.isFinite(queue) && Number.isFinite(select)) {
+    const selecting = Math.max(0, select - queue);
+    title += ` (${fmtMs(queue)} waiting for a free node, ${fmtMs(selecting)} selecting)`;
+  }
+  cell.title = title;
+  return cell;
+}
+
+// Worker-table "Find" cells: selection timing for that worker's most recent
+// job. Public per-worker data — shown to every role; "—" when absent.
+function workerFindCell(worker) {
+  const cell = document.createElement('span');
+  const select = worker.last_select_ms;
+  const text = fmtMs(select);
+  if (text == null) {
+    cell.textContent = '—';
+    cell.title = 'Not measured — no job assigned yet or older relay';
+    return cell;
+  }
+  cell.textContent = text;
+  let title = 'Time to select this worker for its most recent job';
+  const queue = worker.last_queue_ms;
+  if (queue != null && Number.isFinite(queue) && Number.isFinite(select)) {
+    const selecting = Math.max(0, select - queue);
+    title += ` (${fmtMs(queue)} waiting, ${fmtMs(selecting)} selecting)`;
+  }
+  cell.title = title;
+  return cell;
+}
+
+function workerCacheCell(worker) {
+  const cell = document.createElement('span');
+  const cache = worker.last_select_cache_ms;
+  const text = (cache != null && Number.isFinite(cache) && cache > 0) ? fmtMs(cache) : null;
+  if (text == null) {
+    cell.textContent = '—';
+    cell.title = 'No cached-prefix lookup measured for this worker\'s most recent job';
+    return cell;
+  }
+  cell.textContent = text;
+  cell.title = 'Time to find the cached prefix on this worker for its most recent job';
+  return cell;
+}
+
+// "Find" cell: time spent finding the cached prefix for this request.
+// Null or zero (no cache hit measured) renders "—".
+function activityCacheCell(item) {
+  const cell = document.createElement('span');
+  const cache = item.cache_ms;
+  const text = (cache != null && Number.isFinite(cache) && cache > 0) ? fmtMs(cache) : null;
+  if (text == null) {
+    cell.textContent = '—';
+    cell.title = 'No cache lookup measured for this request';
+    return cell;
+  }
+  cell.textContent = text;
+  cell.title = 'Time to find the cached prefix on the worker';
+  return cell;
+}
+
 // Prompt-cache table: one row per worker with hit streak, token-weighted
 // hit rate, tokens reused, and a Chat button that opens a standalone window
 // pinned to that backend. Numbers update on every dashboard refresh (2s).
@@ -1053,8 +1139,9 @@ function render(data) {
       item.worker || '—',
       tag(String(item.status), item.status >= 300 ? 'warning' : ''),
       `${(item.ms || 0).toLocaleString()} ms`,
+      activityFindCell(item), activityCacheCell(item),
     ]));
-    if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 8));
+    if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 10));
     byId('activity-rows').replaceChildren(...activityRows);
     updateModels();
     return;
@@ -1087,8 +1174,9 @@ function render(data) {
     item.worker || '—',
     tag(String(item.status), item.status >= 300 ? 'warning' : ''),
     `${(item.ms || 0).toLocaleString()} ms`,
+    activityFindCell(item), activityCacheCell(item),
   ]));
-  if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 8));
+  if (!activityRows.length) activityRows.push(emptyRow('Completed requests will appear here.', 10));
   byId('activity-rows').replaceChildren(...activityRows);
   updateModels();
 }
@@ -1206,6 +1294,7 @@ function renderWorkerTable(workers, data) {
     const tr = row([
       nameCell, worker.owner, modelsCell,
       `${worker.busy} / ${worker.slots}`, lastCell,
+      workerFindCell(worker), workerCacheCell(worker),
       speedCell(worker.prefill_avg, 'Prompt tokens ÷ time-to-first-token, last 10 chat jobs'),
       speedCell(worker.raw_avg, 'Completion tokens ÷ generation time (prompt processing excluded) — the machine\'s raw decode speed'),
       speedCell(worker.effective_avg, 'Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on', true),
@@ -1216,7 +1305,7 @@ function renderWorkerTable(workers, data) {
     if (!isAdmin) tr.lastElementChild.hidden = true;
     return tr;
   });
-  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 11));
+  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 13));
   byId('worker-rows').replaceChildren(...workerRows);
 }
 
