@@ -21,7 +21,7 @@ use crate::exchange::ExchangeStore;
 
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
-pub const JOB: Duration = Duration::from_secs(300);
+pub const JOB: Duration = Duration::from_secs(600);
 /// Bad-worker detection: consecutive failures that trigger suspension.
 pub const BAD_STRIKES: u32 = 3;
 /// How long a bad worker is suspended (out of routing) after BAD_STRIKES
