@@ -28,7 +28,8 @@ pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_own
                     reset_owner_password, dashboard_login, dashboard_owner_login,
                     signup_owner, dashboard_me, create_key, revoke_key,
                     verify_email, resend_verification, forgot_password, reset_password,
-                    toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision,
+                    toggle_worker_pause, reset_worker_stats, set_cooldown,
+                    rediscover_vision, reprobe_worker_vision,
                     signup_agent, verify_email_code, get_agent_key, comms_log};
 pub use release::{worker_release_manifest, release_binary};
 pub use worker::worker_upgrade;
@@ -245,6 +246,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/agent-key", post(get_agent_key))
         .route("/api/keys/{key_id}", delete(revoke_key))
         .route("/api/workers/{worker_id}/toggle", post(toggle_worker_pause))
+        .route("/api/workers/{worker_id}/reset-stats", post(reset_worker_stats))
         .route("/api/settings/cooldown", post(set_cooldown))
         .route("/api/workers/vision/rediscover", post(rediscover_vision))
         .route("/api/workers/{worker_id}/vision", post(reprobe_worker_vision))

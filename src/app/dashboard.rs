@@ -1011,6 +1011,18 @@ pub async fn toggle_worker_pause(State(state): State<AppState>, headers: HeaderM
     }
 }
 
+pub async fn reset_worker_stats(State(state): State<AppState>, headers: HeaderMap,
+                                Path(worker_id): Path<String>) -> Response {
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
+    }
+    if state.core.reset_worker_stats(&worker_id) {
+        (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+    } else {
+        error_response(RelayError::new(404, "not_found", "No such worker."))
+    }
+}
+
 pub async fn reprobe_worker_vision(State(state): State<AppState>, headers: HeaderMap,
                                    Path(worker_id): Path<String>,
                                    Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
