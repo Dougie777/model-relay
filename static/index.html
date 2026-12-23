@@ -276,7 +276,7 @@
       <section id="workers" class="panel">
         <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span><button id="rediscover-vision" type="button" class="secondary" title="Re-probe every worker backend for vision support">Rediscover vision</button></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th title="Prompt tokens ÷ time-to-first-token, last 10 chat jobs">Prefill tok/s</th><th title="Completion tokens ÷ generation time (prompt processing excluded) — the machine's raw decode speed">Raw tok/s</th><th class="effective" title="Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s</th><th title="Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs)">Failed</th><th>Status</th></tr></thead>
+          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th>Find worker</th><th>Find cache</th><th title="Prompt tokens ÷ time-to-first-token, last 10 chat jobs">Prefill tok/s</th><th title="Completion tokens ÷ generation time (prompt processing excluded) — the machine's raw decode speed">Raw tok/s</th><th class="effective" title="Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s</th><th title="Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs)">Failed</th><th>Status</th><th id="worker-stats-head" title="Reset a worker's accumulated measured stats (admin only)">Stats</th></tr></thead>
           <tbody id="worker-rows"></tbody>
         </table></div>
       </section>
@@ -412,7 +412,7 @@
       <section id="activity" class="panel">
         <header class="section-header"><h2>Recent requests</h2><span>Since relay startup</span></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Time</th><th>Model</th><th>Speed</th><th>Caller</th><th>Client</th><th>Worker</th><th>Status</th><th>Duration</th></tr></thead>
+          <thead><tr><th>Time</th><th>Model</th><th>Speed</th><th>Caller</th><th>Client</th><th>Worker</th><th>Status</th><th>Duration</th><th>Find worker</th><th>Find cache</th></tr></thead>
           <tbody id="activity-rows"></tbody>
         </table></div>
       </section>
