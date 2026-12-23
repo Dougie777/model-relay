@@ -39,12 +39,12 @@ and the SHA-256 of each file. Verify after downloading:
 
 ```powershell
 # Windows
-certutil -hashfile .\relay-worker-0.8.5-windows-x86_64.exe SHA256
+certutil -hashfile .\relay-worker-0.8.6-windows-x86_64.exe SHA256
 ```
 
 ```bash
 # Linux / macOS (chmod +x the binary first)
-sha256sum relay-worker-0.8.5-linux-x86_64
+sha256sum relay-worker-0.8.6-linux-x86_64
 ```
 
 Once running, the worker **updates itself** from this same manifest — checked
