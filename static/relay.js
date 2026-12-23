@@ -1314,7 +1314,7 @@ async function refresh() {
   refreshPending = true;
   const epoch = sessionEpoch;
   try {
-    const response = await api('/api/status', { signal: AbortSignal.timeout(5000) });
+    const response = await api('/api/status', { signal: AbortSignal.timeout(15000) });
     const data = await response.json();
     if (epoch !== sessionEpoch) return;
     // First paint with an existing session cookie: resolve identity/role so
