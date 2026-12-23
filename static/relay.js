@@ -94,6 +94,9 @@ function applyRole(role, owner) {
   // users never see it; /api/comms would reject them anyway.
   byId('nav-comms').hidden = !admin;
   byId('comms').hidden = !admin;
+  // Worker table Stats column (per-worker reset) is admin-only.
+  const statsHead = byId('worker-stats-head');
+  if (statsHead) statsHead.hidden = !admin;
   // Role change also resets the admin-only critical banner (hidden until the
   // admin render path paints a non-empty "critical" array).
   if (!admin) {
@@ -132,6 +135,16 @@ function emptyRow(text, columns) {
 
 function speed(value) {
   return value && value > 0 ? Number(value).toFixed(1) : '—';
+}
+
+// Humanized tok/s rate: one decimal below 1000, k at/above 1000.
+function fmtRate(value) {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  if (value >= 1000) {
+    const k = value / 1000;
+    return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
+  }
+  return value.toFixed(1);
 }
 
 // Speed cell with a hover tooltip; `emphasis` marks the Effective column
@@ -654,6 +667,50 @@ async function toggleWorker(workerId) {
   }
 }
 
+async function resetWorkerStats(workerId, name) {
+  if (!confirm(`Reset accumulated stats for ${name}?`)) return;
+  try {
+    await api(`/api/workers/${workerId}/reset-stats`, { method: 'POST' });
+    await refresh();
+  } catch (error) {
+    alert(error.message || 'Could not reset the worker stats.');
+  }
+}
+
+// Recent-requests cells. The preference (fast/slow) moved into the model
+// cell's tooltip; the Speed column shows measured tok/s when the relay
+// reports `tokens`/`secs`/`ttft`, and — for failed or older entries.
+function activityModelCell(item) {
+  const cell = document.createElement('span');
+  cell.textContent = item.model;
+  cell.title = `Preference: ${item.preference || '—'}`;
+  return cell;
+}
+
+function activitySpeedCell(item) {
+  const cell = document.createElement('span');
+  const tokens = item.tokens;
+  const secs = item.secs;
+  if (tokens == null || secs == null || !(tokens > 0) || !(secs > 0)) {
+    cell.textContent = '—';
+    cell.title = 'Not measured — failed request or older relay';
+    return cell;
+  }
+  const ttft = item.ttft;
+  const genSecs = ttft != null && ttft > 0 && secs > ttft ? secs - ttft : secs;
+  const rate = fmtRate(tokens / genSecs);
+  if (!rate) {
+    cell.textContent = '—';
+    cell.title = 'Not measured — failed request or older relay';
+    return cell;
+  }
+  cell.textContent = `${rate} tok/s`;
+  cell.title = genSecs === secs
+    ? `Measured: ${tokens} tokens over ${secs} s`
+    : `Measured: ${tokens} tokens over ${genSecs.toFixed(2)} s generation (${secs} s total − ${ttft} s TTFT)`;
+  return cell;
+}
+
 // Prompt-cache table: one row per worker with hit streak, token-weighted
 // hit rate, tokens reused, and a Chat button that opens a standalone window
 // pinned to that backend. Numbers update on every dashboard refresh (2s).
@@ -991,7 +1048,7 @@ function render(data) {
     renderCacheTable(workers);
     renderKeys(data.keys || [], []);
     const activityRows = (data.activity || []).map(item => row([
-      time.format(item.timestamp * 1000), item.model, item.preference,
+      time.format(item.timestamp * 1000), activityModelCell(item), activitySpeedCell(item),
       item.caller || 'guest', clientChip(item.client, item.cache_key),
       item.worker || '—',
       tag(String(item.status), item.status >= 300 ? 'warning' : ''),
@@ -1025,7 +1082,7 @@ function render(data) {
   renderCapacity(data.capacity);
   renderAdminContribution(data.contribution);
   const activityRows = (data.activity || []).map(item => row([
-    time.format(item.timestamp * 1000), item.model, item.preference,
+    time.format(item.timestamp * 1000), activityModelCell(item), activitySpeedCell(item),
     item.caller || 'guest', clientChip(item.client, item.cache_key),
     item.worker || '—',
     tag(String(item.status), item.status >= 300 ? 'warning' : ''),
@@ -1134,7 +1191,19 @@ function renderWorkerTable(workers, data) {
       hangCell.textContent = Number.isFinite(hangCount) ? String(Math.max(0, Math.round(hangCount))) : '—';
       hangCell.title = 'Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs)';
     }
-    return row([
+    // Admin-only per-worker stats reset (POST /api/workers/{id}/reset-stats).
+    const isAdmin = !mySession || mySession.role === 'admin';
+    const statsCell = document.createElement('span');
+    if (isAdmin) {
+      const reset = document.createElement('button');
+      reset.type = 'button';
+      reset.className = 'secondary';
+      reset.textContent = 'Reset';
+      reset.title = `Reset accumulated stats for ${worker.name}`;
+      reset.addEventListener('click', () => resetWorkerStats(worker.id, worker.name));
+      statsCell.append(reset);
+    }
+    const tr = row([
       nameCell, worker.owner, modelsCell,
       `${worker.busy} / ${worker.slots}`, lastCell,
       speedCell(worker.prefill_avg, 'Prompt tokens ÷ time-to-first-token, last 10 chat jobs'),
@@ -1142,7 +1211,10 @@ function renderWorkerTable(workers, data) {
       speedCell(worker.effective_avg, 'Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on', true),
       hangCell,
       pill,
+      statsCell,
     ]);
+    if (!isAdmin) tr.lastElementChild.hidden = true;
+    return tr;
   });
   if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 11));
   byId('worker-rows').replaceChildren(...workerRows);
