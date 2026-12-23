@@ -3421,6 +3421,25 @@ impl RelayCore {
     }
 
 
+    /// Admin-only per-worker stats reset (Feature C): clears the accumulated
+    /// / displayed statistics for ONE worker — speed samples + benchmark,
+    /// prefill samples, cache_stats totals (jobs, hits, token sums), timing
+    /// aggregates, the lifetime hang-failure counter, and the last-selection
+    /// timing. Deliberately does NOT touch in-flight job_count, connection
+    /// state, paused/suspended state (or strikes/backoff ladder), worker
+    /// identity/registration, or the prefix-cache record. A mid-job reset is
+    /// fine: new samples simply start fresh. Returns false for an unknown id.
+    pub fn reset_worker_stats(&self, worker_id: &str) -> bool {
+        let core = self.lock();
+        let Some(worker) = core.workers.get(worker_id) else { return false };
+        *worker.speed.lock().unwrap_or_else(|e| e.into_inner()) = Speed::default();
+        *worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner()) = CacheStats::default();
+        *worker.timing.lock().unwrap_or_else(|e| e.into_inner()) = Timing::default();
+        worker.hang_failures.store(0, Ordering::Relaxed);
+        *worker.last_selection.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        true
+    }
+
     pub fn toggle_pause(&self, worker_id: &str) -> Option<bool> {
         let core = self.lock();
         let worker = core.workers.get(worker_id)?;
@@ -5184,5 +5203,48 @@ mod stats_features_tests {
         let err = &core.status()["activity"][0];
         assert!(err["tokens"].is_null() && err["secs"].is_null() && err["ttft"].is_null());
         assert!(err["queue_ms"].is_null() && err["select_ms"].is_null() && err["cache_ms"].is_null());
+    }
+
+    #[test]
+    fn reset_stats_clears_speed_prefill_cache_timing_but_preserves_pause_and_jobs() {
+        let core = fixture("reset-stats");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c,
+                Some(SelectionTiming { select_ms: 1.0, queue_ms: 0.0, cache_ms: None }))
+        };
+        // Seed stats: one measured chat job + a lifetime hang failure.
+        core.record_stats(&lease, 100, 4.0, Some(500), Some(200), Some(1.0));
+        worker.hang_failures.store(3, Ordering::Relaxed);
+        assert!(worker.speed_view().2 > 0, "speed samples seeded");
+        assert!(worker.prefill_average().is_some(), "prefill samples seeded");
+        assert_eq!(worker.timing_view().jobs, 1);
+        assert_eq!(worker.cache_stats.lock().unwrap().jobs, 1);
+        // Pause state + in-flight job_count must survive the reset.
+        worker.paused.store(true, Ordering::Relaxed);
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 1);
+
+        assert!(core.reset_worker_stats(&worker.id));
+
+        let speed = worker.speed.lock().unwrap();
+        assert!(speed.benchmark.is_none() && speed.samples.is_empty() && speed.prefill.is_empty());
+        drop(speed);
+        assert!(worker.prefill_average().is_none());
+        let cache = worker.cache_stats.lock().unwrap();
+        assert_eq!(cache.jobs, 0);
+        assert_eq!(cache.prompt_tokens, 0);
+        assert_eq!(cache.cached_tokens, 0);
+        assert_eq!(cache.completion_tokens, 0);
+        assert_eq!(cache.backend_hits, 0);
+        drop(cache);
+        assert_eq!(worker.timing_view().jobs, 0);
+        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 0);
+        assert!(worker.last_selection.lock().unwrap().is_none());
+        assert!(worker.paused.load(Ordering::Relaxed), "pause state preserved");
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 1, "in-flight job_count preserved");
+        // Unknown worker id => false (404 at the HTTP layer).
+        assert!(!core.reset_worker_stats("no-such-worker"));
     }
 }
