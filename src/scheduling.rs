@@ -407,6 +407,9 @@ pub struct Lease {
     /// Snapshot of this lease's Stats frame (Feature A), set when the Stats
     /// frame arrives; None until then.
     pub stats_snapshot: Mutex<Option<RelayStatsSnapshot>>,
+    /// Activity-ring entry id correlated with this lease (Feature B); 0 when
+    /// no activity entry has been recorded for it yet.
+    pub activity_id: AtomicU64,
     /// Backend job seconds reported by the worker's Stats frame, stashed for
     /// relay-side lifecycle reconciliation when the lease completes cleanly
     /// (see RelayCore::record_lifecycle). None until the Stats frame arrives.
@@ -454,6 +457,7 @@ impl Lease {
             selection: None,
             streaming: AtomicBool::new(false),
             stats_snapshot: Mutex::new(None),
+            activity_id: AtomicU64::new(0),
             backend_secs: Mutex::new(None),
             stashed_headers: Mutex::new(None),
             outcome: Mutex::new(None),
@@ -974,6 +978,21 @@ pub struct Activity {
     pub status: u16,
     pub worker: String,
     pub ms: u64,
+    /// Monotonic activity-entry id (Feature B): assigned when the entry is
+    /// recorded, stored on the lease, and used to find/enrich this entry in
+    /// place when the job's Stats frame arrives. 0 = not assigned.
+    pub id: u64,
+    /// Completion tokens incl. reasoning from the Stats frame (null until
+    /// Stats arrives; entries without Stats keep null).
+    pub tokens: Option<u64>,
+    /// Total backend job seconds from the Stats frame.
+    pub secs: Option<f64>,
+    /// Time-to-first-token seconds from the Stats frame.
+    pub ttft: Option<f64>,
+    /// Selection timing carried from the lease (Feature D), ms.
+    pub queue_ms: Option<f64>,
+    pub select_ms: Option<f64>,
+    pub cache_ms: Option<f64>,
 }
 
 #[derive(Default)]
@@ -1001,6 +1020,8 @@ struct Core {
     turn: u64,
     counters: Counters,
     activity: VecDeque<Activity>,
+    /// Monotonic activity-entry id sequence (Feature B correlation).
+    activity_seq: u64,
     /// Per-caller live allocation bookkeeping (contribution system). Aggregates
     /// ALL of a member's connections: opening more connections never raises
     /// entitlement (spec). Entries are removed when a caller's load returns to
@@ -1680,6 +1701,8 @@ impl RelayCore {
         // (recorded when the lease completes cleanly — see record_lifecycle).
         // Stored unconditionally; sanity is enforced at reconciliation time.
         *lease.backend_secs.lock().unwrap_or_else(|e| e.into_inner()) = Some(seconds);
+        // Feature B: enrich the correlated activity-ring entry.
+        self.correlate_activity(lease, tokens, seconds, ttft);
         // Core level: the canonical effective speed for this call, computed
         // ONCE from the per-call core elements (tokens / FULL backend work
         // time = prefill + cache + inference). Every consumer downstream —
@@ -3332,7 +3355,7 @@ impl RelayCore {
         }
     }
 
-    pub fn record_completion(&self, entry: Activity, status: u16) {
+    pub fn record_completion(&self, mut entry: Activity, status: u16) -> u64 {
         let mut core = self.lock();
         core.counters.requests += 1;
         if (200..300).contains(&status) {
@@ -3340,9 +3363,36 @@ impl RelayCore {
         } else {
             core.counters.failed += 1;
         }
+        core.activity_seq += 1;
+        let id = core.activity_seq;
+        entry.id = id;
         core.activity.push_front(entry);
         while core.activity.len() > 24 {
             core.activity.pop_back();
+        }
+        id
+    }
+
+    /// Feature B: enrich the activity-ring entry correlated with `lease`
+    /// (the monotonic id stored on the lease when the entry was recorded)
+    /// with the job's Stats values and the lease's selection timing.
+    /// Last-write-wins is fine for failover edge cases; entries recorded
+    /// without a Stats frame keep their nulls.
+    fn correlate_activity(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64,
+                          ttft: Option<f64>) {
+        let id = lease.activity_id.load(Ordering::Relaxed);
+        if id == 0 {
+            return;
+        }
+        let sel = lease.selection;
+        let mut core = self.lock();
+        if let Some(entry) = core.activity.iter_mut().find(|entry| entry.id == id) {
+            entry.tokens = Some(tokens);
+            entry.secs = Some(seconds);
+            entry.ttft = ttft;
+            entry.queue_ms = sel.map(|s| s.queue_ms);
+            entry.select_ms = sel.map(|s| s.select_ms);
+            entry.cache_ms = sel.and_then(|s| s.cache_ms);
         }
     }
 
@@ -3531,6 +3581,9 @@ impl RelayCore {
             "timestamp": entry.timestamp, "model": entry.model, "preference": entry.preference,
             "caller": entry.caller, "client": entry.client, "cache_key": entry.cache_key,
             "status": entry.status, "worker": entry.worker, "ms": entry.ms,
+            // Feature B enriched fields (null until a Stats frame arrives).
+            "tokens": entry.tokens, "secs": entry.secs, "ttft": entry.ttft,
+            "queue_ms": entry.queue_ms, "select_ms": entry.select_ms, "cache_ms": entry.cache_ms,
         })).collect();
         // Per-model stats (multi-model normalization, Dec 20 2026): trailing-
         // window raw tokens/seconds/jobs + average speed + credit ratio +
@@ -5081,5 +5134,55 @@ mod stats_features_tests {
             if let Downstream::Chunk(_) = item { saw_chunk3 = true; }
         }
         assert!(!saw_chunk3, "non-streaming response must not get an SSE event");
+    }
+
+    #[test]
+    fn activity_entry_is_enriched_from_stats_and_selection_timing() {
+        let core = fixture("activity-enrich");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let timing = SelectionTiming { select_ms: 9.5, queue_ms: 3.25, cache_ms: Some(0.75) };
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, Some(timing))
+        };
+        // Record the activity entry (as api::record does when headers arrive).
+        let id = core.record_completion(Activity {
+            timestamp: epoch(), model: "m".into(), preference: "fast".into(),
+            caller: Some("alice".into()), client: None, cache_key: None,
+            status: 200, worker: worker.id.clone(), ms: 12,
+            id: 0, tokens: None, secs: None, ttft: None,
+            queue_ms: None, select_ms: None, cache_ms: None,
+        }, 200);
+        lease.activity_id.store(id, Ordering::Relaxed);
+        // Before Stats: the served entry keeps nulls for the enriched fields.
+        let before = core.status();
+        let a0 = &before["activity"][0];
+        assert!(a0["tokens"].is_null() && a0["secs"].is_null() && a0["ttft"].is_null());
+        assert!(a0["queue_ms"].is_null() && a0["select_ms"].is_null() && a0["cache_ms"].is_null());
+        // Stats frame arrives => the matching entry is enriched in place.
+        core.record_stats(&lease, 100, 4.0, Some(500), Some(200), Some(1.0));
+        let after = core.status();
+        let a = &after["activity"][0];
+        assert_eq!(a["tokens"], 100);
+        assert!((a["secs"].as_f64().unwrap() - 4.0).abs() < 1e-9);
+        assert!((a["ttft"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((a["select_ms"].as_f64().unwrap() - 9.5).abs() < 1e-9);
+        assert!((a["queue_ms"].as_f64().unwrap() - 3.25).abs() < 1e-9);
+        assert!((a["cache_ms"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        // Existing fields keep their names/values.
+        assert_eq!(a["worker"], worker.id);
+        assert_eq!(a["status"], 200);
+        // Entry recorded without Stats (e.g. an error) keeps nulls.
+        core.record_completion(Activity {
+            timestamp: epoch(), model: "m".into(), preference: "fast".into(),
+            caller: None, client: None, cache_key: None,
+            status: 502, worker: worker.id.clone(), ms: 1,
+            id: 0, tokens: None, secs: None, ttft: None,
+            queue_ms: None, select_ms: None, cache_ms: None,
+        }, 502);
+        let err = &core.status()["activity"][0];
+        assert!(err["tokens"].is_null() && err["secs"].is_null() && err["ttft"].is_null());
+        assert!(err["queue_ms"].is_null() && err["select_ms"].is_null() && err["cache_ms"].is_null());
     }
 }
