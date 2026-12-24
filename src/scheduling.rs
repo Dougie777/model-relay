@@ -4990,6 +4990,237 @@ mod contribution_tests {
         assert!(cmd_rx.try_recv().is_err(), "no Cancel frame was sent");
         assert_eq!(worker.job_count.load(Ordering::Relaxed), 1, "alice still running");
     }
+
+    /// Serializes the tests that mutate process-wide env vars (see the
+    /// ledger tests): cargo test runs tests in parallel threads, and the
+    /// affinity/hold windows are read from the environment at routing
+    /// time, so un-serialized mutation would flake the neighbours.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Feature 1: after the owner's own request uses their worker, a
+    /// different caller (and an anonymous guest) cannot have it while the
+    /// affinity window is live, even though the slot is idle; the owner
+    /// himself stays eligible.
+    #[tokio::test]
+    async fn owner_affinity_reserves_own_worker_for_owner() {
+        let _env = env_lock();
+        let f = fixture("affinity-own");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "aff-own-w1", 1);
+        // bob's own request leases the worker => the affinity window opens.
+        let (s_bob, _rb) = session_with_rx("bob");
+        let lease = f.core.reserve(s_bob, false, Duration::from_millis(100), None).await
+            .expect("owner leases own worker");
+        assert!(worker.owner_last_used_ms.load(Ordering::Relaxed) > 0,
+            "the owner's dispatch stamps owner_last_used_ms");
+        // Free the slot again, but keep the window live.
+        {
+            let mut c = f.core.lock();
+            f.core.drop_lease(&lease, &mut c);
+        }
+        // dave (a different caller) is excluded while the worker is idle.
+        let (s_dave, _rd) = session_with_rx("dave");
+        let outcome = f.core.reserve(s_dave, false, Duration::from_millis(100), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"),
+            "a guest caller is excluded from the owner's freshly-used worker");
+        // An anonymous guest (caller = None) is excluded too.
+        let (s_anon, _ra) = Session::new(
+            None, None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat);
+        let outcome = f.core.reserve(s_anon, false, Duration::from_millis(50), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.code == "workers_busy"),
+            "an anonymous guest is excluded from the owner's freshly-used worker");
+        // The owner himself remains eligible on his own machine.
+        let (s_bob2, _rb2) = session_with_rx("bob");
+        f.core.reserve(s_bob2, false, Duration::from_millis(100), None).await
+            .expect("the owner is always eligible on his own worker");
+    }
+
+    /// Feature 1: the affinity window expires — once
+    /// RELAY_OWNER_AFFINITY_SECS has elapsed, the guest is admitted again.
+    #[tokio::test]
+    async fn owner_affinity_expires() {
+        let _env = env_lock();
+        unsafe { std::env::set_var("RELAY_OWNER_AFFINITY_SECS", "1") };
+        let f = fixture("affinity-exp");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "aff-exp-w1", 1);
+        let (s_bob, _rb) = session_with_rx("bob");
+        let lease = f.core.reserve(s_bob, false, Duration::from_millis(100), None).await
+            .expect("owner leases own worker");
+        {
+            let mut c = f.core.lock();
+            f.core.drop_lease(&lease, &mut c);
+        }
+        // Inside the 1s window: the guest queues out.
+        let (s_dave, _rd) = session_with_rx("dave");
+        assert!(matches!(
+            f.core.reserve(s_dave, false, Duration::from_millis(50), None).await,
+            Err(ref e) if e.code == "workers_busy"),
+            "guest excluded inside the affinity window");
+        // Past the window: the guest is served on the (now idle) worker.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let (s_dave2, _rd2) = session_with_rx("dave");
+        let lease = f.core.reserve(s_dave2, false, Duration::from_secs(2), None).await
+            .expect("the affinity window expired => guest admitted");
+        assert_eq!(lease.worker, worker.id);
+        unsafe { std::env::remove_var("RELAY_OWNER_AFFINITY_SECS") };
+    }
+
+    /// Feature 2: an owner-recall preemption holds the victim worker's
+    /// freed slot for the preempting session. Phase A checks the hold's
+    /// eligibility rule directly (only the holding session may lease);
+    /// phase B drives a real preemption through reserve(): the hold is
+    /// stamped on the victim worker, a concurrent different-session
+    /// reserve cannot steal the slot when it frees, and the preemptor
+    /// consumes the hold with its lease.
+    #[tokio::test]
+    async fn preempt_hold_gives_freed_slot_to_the_preemptor() {
+        let _env = env_lock();
+        // --- Phase A: a live hold admits only the holding session. ---
+        let f = fixture("preempt-hold-a");
+        let (w2, _rx2) = add_worker_with_rx(&f, "bob", "hold-w2", 1);
+        let (s_carol, _rc) = session_with_rx("carol");
+        {
+            // Hold mutation happens under the core lock (its access rule).
+            let _guard = f.core.lock();
+            *w2.hold.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((s_carol.id.clone(), (epoch() * 1000.0) as u64 + 10_000));
+        }
+        let (s_dave, _rd) = session_with_rx("dave");
+        assert!(matches!(
+            f.core.reserve(s_dave, false, Duration::from_millis(100), None).await,
+            Err(ref e) if e.code == "workers_busy"),
+            "a different session cannot lease a held worker");
+        let held_lease = f.core.reserve(s_carol, false, Duration::from_millis(100), None).await
+            .expect("the holding session leases the held worker");
+        assert_eq!(held_lease.worker, w2.id);
+        assert!(w2.hold.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "the hold is consumed by the holding session's lease");
+        {
+            let mut c = f.core.lock();
+            f.core.drop_lease(&held_lease, &mut c);
+        }
+
+        // --- Phase B: a real owner-recall preemption sets the hold. ---
+        // A separate core: phase A's worker (also bob's, and free again)
+        // would otherwise serve bob's request outright.
+        let f = fixture("preempt-hold-b");
+        let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "hold-w1", 1);
+        // alice's borrowed job occupies bob's single slot.
+        let (s_alice, _ra) = session_with_rx("alice");
+        let victim = lease_on(&f.core, &worker, s_alice, Allocation::Avail);
+        // bob (the machine owner) arrives and preempts it.
+        let (s_bob, _rb) = session_with_rx("bob");
+        let bob_session_id = s_bob.id.clone();
+        let core = f.core.clone();
+        let task = tokio::spawn(async move {
+            core.reserve(s_bob, true, Duration::from_secs(3), None).await
+        });
+        let frame = tokio::time::timeout(Duration::from_secs(1), cmd_rx.recv()).await
+            .expect("cancel within 1s").expect("frame");
+        let ServerFrame::Cancel { id } = frame else { panic!("expected Cancel, got {frame:?}") };
+        assert_eq!(id, victim.id, "the borrowed job is the preemption victim");
+        // The freed slot is held for bob's session and is live.
+        {
+            let hold = worker.hold.lock().unwrap_or_else(|e| e.into_inner());
+            let (sid, until) = hold.as_ref().expect("hold set on the victim worker");
+            assert_eq!(sid, &bob_session_id, "the hold names the preempting session");
+            assert!(*until > (epoch() * 1000.0) as u64, "the hold window is live");
+        }
+        // A concurrent different-session reserve cannot take that worker
+        // while the hold is live.
+        let (s_carol2, _rc2) = session_with_rx("carol");
+        let carol_core = f.core.clone();
+        let carol = tokio::spawn(async move {
+            carol_core.reserve(s_carol2, false, Duration::from_millis(400), None).await
+        });
+        // Release the victim: the slot frees and wakes every waiter.
+        f.core.route(&worker.id, WorkerFrame::Cancelled { id }).await;
+        let lease = tokio::time::timeout(Duration::from_secs(2), task).await
+            .expect("preemptor gets the slot").expect("join")
+            .expect("the freed slot goes to the preemptor");
+        assert_eq!(lease.worker, worker.id);
+        assert_eq!(lease.allocation, Allocation::None);
+        assert!(worker.hold.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "the preemptor's lease consumed the hold");
+        // carol (a different session) could not steal the held slot.
+        let outcome = tokio::time::timeout(Duration::from_secs(2), carol).await
+            .expect("carol completes").expect("join");
+        assert!(matches!(outcome, Err(ref e) if e.code == "workers_busy"),
+            "a different session cannot take the held slot");
+    }
+
+    /// Feature 3: the preempt loop is bounded by the request's wait
+    /// deadline. The slot-hold is disabled (RELAY_PREEMPT_HOLD_SECS=0) so
+    /// freed slots really are stolen by parked guests — the pre-fix
+    /// steady state — and new victims keep arriving; without the deadline
+    /// gate the preemptor would loop until every guest was burned. With
+    /// the gate it stops preempting once its wait budget (100ms) is spent,
+    /// falls into Choice::Wait, and returns the 503 workers_busy.
+    #[tokio::test]
+    async fn preempt_loop_is_bounded_by_the_wait_deadline() {
+        let _env = env_lock();
+        unsafe { std::env::set_var("RELAY_PREEMPT_HOLD_SECS", "0") };
+        let f = fixture("preempt-deadline");
+        let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "pd-bob", 8);
+        // Eight borrowed jobs fill the worker's slots.
+        for _ in 0..8 {
+            let (s, _r) = session_with_rx("alice");
+            let _ = lease_on(&f.core, &worker, s, Allocation::Avail);
+        }
+        // The Cancel answerer: replies Cancelled 5ms after each Cancel, so
+        // each preempt cycle costs >= 5ms.
+        let answerer_core = f.core.clone();
+        let answerer_worker = worker.id.clone();
+        let answerer = tokio::spawn(async move {
+            while let Some(frame) = cmd_rx.recv().await {
+                if let ServerFrame::Cancel { id } = frame {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let _ = answerer_core
+                        .route(&answerer_worker, WorkerFrame::Cancelled { id }).await;
+                }
+            }
+        });
+        // Parked anonymous guests: each steals a freed slot exactly once
+        // (its lease then becomes the next preemption victim).
+        let mut guests = Vec::new();
+        for _ in 0..60 {
+            let (s, _r) = Session::new(
+                None, None, 0, "fast".to_string(), None, false,
+                "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat);
+            let core = f.core.clone();
+            guests.push(tokio::spawn(async move {
+                core.reserve(s, false, Duration::from_secs(10), None).await
+            }));
+        }
+        // bob (the owner) arrives with a 100ms wait budget.
+        let (s_bob, _rb) = session_with_rx("bob");
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(8),
+            f.core.reserve(s_bob, true, Duration::from_millis(100), None)).await
+            .expect("reserve is bounded by the wait deadline");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(8),
+            "the preempt loop is bounded, took {elapsed:?}");
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"),
+            "after the wait budget is spent the request stops preempting and 503s");
+        // The preemption counter stops growing once the deadline passed.
+        let preempts = f.core.lock().counters.preempts;
+        assert!(preempts >= 1, "at least one preempt happened before the deadline");
+        assert!(preempts < 60, "the deadline stopped the loop before the pool was burned");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(f.core.lock().counters.preempts, preempts,
+            "counters.preempts stops growing after the deadline");
+        answerer.abort();
+        for guest in guests {
+            guest.abort();
+        }
+        unsafe { std::env::remove_var("RELAY_PREEMPT_HOLD_SECS") };
+    }
 }
 
 #[cfg(test)]
