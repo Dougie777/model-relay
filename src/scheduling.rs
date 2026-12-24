@@ -109,6 +109,25 @@ fn owner_affinity_ms() -> u64 {
         .unwrap_or((OWNER_AFFINITY_SECS * 1000.0) as u64)
 }
 
+/// Preemption slot-hold (seconds, Dec 23 2026): when an owner-recall
+/// preemption frees a slot, the freed slot is held for the preempting
+/// session for this window — the queued waiters woken by notify_waiters
+/// cannot steal it before the preemptor re-acquires the core lock and
+/// re-scans. Overridable via the `RELAY_PREEMPT_HOLD_SECS` env var.
+pub const PREEMPT_HOLD_SECS: f64 = 5.0;
+
+/// The configured preemption slot-hold in milliseconds, read from
+/// `RELAY_PREEMPT_HOLD_SECS` when set (invalid values fall back to the
+/// default).
+fn preempt_hold_ms() -> u64 {
+    std::env::var("RELAY_PREEMPT_HOLD_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| (value * 1000.0) as u64)
+        .unwrap_or((PREEMPT_HOLD_SECS * 1000.0) as u64)
+}
+
 /// Suspension rounds without recovery before a worker is auto-paused
 /// (quarantined out of routing until a human un-pauses it). 0 disables.
 /// Set via RELAY_AUTO_PAUSE_SUSPENSIONS.
@@ -290,6 +309,11 @@ pub struct Session {
     /// stream. False everywhere else, keeping the OpenAI-compatible
     /// surface byte-for-byte unchanged for other clients.
     pub stats_optin: bool,
+    /// Stable per-request session identity (uuid). Powers the preemption
+    /// slot-hold: a worker whose slot was freed by an owner-recall
+    /// preemption is only eligible to this exact session while the hold
+    /// is live.
+    pub id: String,
 }
 
 impl Session {
@@ -349,6 +373,7 @@ impl Session {
             sig,
             request_text,
             stats_optin,
+            id: uuid::Uuid::new_v4().to_string(),
         });
         (session, rx)
     }
@@ -549,6 +574,11 @@ pub struct WorkerState {
     /// KV prefix cache. Refreshed at healthy completion too, so a long
     /// owner job anchors the window at completion, not dispatch.
     pub owner_last_used_ms: AtomicU64,
+    /// Preemption slot-hold: (session id, until epoch-ms). Set on the
+    /// victim's worker when an owner-recall preemption frees a slot, so
+    /// the freed slot can only be taken by the preempting session until
+    /// the hold expires. Accessed ONLY under the core lock.
+    pub hold: Mutex<Option<(String, u64)>>,
     /// Stable dashboard client number of the most recent request on this
     /// worker (0 = none yet).
     pub last_client: AtomicU32,
@@ -617,6 +647,7 @@ impl WorkerState {
             last_assigned: AtomicU64::new(0),
             last_request: AtomicU64::new(0),
             owner_last_used_ms: AtomicU64::new(0),
+            hold: Mutex::new(None),
             last_client: AtomicU32::new(0),
             cmd,
             closing: AtomicBool::new(false),
@@ -1545,6 +1576,14 @@ impl RelayCore {
         if session.caller.as_deref() == Some(worker.owner.as_str()) {
             worker.owner_last_used_ms.store((epoch() * 1000.0) as u64, Ordering::Relaxed);
         }
+        // Preemption slot-hold (Feature 2): a hold placed for this session
+        // (owner-recall preemption) is consumed by the lease.
+        {
+            let mut hold = worker.hold.lock().unwrap_or_else(|e| e.into_inner());
+            if hold.as_ref().is_some_and(|(sid, _)| sid == &session.id) {
+                *hold = None;
+            }
+        }
         // Set allocation/reservation BEFORE wrapping in Arc (immutable there).
         let mut lease = Lease::new(session.clone(), worker.id.clone());
         lease.allocation = allocation;
@@ -2088,6 +2127,21 @@ impl RelayCore {
                             && session.caller.as_deref() != Some(w.owner.as_str()))
                     })
                     .collect();
+                // Preemption slot-hold (Feature 2, Dec 23 2026): a worker
+                // whose slot was freed by an owner-recall preemption is
+                // held for the preempting session for PREEMPT_HOLD_SECS.
+                // The queued waiters woken by notify_waiters cannot steal
+                // the freed slot before the preemptor re-acquires the core
+                // lock; a held worker is only eligible to the holding
+                // session. Expired holds (until <= now) are absent.
+                let eligible: Vec<Arc<WorkerState>> = eligible.into_iter()
+                    .filter(|w| {
+                        let hold = w.hold.lock().unwrap_or_else(|e| e.into_inner());
+                        !matches!(hold.as_ref(),
+                            Some((sid, until))
+                                if *until > now_ms && sid.as_str() != session.id.as_str())
+                    })
+                    .collect();
                 // Prefix-match routing: score each eligible worker by the
                 // longest conversation prefix its last successful request
                 // shares with this one (from index zero, scope-checked).
@@ -2168,8 +2222,14 @@ impl RelayCore {
                 // other network nodes are available FIRST. Only preempt on
                 // the owner's own node if no other slot is free — this avoids
                 // displacing users unnecessarily when capacity exists elsewhere.
+                // Preempt-loop deadline (Feature 3, Dec 23 2026): the wait
+                // budget bounds preemption too. Once this request's wait
+                // deadline has passed it stops preempting/bumping and falls
+                // into Choice::Wait, where timeout_at returns the existing
+                // 503 workers_busy — every request is bounded by its wait.
                 let rest_free = rest.iter().find(|w| w.free());
-                let victim: Option<Arc<Lease>> = if allow_preempt && rest_free.is_none() {
+                let victim: Option<Arc<Lease>> = if allow_preempt && rest_free.is_none()
+                    && tokio::time::Instant::now() < deadline {
                     let mut found = None;
                     for worker in own.iter() {
                         let borrowed: Vec<Arc<Lease>> = core.jobs.values()
@@ -2207,6 +2267,8 @@ impl RelayCore {
                     && !bumped
                     && !session.preempted.load(Ordering::Relaxed)
                     && session.pinned.is_none()
+                    && session.kind == JobKind::Chat
+                    && tokio::time::Instant::now() < deadline
                 {
                     match session.caller.as_deref() {
                         Some(caller) if self.earned_credits(caller) > 0.0
@@ -2259,6 +2321,19 @@ impl RelayCore {
                 } else {
                     Choice::Wait
                 };
+                // Preemption slot-hold (Feature 2): the slot an owner-recall
+                // preemption frees belongs to the preempting session for
+                // PREEMPT_HOLD_SECS. Set here, under the core lock, before
+                // kill() runs: the waiters woken when the victim drops will
+                // re-scan and skip the held worker, while the preemptor
+                // itself (session.id matches) stays eligible and consumes
+                // the hold in lease_locked.
+                if let Choice::Preempt(job) = &choice {
+                    if let Some(worker) = core.workers.get(&job.worker) {
+                        *worker.hold.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((session.id.clone(), now_ms + preempt_hold_ms()));
+                    }
+                }
                 // Queue accounting: a Wait choice (no free slot, or capped by
                 // allocation control) bumps the waiting counter, bounded by
                 // MAX_WAITING. The paired decrement happens after the wait
