@@ -1208,7 +1208,18 @@ function renderWorkerTable(workers, data) {
     pill.className = pillClass;
     pill.textContent = pillText;
     pill.title = pillTitle;
-    pill.addEventListener('click', () => toggleWorker(worker.id));
+    // Owner-scoped pause (Dec 23 2026): scoped owners can pause/unpause their
+    // OWN machines; everyone else's row keeps the status pill but takes no
+    // click action (the server 403s cross-owner toggles regardless).
+    const canPause = !mySession || mySession.role === 'admin'
+      || (mySession.owner && worker.owner === mySession.owner);
+    if (canPause) {
+      pill.addEventListener('click', () => toggleWorker(worker.id));
+    } else {
+      pill.disabled = true;
+      pill.classList.add('locked');
+      pill.title = `${pillText} — only this machine's owner or an admin can pause it`;
+    }
     // Last request: relative "N min ago" while the cache cooldown is still
     // active (tooltip: cache expiry); absolute timestamp once it expires.
     let lastReq = '—';

@@ -69,6 +69,13 @@ async fn owner_api_key(port: u16, name: &str, password: &str) -> String {
 }
 
 async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
+    start_server_with_admins(tag, owners, &[]).await
+}
+
+/// Same as `start_server`, but with RELAY_ADMIN_OWNERS set (admin-owner
+/// sessions: role "admin", full control, see owner_scoped_worker_pause).
+async fn start_server_with_admins(tag: &str, owners: &[(&str, &str)],
+                                  admin_owners: &[&str]) -> Server {
     let path = temp_path(tag);
     let registry = Arc::new(Registry::open(&path).unwrap());
     for (name, password) in owners {
@@ -111,7 +118,8 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
         releases,
         comms.clone(),
         Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None,
-            admin_owners: vec![], public_url: "http://127.0.0.1".to_string() },
+            admin_owners: admin_owners.iter().map(|s| s.to_string()).collect(),
+            public_url: "http://127.0.0.1".to_string() },
         None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -727,6 +735,12 @@ async fn suspension_backoff_ladder_and_reset() {
     assert_eq!(attached.failures.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert_eq!(attached.suspended_until.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert_eq!(attached.suspensions.load(std::sync::atomic::Ordering::Relaxed), 0);
+    // worker_owner: the registry lookup the dashboard uses to scope
+    // pause/unpause to a non-admin owner's OWN machines (Dec 23 2026).
+    assert_eq!(core.worker_owner(&attached.id).as_deref(), Some("alice"),
+        "worker_owner returns the registered owner");
+    assert_eq!(core.worker_owner("no-such-worker"), None,
+        "worker_owner is None for an unknown id");
     let _ = std::fs::remove_file(temp_path("backoff"));
 }
 
@@ -1547,6 +1561,156 @@ async fn owner_login_and_scoped_status() {
     let owners = master_status["owners"].as_array().cloned().unwrap_or_default();
     assert_eq!(owners.len(), 2, "master sees all owners");
     assert!(!master_status["ledger"].is_null(), "master sees the ledger");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn owner_scoped_worker_pause() {
+    // Dec 23 2026: non-admin owners can pause/unpause their OWN workers via
+    // the dashboard toggle. Other owners' machines are 403 (and untouched),
+    // unknown ids 404, no session 401 — and master sessions keep full
+    // control of every worker.
+    let server = start_server("owner-pause", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+    ]).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    // One worker each for alice and bob, registered through the real WS
+    // handshake so the core has live registry entries.
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["pause-model".to_string()], HashMap::new(),
+        "alice reply".to_string(), a_tx));
+    tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        bob_key.clone(), "bob".to_string(), "bob-gpu".to_string(),
+        vec!["pause-model".to_string()], HashMap::new(),
+        "bob reply".to_string(), b_tx));
+    a_rx.recv().await.unwrap();
+    b_rx.recv().await.unwrap();
+
+    let alice_cookie = owner_cookie(server.port, "alice", "alice-password-1").await;
+
+    // Worker ids from alice's scoped status: her machine in own_workers,
+    // bob's in other_workers.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    let find = |list: &str, name: &str| -> String {
+        status[list].as_array().unwrap().iter()
+            .find(|w| w["name"] == name).expect("worker listed in scoped status")
+            ["id"].as_str().unwrap().to_string()
+    };
+    let alice_worker = find("own_workers", "alice-gpu");
+    let bob_worker = find("other_workers", "bob-gpu");
+
+    // Alice pauses her own worker.
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200, "owner pauses her own worker");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["paused"], true, "first toggle pauses");
+
+    // The paused state is visible in her scoped status.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    let row = status["own_workers"].as_array().unwrap().iter()
+        .find(|w| w["id"] == alice_worker.as_str()).unwrap();
+    assert_eq!(row["paused"], true, "paused state visible to the owner");
+
+    // Alice cannot pause bob's worker — 403, and the state must not flip
+    // (the toggle endpoint flips a boolean, so a leaky gate would take
+    // bob's machine offline, not just fail the request).
+    let response = client.post(format!("{base}/api/workers/{bob_worker}/toggle"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 403, "cross-owner pause is forbidden");
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    let row = status["other_workers"].as_array().unwrap().iter()
+        .find(|w| w["id"] == bob_worker.as_str()).unwrap();
+    assert_eq!(row["paused"], false, "forbidden toggle must not change any state");
+
+    // No session => 401; unknown worker id => 404 (both roles).
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 401, "unauthenticated toggle is rejected");
+    let response = client.post(format!("{base}/api/workers/no-such-worker/toggle"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 404, "unknown worker id 404s for scoped owners");
+
+    // Alice un-pauses: second toggle flips back (and resets the ladder).
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], false, "second toggle un-pauses");
+
+    // Master session keeps full control of anyone's worker.
+    let master = dashboard_cookie(server.port).await;
+    let response = client.post(format!("{base}/api/workers/{bob_worker}/toggle"))
+        .header("Cookie", &master).send().await.unwrap();
+    assert_eq!(response.status(), 200, "master toggles any worker");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], true);
+    let response = client.post(format!("{base}/api/workers/{bob_worker}/toggle"))
+        .header("Cookie", &master).send().await.unwrap();
+    assert_eq!(response.status(), 200, "master restores bob's worker");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], false);
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn admin_owner_controls_all_workers() {
+    // Dec 23 2026: owners listed in RELAY_ADMIN_OWNERS keep full pause
+    // control over every worker — same power as master sessions, only a
+    // scoped owner (role "user") is limited to her own machines.
+    let server = start_server_with_admins("admin-owner-pause",
+        &[("alice", "alice-password-1"), ("carol", "carol-password-1")],
+        &["carol"]).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["pause-model".to_string()], HashMap::new(),
+        "alice reply".to_string(), a_tx));
+    a_rx.recv().await.unwrap();
+
+    // Carol is an admin owner: her session reports role "admin".
+    let carol_cookie = owner_cookie(server.port, "carol", "carol-password-1").await;
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &carol_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "admin", "RELAY_ADMIN_OWNERS member logs in as admin");
+
+    // She can pause and restore alice's worker.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &carol_cookie).send().await.unwrap().json().await.unwrap();
+    let alice_worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("worker listed")
+        ["id"].as_str().unwrap().to_string();
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .header("Cookie", &carol_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200, "admin owner toggles any worker");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], true);
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .header("Cookie", &carol_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], false);
 
     let _ = std::fs::remove_file(&server.path);
 }

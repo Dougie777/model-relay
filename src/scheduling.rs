@@ -3440,6 +3440,14 @@ impl RelayCore {
         true
     }
 
+    /// The owner name a worker id is registered under (None for an unknown
+    /// id). Used by the dashboard to scope pause/unpause: a non-admin owner
+    /// session may only toggle its OWN machines.
+    pub fn worker_owner(&self, worker_id: &str) -> Option<String> {
+        let core = self.lock();
+        core.workers.get(worker_id).map(|worker| worker.owner.clone())
+    }
+
     pub fn toggle_pause(&self, worker_id: &str) -> Option<bool> {
         let core = self.lock();
         let worker = core.workers.get(worker_id)?;
