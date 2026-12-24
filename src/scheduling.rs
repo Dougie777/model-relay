@@ -780,9 +780,9 @@ impl WorkerState {
     /// Accumulate one measured job's time split (see Timing). `generation_secs`
     /// is seconds − ttft; both are sanity-checked inside `Timing::record`.
     fn record_timing(&self, ttft: f64, generation_secs: f64, prompt: Option<u64>,
-                     completion: u64) {
+                     completion: u64, cached: Option<u64>) {
         let mut guard = self.timing.lock().unwrap_or_else(|e| e.into_inner());
-        guard.record(ttft, generation_secs, prompt, completion);
+        guard.record(ttft, generation_secs, prompt, completion, cached);
     }
 
     /// Reconcile one completed job's full relay-side request time against
@@ -917,6 +917,10 @@ pub struct Timing {
     /// Prompt tokens processed by the measured jobs (prefill-throughput
     /// numerator; includes cached tokens, which are prefilled inside TTFT).
     pub prefill_tokens: u64,
+    /// Prompt tokens served from the backend's KV/prefix cache (the subset of
+    /// prefill_tokens that was NOT freshly computed). Same counted-job window
+    /// as prefill_tokens, so the split preprocess + cached == prefill is exact.
+    pub cached_tokens: u64,
     // --- Relay-side lifecycle reconciliation (observability, Dec 19 2026) ---
     // The backend clocks above measure the worker's own job time (B). These
     // fields measure the FULL relay-side request time (A): from the relay
@@ -940,7 +944,8 @@ pub struct Timing {
 }
 
 impl Timing {
-    fn record(&mut self, ttft: f64, generation_secs: f64, prompt: Option<u64>, completion: u64) {
+    fn record(&mut self, ttft: f64, generation_secs: f64, prompt: Option<u64>, completion: u64,
+              cached: Option<u64>) {
         if !ttft.is_finite() || ttft <= 0.0 || !generation_secs.is_finite() || generation_secs < 0.0 {
             return;
         }
@@ -948,7 +953,14 @@ impl Timing {
         self.prefill_secs += ttft;
         self.generation_secs += generation_secs;
         self.generation_tokens += completion;
-        self.prefill_tokens += prompt.unwrap_or(0);
+        // Cache hits are a subset of the prompt tokens on the same job, so
+        // clamp to the reported prompt total and only count when a prompt was
+        // seen — keeps cached_tokens <= prefill_tokens exact for the split.
+        let prompt_tokens = prompt.unwrap_or(0);
+        self.prefill_tokens += prompt_tokens;
+        if let Some(c) = cached {
+            self.cached_tokens += c.min(prompt_tokens);
+        }
     }
 
     /// Reconcile one completed job (observability only): A = the relay-side
@@ -1006,6 +1018,18 @@ fn timing_json(timing: &Timing) -> serde_json::Value {
         "generation_pct": fraction(timing.generation_secs),
         "prefill_tok_s": throughput(timing.prefill_tokens, timing.prefill_secs),
         "generation_tok_s": throughput(timing.generation_tokens, timing.generation_secs),
+        // Prefill split (Doug, Dec 20 2026): the blended prefill above counts
+        // cached tokens as if they were freshly computed. Split it into the
+        // part actually preprocessed vs the part served from the backend KV
+        // cache. Both rates use the same TTFT window, so they sum back to
+        // prefill_tok_s. Cache-read time is not measured separately, so
+        // cache_read_tok_s is cached tokens over the whole prefill window —
+        // a token-weighted split, not a claim about cache-read hardware speed.
+        "cached_tokens": timing.cached_tokens,
+        "preprocess_tokens": timing.prefill_tokens.saturating_sub(timing.cached_tokens),
+        "preprocess_tok_s": throughput(timing.prefill_tokens.saturating_sub(timing.cached_tokens),
+            timing.prefill_secs),
+        "cache_read_tok_s": throughput(timing.cached_tokens, timing.prefill_secs),
         // Lifecycle reconciliation (Dec 19 2026): the full relay-side request
         // time (A) vs the worker-reported backend time (B) over the same
         // completed jobs. work = B (prefill + generation on the backend),
@@ -1821,7 +1845,7 @@ impl RelayCore {
                         // Guarded by the job budget like the speed samples so
                         // a wedged worker cannot poison the split.
                         if seconds.is_finite() && seconds <= JOB.as_secs_f64() {
-                            worker.record_timing(ttft, seconds - ttft, Some(prompt), tokens);
+                            worker.record_timing(ttft, seconds - ttft, Some(prompt), tokens, cached);
                         }
                     }
                 }
@@ -3997,32 +4021,35 @@ mod timing_tests {
     #[test]
     fn timing_accumulates_prefill_and_generation() {
         let mut timing = Timing::default();
-        timing.record(0.25, 0.75, Some(5), 10);
-        timing.record(1.0, 3.0, Some(100), 40);
+        timing.record(0.25, 0.75, Some(5), 10, Some(2));
+        timing.record(1.0, 3.0, Some(100), 40, Some(30));
         assert_eq!(timing.jobs, 2);
         assert!((timing.prefill_secs - 1.25).abs() < 1e-9);
         assert!((timing.generation_secs - 3.75).abs() < 1e-9);
         assert_eq!(timing.prefill_tokens, 105);
         assert_eq!(timing.generation_tokens, 50);
+        // Cached tokens accumulate on the same window as prefill_tokens.
+        assert_eq!(timing.cached_tokens, 32);
         // A job without usage info still splits time; token counts stay 0.
-        timing.record(0.5, 0.5, None, 7);
+        timing.record(0.5, 0.5, None, 7, None);
         assert_eq!(timing.jobs, 3);
         assert_eq!(timing.prefill_tokens, 105);
         assert_eq!(timing.generation_tokens, 57);
+        assert_eq!(timing.cached_tokens, 32);
     }
 
     #[test]
     fn timing_rejects_insane_values() {
         let mut timing = Timing::default();
-        timing.record(f64::NAN, 1.0, None, 1);
-        timing.record(0.0, 1.0, None, 1);
-        timing.record(-1.0, 1.0, None, 1);
-        timing.record(1.0, f64::INFINITY, None, 1);
-        timing.record(1.0, -1.0, None, 1);
+        timing.record(f64::NAN, 1.0, None, 1, None);
+        timing.record(0.0, 1.0, None, 1, None);
+        timing.record(-1.0, 1.0, None, 1, None);
+        timing.record(1.0, f64::INFINITY, None, 1, None);
+        timing.record(1.0, -1.0, None, 1, None);
         assert_eq!(timing.jobs, 0, "insane splits rejected");
         // Zero generation time is legitimate (prefill-only job); negative is
         // not.
-        timing.record(1.0, 0.0, None, 0);
+        timing.record(1.0, 0.0, None, 0, None);
         assert_eq!(timing.jobs, 1);
     }
 
@@ -4034,14 +4061,24 @@ mod timing_tests {
         assert!(empty["generation_pct"].is_null());
         assert!(empty["prefill_tok_s"].is_null());
         assert!(empty["generation_tok_s"].is_null());
+        assert!(empty["preprocess_tok_s"].is_null());
+        assert!(empty["cache_read_tok_s"].is_null());
 
         let mut timing = Timing::default();
-        timing.record(0.5, 1.5, Some(100), 30);
+        timing.record(0.5, 1.5, Some(100), 30, Some(40));
         let json = timing_json(&timing);
         assert!((json["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-9);
         assert!((json["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-9);
         assert!((json["prefill_tok_s"].as_f64().unwrap() - 200.0).abs() < 1e-9);
         assert!((json["generation_tok_s"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+        // Prefill split: 100 prompt tokens, 40 cached => 60 freshly computed,
+        // over the same 0.5s TTFT window. The two rates sum to prefill_tok_s.
+        assert_eq!(json["cached_tokens"], 40);
+        assert_eq!(json["preprocess_tokens"], 60);
+        assert!((json["preprocess_tok_s"].as_f64().unwrap() - 120.0).abs() < 1e-9);
+        assert!((json["cache_read_tok_s"].as_f64().unwrap() - 80.0).abs() < 1e-9);
+        let sum = json["preprocess_tok_s"].as_f64().unwrap() + json["cache_read_tok_s"].as_f64().unwrap();
+        assert!((sum - 200.0).abs() < 1e-9, "split must sum back to prefill_tok_s");
     }
 
     /// Minimal RelayCore (same shape as the contribution fixture) for driving
@@ -4608,7 +4645,7 @@ mod contribution_tests {
                     "w2" => w.record(JobKind::Chat, 25.0),
                     // Timing samples beat raw chat samples: 100 / 2.0 = 50.
                     "w3" => {
-                        w.record_timing(0.5, 2.0, Some(10), 100);
+                        w.record_timing(0.5, 2.0, Some(10), 100, None);
                         w.record(JobKind::Chat, 999.0);
                     }
                     _ => {}

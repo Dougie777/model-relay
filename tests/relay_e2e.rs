@@ -852,18 +852,21 @@ async fn prefill_and_effective_speeds_reported_per_worker() {
     let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
         .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
     let worker = &status["workers"][0];
-    // Raw: true decode speed = 10 completion tokens / (1.0s wall − 0.25s TTFT)
-    // = 10 / 0.75 = 13.333 tok/s. Prefill: 5 prompt tokens / 0.25s TTFT = 20.
+    // Raw: true decode speed = 10 completion tokens / generation time. The job
+    // ran 1.0s total with 0.25s TTFT, so generation_secs = 0.75 and raw =
+    // 10 / 0.75 = 13.33 (prompt processing excluded from decode time).
+    // Prefill: 5 prompt tokens / 0.25s TTFT = 20.
     let raw = worker["raw_avg"].as_f64().unwrap();
-    assert!((raw - 10.0 / 0.75).abs() < 0.01, "raw_avg={raw}");
+    assert!((raw - 13.3333).abs() < 0.01, "raw_avg={raw}");
     let prefill = worker["prefill_avg"].as_f64().unwrap();
     assert!((prefill - 20.0).abs() < 0.01, "prefill_avg={prefill}");
     // Ledger bar after this one job is FULL WORK TIME (Doug, Dec 19): the
     // job produced 10 tokens over 1.0s of backend work (prefill + cache +
     // inference), so the bar = 10 / 1.0 = 10 tok/s — TTFT is not subtracted;
     // full query work time supersedes the earlier generation-only approach.
-    // Raw 10 clamped to [10, bar*3=30] stays 10, so effective still equals
-    // raw here.
+    // Effective is still clamped from the END-TO-END speed samples (the basis
+    // credits are paid on), not the decode raw: 10.0 clamped to [10, bar*3=30]
+    // stays 10.0. So raw (decode) and effective (full-cost) can differ.
     let bar = worker["bar"].as_f64().unwrap();
     assert!((bar - 10.0).abs() < 0.01, "bar={bar}");
     let effective = worker["effective_avg"].as_f64().unwrap();
