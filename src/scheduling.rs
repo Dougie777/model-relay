@@ -37,8 +37,10 @@ pub const SUSPEND_FACTOR: u64 = 3;
 /// wedged job cannot pin a worker's slot forever.
 pub const LEASE_REAP: Duration = Duration::from_secs(315);
 pub const BENCHMARK: Duration = Duration::from_secs(90);
-/// Vision probes are tiny; a backend that cannot take them answers fast.
-pub const PROBE: Duration = Duration::from_secs(60);
+/// Vision probes are tiny, but on engine-switching nodes the probe may wait
+/// behind a 40-90s engine swap before the backend answers (londondoug Dec 24:
+/// qwen4 probe needed 96s and timed out at 60s, leaving stale vision=false).
+pub const PROBE: Duration = Duration::from_secs(180);
 pub const MAX_WAITING: usize = 128;
 pub const MAX_WORKERS: usize = 128;
 pub const CHANNEL_CAPACITY: usize = 64;
