@@ -90,6 +90,25 @@ fn preempt_cooldown_ms() -> u64 {
         .unwrap_or((PREEMPT_COOLDOWN_SECS * 1000.0) as u64)
 }
 
+/// Owner-affinity window (seconds, Dec 23 2026): after the machine owner's
+/// own request uses one of their workers, guest and borrowed traffic is kept
+/// OFF that worker for this window so it cannot destroy the owner's warm KV
+/// prefix cache between queries (the owner's own requests are always
+/// eligible). Overridable via the `RELAY_OWNER_AFFINITY_SECS` env var.
+pub const OWNER_AFFINITY_SECS: f64 = 600.0;
+
+/// The configured owner-affinity window in milliseconds, read from
+/// `RELAY_OWNER_AFFINITY_SECS` when set (invalid values fall back to the
+/// default).
+fn owner_affinity_ms() -> u64 {
+    std::env::var("RELAY_OWNER_AFFINITY_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| (value * 1000.0) as u64)
+        .unwrap_or((OWNER_AFFINITY_SECS * 1000.0) as u64)
+}
+
 /// Suspension rounds without recovery before a worker is auto-paused
 /// (quarantined out of routing until a human un-pauses it). 0 disables.
 /// Set via RELAY_AUTO_PAUSE_SUSPENSIONS.
@@ -264,8 +283,8 @@ pub struct Session {
     /// excerpt read this instead of walking the body under the core lock
     /// at drop time — the walk happens once, here, before any lock.
     pub request_text: String,
-    /// Opt-in per-request relay_stats SSE event (`x-relay-stats: 1`).
-    /// True only when the client sent the header; when the response is a
+    /// Opt-in per-request relay_stats SSE event (`x-relay-stats: 1`). True
+    /// only when the client sent the header; when the response is a
     /// streaming chat completion (text/event-stream), one extra
     /// `data: {"relay_stats":{...}}` event is emitted at the end of the
     /// stream. False everywhere else, keeping the OpenAI-compatible
@@ -523,6 +542,13 @@ pub struct WorkerState {
     pub connected_at: f64,
     pub last_assigned: AtomicU64,
     pub last_request: AtomicU64,
+    /// Epoch-milliseconds of the last request the machine OWNER dispatched
+    /// to this worker (0 = never). Opens the owner-affinity window: while
+    /// now - owner_last_used_ms < OWNER_AFFINITY_SECS, guest and borrowed
+    /// requests are ineligible here so they cannot destroy the owner's warm
+    /// KV prefix cache. Refreshed at healthy completion too, so a long
+    /// owner job anchors the window at completion, not dispatch.
+    pub owner_last_used_ms: AtomicU64,
     /// Stable dashboard client number of the most recent request on this
     /// worker (0 = none yet).
     pub last_client: AtomicU32,
@@ -590,6 +616,7 @@ impl WorkerState {
             connected_at: epoch(),
             last_assigned: AtomicU64::new(0),
             last_request: AtomicU64::new(0),
+            owner_last_used_ms: AtomicU64::new(0),
             last_client: AtomicU32::new(0),
             cmd,
             closing: AtomicBool::new(false),
@@ -1466,6 +1493,11 @@ impl RelayCore {
                 // should show one continuous machine.
                 worker.connected_at = existing.connected_at;
                 worker.last_request.store(existing.last_request.load(Ordering::Relaxed), Ordering::Relaxed);
+                // The owner-affinity window survives reconnects too: a
+                // flapping worker must not immediately hand its warm cache
+                // to borrowed traffic.
+                worker.owner_last_used_ms.store(
+                    existing.owner_last_used_ms.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.paused.store(existing.paused.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.last_client.store(existing.last_client.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.generation.store(existing.generation.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -1507,6 +1539,12 @@ impl RelayCore {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
         worker.last_request.store(epoch() as u64, Ordering::Relaxed);
+        // Owner-affinity window (Feature 1): the owner's own dispatch
+        // anchors the window at dispatch time; a healthy completion
+        // refreshes it so long jobs anchor at completion instead.
+        if session.caller.as_deref() == Some(worker.owner.as_str()) {
+            worker.owner_last_used_ms.store((epoch() * 1000.0) as u64, Ordering::Relaxed);
+        }
         // Set allocation/reservation BEFORE wrapping in Arc (immutable there).
         let mut lease = Lease::new(session.clone(), worker.id.clone());
         lease.allocation = allocation;
@@ -1961,6 +1999,7 @@ impl RelayCore {
             let choice = {
                 let mut core = self.lock();
                 let now = epoch() as u64;
+                let now_ms = (epoch() * 1000.0) as u64;
                 let eligible: Vec<Arc<WorkerState>> = core.workers.values()
                     .filter(|w| !w.closing.load(Ordering::Relaxed)
                         && !w.paused.load(Ordering::Relaxed)
@@ -2032,6 +2071,23 @@ impl RelayCore {
                             format!("No connected worker serves the model {}.", session.model))
                     });
                 }
+                // Owner-affinity window (Feature 1, Dec 23 2026): a worker the
+                // machine owner used within OWNER_AFFINITY_SECS is
+                // INELIGIBLE for any session whose caller is not that
+                // owner — guests included — so borrowed jobs cannot destroy
+                // the owner's warm KV prefix cache between queries. The
+                // owner's own requests remain eligible. Applied after the
+                // emptiness check above so a scoped-out worker still reads
+                // as "busy" (retryable) rather than "no worker".
+                let affinity_ms = owner_affinity_ms();
+                let eligible: Vec<Arc<WorkerState>> = eligible.into_iter()
+                    .filter(|w| {
+                        let last = w.owner_last_used_ms.load(Ordering::Relaxed);
+                        !(last > 0
+                            && now_ms.saturating_sub(last) < affinity_ms
+                            && session.caller.as_deref() != Some(w.owner.as_str()))
+                    })
+                    .collect();
                 // Prefix-match routing: score each eligible worker by the
                 // longest conversation prefix its last successful request
                 // shares with this one (from index zero, scope-checked).
@@ -2151,7 +2207,6 @@ impl RelayCore {
                     && !bumped
                     && !session.preempted.load(Ordering::Relaxed)
                     && session.pinned.is_none()
-                    && session.kind == JobKind::Chat
                 {
                     match session.caller.as_deref() {
                         Some(caller) if self.earned_credits(caller) > 0.0
@@ -2882,7 +2937,19 @@ impl RelayCore {
                     }
                     TerminalKind::Error { budget: false, .. } =>
                         self.note_failure(worker, "worker_error"),
-                    TerminalKind::End | TerminalKind::Cancelled => self.note_success(worker),
+                    TerminalKind::End | TerminalKind::Cancelled => {
+                        self.note_success(worker);
+                        // Owner-affinity window (Feature 1): a healthy
+                        // completion by the machine owner refreshes the
+                        // window to completion time — long jobs anchor the
+                        // window at the END, not at dispatch.
+                        if succeeded
+                            && lease.session.caller.as_deref() == Some(worker.owner.as_str())
+                        {
+                            worker.owner_last_used_ms.store(
+                                (epoch() * 1000.0) as u64, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
             worker
@@ -3515,6 +3582,7 @@ impl RelayCore {
             };
             let cooldown_minutes = self.cooldown_minutes.load(Ordering::Relaxed);
             let last_request = worker.last_request.load(Ordering::Relaxed);
+            let owner_last_used_ms = worker.owner_last_used_ms.load(Ordering::Relaxed);
             let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
             let vision: Vec<serde_json::Value> = worker.models.iter().map(|model| {
                 serde_json::json!({
@@ -3592,6 +3660,15 @@ impl RelayCore {
                 "last_queue_ms": last_selection.map(|s| s.queue_ms),
                 "last_select_cache_ms": last_selection.and_then(|s| s.cache_ms),
                 "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
+                // Owner-affinity window anchor (Feature 1): when the machine
+                // owner last used this worker themselves (epoch SECONDS,
+                // null = never). Guests are kept off the worker for
+                // OWNER_AFFINITY_SECS after this timestamp.
+                "owner_last_request": if owner_last_used_ms == 0 {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(owner_last_used_ms / 1000)
+                },
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
                 "failures": failures,
