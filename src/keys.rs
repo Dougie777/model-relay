@@ -198,6 +198,13 @@ impl KeyRegistry {
         Ok((key, secret))
     }
 
+    /// Human label for a key id (dashboard client visibility, Dec 24 2026).
+    /// None when the key was revoked or never existed.
+    pub fn label_for_key(&self, key_id: &str) -> Option<String> {
+        let inner = self.lock();
+        inner.records.get(key_id).map(|r| r.label.clone())
+    }
+
     pub fn resolve(&self, secret: &str) -> Option<(String, String)> {
         if secret.is_empty() {
             return None;

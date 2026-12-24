@@ -173,6 +173,42 @@ function clientChip(number, cacheKey) {
   return chip;
 }
 
+// Dashboard client visibility (Dec 24 2026): who is making requests — the
+// API key's label (which token) plus the calling application (User-Agent).
+function clientLabelCell(label, clientNumber, cacheKey, userAgent) {
+  const cell = document.createElement('span');
+  if (label) {
+    const chip = document.createElement('span');
+    chip.className = 'tag';
+    chip.textContent = label;
+    chip.title = 'API key label of the most recent request' + (cacheKey ? `\nCache key: ${cacheKey}` : '');
+    cell.append(chip);
+  } else if (clientNumber) {
+    cell.append(clientChip(clientNumber, cacheKey));
+  } else {
+    return document.createTextNode('—');
+  }
+  if (userAgent) {
+    const ua = document.createElement('span');
+    ua.className = 'tag muted';
+    ua.textContent = userAgent.length > 26 ? userAgent.slice(0, 25) + '…' : userAgent;
+    ua.title = 'Calling application (User-Agent): ' + userAgent;
+    cell.append(document.createTextNode(' '), ua);
+  }
+  return cell;
+}
+
+// Worker display name for an activity (recent queries) entry: prefer the
+// name captured at request time, then the live workers table, then the
+// raw id shortened.
+function workerDisplayName(item, workers) {
+  if (item.worker_name) return item.worker_name;
+  const hit = (workers || []).find(w => w.id === item.worker);
+  if (hit) return hit.name;
+  if (!item.worker) return '—';
+  return item.worker.length > 13 ? item.worker.slice(0, 8) + '…' : item.worker;
+}
+
 function renderLedger(ledger) {
   const bar = ledger?.bar_tps;
   setText('ledger-bar', bar ? `${bar.toFixed(1)} tok/s` : '—');
@@ -1135,8 +1171,8 @@ function render(data) {
     renderKeys(data.keys || [], []);
     const activityRows = (data.activity || []).map(item => row([
       time.format(item.timestamp * 1000), activityModelCell(item), activitySpeedCell(item),
-      item.caller || 'guest', clientChip(item.client, item.cache_key),
-      item.worker || '—',
+      item.caller || 'guest', clientLabelCell(item.client_label, item.client, item.cache_key, item.user_agent),
+      workerDisplayName(item, data.workers),
       tag(String(item.status), item.status >= 300 ? 'warning' : ''),
       `${(item.ms || 0).toLocaleString()} ms`,
       activityFindCell(item), activityCacheCell(item),
@@ -1170,8 +1206,8 @@ function render(data) {
   renderAdminContribution(data.contribution);
   const activityRows = (data.activity || []).map(item => row([
     time.format(item.timestamp * 1000), activityModelCell(item), activitySpeedCell(item),
-    item.caller || 'guest', clientChip(item.client, item.cache_key),
-    item.worker || '—',
+    item.caller || 'guest', clientLabelCell(item.client_label, item.client, item.cache_key, item.user_agent),
+    workerDisplayName(item, data.workers),
     tag(String(item.status), item.status >= 300 ? 'warning' : ''),
     `${(item.ms || 0).toLocaleString()} ms`,
     activityFindCell(item), activityCacheCell(item),
@@ -1270,13 +1306,12 @@ function renderWorkerTable(workers, data) {
       versionTag.title = 'relay-worker version reported at registration';
       nameCell.append(document.createTextNode(' '), versionTag);
     }
-    if (worker.last_client) {
-      const known = (data.client_map || []).find(entry => entry.client === worker.last_client);
-      const chip = clientChip(worker.last_client, known ? known.key : null);
-      chip.title = `Last request from Client ${worker.last_client}`
-        + (known && known.key ? `\nCache key: ${known.key}` : '');
-      nameCell.append(document.createTextNode(' '), chip);
-    }
+    // Client column (dashboard client visibility, Dec 24 2026): who is
+    // making requests to this worker — key label + calling application.
+    const knownClient = (data.client_map || []).find(entry => entry.client === worker.last_client);
+    const clientCell = clientLabelCell(worker.last_client_label, worker.last_client,
+                                       knownClient ? knownClient.key : null,
+                                       worker.last_user_agent);
     const timing = worker.timing || {};
     // Cumulative failed attempts attributed to this backend — public to every
     // role; "—" when the field is absent (old relay payloads).
@@ -1305,7 +1340,7 @@ function renderWorkerTable(workers, data) {
     }
     const tr = row([
       nameCell, worker.owner, modelsCell,
-      `${worker.busy} / ${worker.slots}`, lastCell,
+      `${worker.busy} / ${worker.slots}`, lastCell, clientCell,
       workerFindCell(worker), workerCacheCell(worker),
       speedCell(timing.preprocess_tok_s, 'New (non-cached) prompt tokens ÷ time-to-first-token — the tokens the machine actually had to compute'),
       speedCell(timing.cache_read_tok_s, 'Prompt tokens served from the backend KV/prefix cache over the same prefill window — cached prefill is read, not freshly computed'),
@@ -1318,7 +1353,7 @@ function renderWorkerTable(workers, data) {
     if (!isAdmin) tr.lastElementChild.hidden = true;
     return tr;
   });
-  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 13));
+  if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 14));
   byId('worker-rows').replaceChildren(...workerRows);
 }
 

@@ -99,12 +99,29 @@ fn record(state: &AppState, session: &Session, worker: &str, started: Instant, s
         queue_ms: None,
         select_ms: None,
         cache_ms: None,
+        // Dashboard client visibility (Dec 24 2026): resolve the worker's
+        // display name while it is still connected, the key label, and the
+        // calling application's User-Agent.
+        worker_name: if worker.is_empty() {
+            None
+        } else {
+            state.core.worker_name(worker)
+        },
+        client_label: session.key_label.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        user_agent: session.user_agent.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     }, status);
     // Feature B: remember the activity entry's id on the lease so the
     // Stats frame can enrich that entry when it arrives.
     if let Some(lease) = lease {
         lease.activity_id.store(id, Ordering::Relaxed);
     }
+}
+
+/// Key label for a session (dashboard client visibility, Dec 24 2026).
+/// Empty string when the session carries no key id (owner-password or
+/// guest); falls back to "" when the key was revoked mid-request.
+fn session_key_label(state: &AppState, session: &Session) -> Option<String> {
+    session.key_id.as_deref().and_then(|id| state.keys.label_for_key(id))
 }
 
 fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: LeaseGuard)
@@ -336,6 +353,13 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     let (session, rx) = Session::with_pin(
         pinned, caller, key_id, options.min_context, preference.clone(), cache_key, vision,
         model.clone(), parsed, JobKind::Chat, stats_optin);
+    // Dashboard client visibility (Dec 24 2026): remember which application
+    // is calling (User-Agent) and which API key authenticated it (label).
+    session.set_user_agent(headers.get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().chars().take(200).collect::<String>())
+        .filter(|v| !v.is_empty()));
+    session.set_key_label(session_key_label(&state, &session));
     let started = Instant::now();
     let lease = match state.core.reserve(session.clone(), allow_preempt,
                                          crate::scheduling::WAIT, None).await {

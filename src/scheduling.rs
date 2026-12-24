@@ -288,6 +288,16 @@ pub struct Session {
     /// Failover attempts already consumed by this session (Dec 22 2026).
     /// Headers-hold keeps the entire prefill window — up to the first
     /// content byte — failover-eligible, so a backend that dies before
+    /// Calling application's User-Agent header, captured at request time
+    /// (dashboard client visibility, Dec 24 2026). Set once right after
+    /// session creation; read when the activity entry and worker
+    /// last-client info are recorded.
+    pub user_agent: Mutex<Option<String>>,
+    /// Human label of the API key that authenticated this request, resolved
+    /// from the key registry at request time ("" for owner-password or
+    /// guest logins, which carry no key). Shows WHICH token made the
+    /// request in the dashboard's activity log and workers table.
+    pub key_label: Mutex<Option<String>>,
     /// producing tokens costs the caller nothing but latency; this counter
     /// bounds how many reissues a single request may burn
     /// (RELAY_FAILOVER_ATTEMPTS, default 2).
@@ -370,12 +380,26 @@ impl Session {
             pinned,
             preempted: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
+            user_agent: Mutex::new(None),
+            key_label: Mutex::new(None),
             sig,
             request_text,
             stats_optin,
             id: uuid::Uuid::new_v4().to_string(),
         });
         (session, rx)
+    }
+
+    /// Record the calling application's User-Agent on the session (called
+    /// once, right after creation, from the HTTP layer where headers live).
+    pub fn set_user_agent(&self, ua: Option<String>) {
+        *self.user_agent.lock().unwrap_or_else(|e| e.into_inner()) = ua;
+    }
+
+    /// Record the API key's human label on the session (called once from
+    /// the HTTP layer, which owns the key registry).
+    pub fn set_key_label(&self, label: Option<String>) {
+        *self.key_label.lock().unwrap_or_else(|e| e.into_inner()) = label;
     }
 }
 
@@ -582,6 +606,12 @@ pub struct WorkerState {
     /// Stable dashboard client number of the most recent request on this
     /// worker (0 = none yet).
     pub last_client: AtomicU32,
+    /// Key LABEL of the most recent request routed to this worker
+    /// (dashboard "Client" column; None until a keyed request lands).
+    pub last_client_label: Mutex<Option<String>>,
+    /// User-Agent of the application that made the most recent request
+    /// routed to this worker (dashboard tooltip; None until one lands).
+    pub last_user_agent: Mutex<Option<String>>,
     pub cmd: mpsc::UnboundedSender<ServerFrame>,
     pub closing: AtomicBool,
     pub paused: AtomicBool,
@@ -649,6 +679,10 @@ impl WorkerState {
             owner_last_used_ms: AtomicU64::new(0),
             hold: Mutex::new(None),
             last_client: AtomicU32::new(0),
+            // Dashboard client visibility (Dec 24 2026): the key label and
+            // User-Agent of the most recent request routed to this worker.
+            last_client_label: Mutex::new(None),
+            last_user_agent: Mutex::new(None),
             cmd,
             closing: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -1075,6 +1109,16 @@ pub struct Activity {
     pub queue_ms: Option<f64>,
     pub select_ms: Option<f64>,
     pub cache_ms: Option<f64>,
+    /// Worker's display NAME at request time (e.g. "laptop-mhj6n6qu"), so
+    /// the dashboard's recent-queries log shows who served the request
+    /// even after the worker disconnects and its uuid stops resolving.
+    /// None for routing failures that never picked a worker.
+    pub worker_name: Option<String>,
+    /// Human label of the API key that made the request (who is calling);
+    /// None for owner-password sessions and guests.
+    pub client_label: Option<String>,
+    /// Calling application's User-Agent header (what app is calling).
+    pub user_agent: Option<String>,
 }
 
 #[derive(Default)]
@@ -1555,6 +1599,10 @@ impl RelayCore {
                     existing.owner_last_used_ms.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.paused.store(existing.paused.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.last_client.store(existing.last_client.load(Ordering::Relaxed), Ordering::Relaxed);
+                *worker.last_client_label.lock().unwrap_or_else(|e| e.into_inner()) =
+                    existing.last_client_label.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                *worker.last_user_agent.lock().unwrap_or_else(|e| e.into_inner()) =
+                    existing.last_user_agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 worker.generation.store(existing.generation.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
                 // Cumulative hang failures are a lifetime total: a flapping
                 // reconnect must not launder them either.
@@ -1569,6 +1617,13 @@ impl RelayCore {
         core.workers.insert(worker.id.clone(), worker.clone());
         self.changed.notify_waiters();
         Ok(worker)
+    }
+
+    /// Display name of a connected worker by id, for resolving the recent-
+    /// queries log's worker uuid into a readable name at record time.
+    pub fn worker_name(&self, worker_id: &str) -> Option<String> {
+        let core = self.lock();
+        core.workers.get(worker_id).map(|w| w.name.clone())
     }
 
     /// Stable 1-based client number for a cache key, assigning a new one on
@@ -1640,6 +1695,10 @@ impl RelayCore {
         if let Some(key) = lease.session.cache_key.clone() {
             let number = self.client_number_locked(&key, core);
             worker.last_client.store(number, Ordering::Relaxed);
+            *worker.last_client_label.lock().unwrap_or_else(|e| e.into_inner()) =
+                lease.session.key_label.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            *worker.last_user_agent.lock().unwrap_or_else(|e| e.into_inner()) =
+                lease.session.user_agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
         self.changed.notify_waiters();
         lease
@@ -3770,6 +3829,12 @@ impl RelayCore {
                 },
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
+                // Dashboard client visibility (Dec 24 2026): who is making
+                // requests to this worker — key label + calling app.
+                "last_client_label": worker.last_client_label
+                    .lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                "last_user_agent": worker.last_user_agent
+                    .lock().unwrap_or_else(|e| e.into_inner()).clone(),
                 "failures": failures,
                 // Cumulative lifetime hang failures (never reset by success,
                 // unlike the consecutive strikes above). Visible to all
@@ -3787,6 +3852,10 @@ impl RelayCore {
             // Feature B enriched fields (null until a Stats frame arrives).
             "tokens": entry.tokens, "secs": entry.secs, "ttft": entry.ttft,
             "queue_ms": entry.queue_ms, "select_ms": entry.select_ms, "cache_ms": entry.cache_ms,
+            // Dashboard client visibility (Dec 24 2026): worker display name
+            // at request time, key label, and calling application.
+            "worker_name": entry.worker_name, "client_label": entry.client_label,
+            "user_agent": entry.user_agent,
         })).collect();
         // Per-model stats (multi-model normalization, Dec 20 2026): trailing-
         // window raw tokens/seconds/jobs + average speed + credit ratio +
@@ -5600,6 +5669,7 @@ mod stats_features_tests {
             status: 200, worker: worker.id.clone(), ms: 12,
             id: 0, tokens: None, secs: None, ttft: None,
             queue_ms: None, select_ms: None, cache_ms: None,
+            worker_name: None, client_label: None, user_agent: None,
         }, 200);
         lease.activity_id.store(id, Ordering::Relaxed);
         // Before Stats: the served entry keeps nulls for the enriched fields.
@@ -5627,6 +5697,7 @@ mod stats_features_tests {
             status: 502, worker: worker.id.clone(), ms: 1,
             id: 0, tokens: None, secs: None, ttft: None,
             queue_ms: None, select_ms: None, cache_ms: None,
+            worker_name: None, client_label: None, user_agent: None,
         }, 502);
         let err = &core.status()["activity"][0];
         assert!(err["tokens"].is_null() && err["secs"].is_null() && err["ttft"].is_null());

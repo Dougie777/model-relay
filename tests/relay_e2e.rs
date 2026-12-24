@@ -874,6 +874,58 @@ async fn prefill_and_effective_speeds_reported_per_worker() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// Dashboard client visibility (Dec 24 2026): the recent-queries log must
+/// show the worker's NAME (not just its uuid), the API key label that made
+/// the request, and the calling application's User-Agent; the workers
+/// table gets the same info as per-worker "last client" fields.
+#[tokio::test]
+async fn activity_and_workers_carry_client_visibility() {
+    let server = start_server("clientvis", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _w = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        key.clone(), "alice".to_string(), "vis-worker".to_string(),
+        vec!["vis-model".to_string()], HashMap::new(), "plain".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    // A chat request carrying a User-Agent, authenticated with the key
+    // (label "alice-test-key" from owner_api_key).
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .header("User-Agent", "clientvis-agent/1.0")
+        .json(&serde_json::json!({"model": "vis-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+
+    let cookie = dashboard_cookie(server.port).await;
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+
+    // Recent queries: worker name + key label + user agent on the entry.
+    let entry = &status["activity"][0];
+    assert_eq!(entry["status"], 200);
+    assert_eq!(entry["worker_name"].as_str().unwrap(), "vis-worker",
+        "activity entries carry the worker's display name");
+    assert_eq!(entry["client_label"].as_str().unwrap(), "alice-test-key",
+        "activity entries carry the API key label");
+    assert_eq!(entry["user_agent"].as_str().unwrap(), "clientvis-agent/1.0",
+        "activity entries carry the calling application's User-Agent");
+
+    // Workers table: same info as the worker's last-client state.
+    let worker = &status["workers"][0];
+    assert_eq!(worker["name"].as_str().unwrap(), "vis-worker");
+    assert_eq!(worker["last_client_label"].as_str().unwrap(), "alice-test-key",
+        "worker json carries the last client's key label");
+    assert_eq!(worker["last_user_agent"].as_str().unwrap(), "clientvis-agent/1.0",
+        "worker json carries the last client's user agent");
+    let _ = std::fs::remove_file(&server.path);
+}
+
 #[tokio::test]
 async fn owner_time_allocation_reported_per_owner_and_per_worker() {
     let server = start_server("timealloc",
