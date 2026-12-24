@@ -780,10 +780,12 @@ function renderWorkerTable(workers, data) {
         + (known && known.key ? `\nCache key: ${known.key}` : '');
       nameCell.append(document.createTextNode(' '), chip);
     }
+    const timing = worker.timing || {};
     return row([
       nameCell, worker.owner, modelsCell,
       `${worker.busy} / ${worker.slots}`, lastCell,
-      speedCell(worker.prefill_avg, 'Prompt tokens ÷ time-to-first-token, last 10 chat jobs'),
+      speedCell(timing.preprocess_tok_s, 'New (non-cached) prompt tokens ÷ time-to-first-token — the tokens the machine actually had to compute'),
+      speedCell(timing.cache_read_tok_s, 'Prompt tokens served from the backend KV/prefix cache over the same prefill window — cached prefill is read, not freshly computed'),
       speedCell(worker.raw_avg, 'Completion tokens ÷ generation time (prompt processing excluded) — the machine\'s raw decode speed'),
       speedCell(worker.effective_avg, 'Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on', true),
       pill,
