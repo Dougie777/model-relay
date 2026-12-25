@@ -28,14 +28,22 @@ fn context_sizes_reject_garbage() {
 #[test]
 fn route_tokens_control_speed_and_floor() {
     assert_eq!(parse_route_tokens(&tokens(&[])).unwrap(), RouteOptions::default());
-    assert!(!parse_route_tokens(&tokens(&["fast"])).unwrap().slowest);
-    assert!(parse_route_tokens(&tokens(&["slow"])).unwrap().slowest);
+    // A bare route carries no speed preference at all.
+    assert!(!parse_route_tokens(&tokens(&[])).unwrap().pref_explicit);
+    assert!(!parse_route_tokens(&tokens(&["256k"])).unwrap().pref_explicit);
+    // fast/slow tokens make the preference explicit.
+    let fast = parse_route_tokens(&tokens(&["fast"])).unwrap();
+    assert!(!fast.slowest && fast.pref_explicit);
+    let slow = parse_route_tokens(&tokens(&["slow"])).unwrap();
+    assert!(slow.slowest && slow.pref_explicit);
     assert!(parse_route_tokens(&tokens(&["SLOW"])).unwrap().slowest);
     let options = parse_route_tokens(&tokens(&["fast", "256k"])).unwrap();
     assert!(!options.slowest);
+    assert!(options.pref_explicit);
     assert_eq!(options.min_context, 256 * 1024);
     let options = parse_route_tokens(&tokens(&["1m", "slow"])).unwrap();
     assert!(options.slowest);
+    assert!(options.pref_explicit);
     assert_eq!(options.min_context, 1024 * 1024);
     assert!(parse_route_tokens(&tokens(&["a", "b", "c"])).is_none());
     assert!(parse_route_tokens(&tokens(&["256kb"])).is_none());
