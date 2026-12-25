@@ -684,6 +684,41 @@ async fn fast_endpoint_serves_cold_chat_requests() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// Bare-endpoint regression (Dec 25 2026): the speed blend is now the
+/// DEFAULT, so a cold chat request to the bare /v1/chat/completions path
+/// (no /fast/ token, no preference header) still completes 200.
+#[tokio::test]
+async fn bare_endpoint_serves_cold_chat_requests() {
+    let server = start_server("bare-ep", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        key.clone(), "alice".to_string(), "w1".to_string(),
+        vec!["fast-model".to_string()], HashMap::new(), "fast reply".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    for content in ["first cold question", "second distinct question"] {
+        let response = client.post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "model": "fast-model",
+                "messages": [{ "role": "user", "content": content }],
+                "stream": false,
+            }))
+            .send().await.unwrap();
+        assert_eq!(response.status(), 200, "content: {content}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert!(body["choices"][0]["message"]["content"].as_str().unwrap_or("").contains("reply"));
+    }
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
 #[tokio::test]
 async fn docs_endpoints_serve_embedded_readme() {
     let server = start_server("docs", &[]).await;
@@ -2826,12 +2861,16 @@ async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
     ));
     c_rx.recv().await.unwrap();
 
+    // A shared ~10KB prompt keeps bob's conversation WARM (>= the ~2048
+    // estimated-token cold floor) so this affinity test is governed by cache
+    // affinity, not by the default-fast speed blend on cold requests.
+    let prompt = "x".repeat(10 * 1024);
     // Warm-up: bob's conversation lands on alice's node (name tie-break) and
     // its reply record makes alice's node the warm choice for follow-ups.
-    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", &prompt).await;
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable");
-    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", &prompt).await;
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable",
         "bob's conversation is warm on alice's node");
@@ -2860,7 +2899,7 @@ async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
 
     // bob (a guest on alice's node) is affinity-excluded: his request routes
     // to carol's node even though alice's node has a free, warmer slot.
-    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", &prompt).await;
     assert_eq!(status, 200, "the guest is served elsewhere");
     assert_eq!(body["choices"][0]["message"]["content"], "carol-machine",
         "the owner-warmed worker is affinity-excluded for guests");
@@ -2868,7 +2907,7 @@ async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
     // Window expiry (RELAY_OWNER_AFFINITY_SECS=4): once it passes, bob's
     // warm record pulls him back onto alice's node.
     tokio::time::sleep(std::time::Duration::from_millis(4300)).await;
-    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", &prompt).await;
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable",
         "after the affinity window expires the warm node is eligible again");

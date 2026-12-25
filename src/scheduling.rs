@@ -130,15 +130,16 @@ fn preempt_hold_ms() -> u64 {
         .unwrap_or((PREEMPT_HOLD_SECS * 1000.0) as u64)
 }
 
-/// Cold-start floor for speed-preference routing (Dec 25 2026): a request
-/// is COLD when the best token-weighted prefix score across eligible
-/// workers is below this many ESTIMATED tokens — no worker holds a
-/// meaningful KV prefix for the conversation. On a cold request, a
-/// fastest/slowest preference ranks workers by measured decode speed
-/// instead of cache score; a warm request (best score at or above the
-/// floor) keeps cache routing even with a preference, because a live KV
-/// prefix beats raw speed. A shared system prompt at or above the floor
-/// therefore pins its conversations to the warm worker, by design.
+/// Cold-start floor for speed-blend routing (Dec 25 2026): a request is
+/// COLD when the best token-weighted prefix score across eligible workers
+/// is below this many ESTIMATED tokens — no worker holds a meaningful KV
+/// prefix for the conversation. On a cold request, workers are ranked by
+/// measured decode speed instead of cache score — FASTEST by DEFAULT,
+/// including a bare endpoint that carries no explicit preference; an
+/// explicit `slow` ranks slowest-first. A warm request (best score at or
+/// above the floor) keeps cache routing even with the default, because a
+/// live KV prefix beats raw speed. A shared system prompt at or above the
+/// floor therefore pins its conversations to the warm worker, by design.
 /// Overridable via the `RELAY_COLD_PREFIX_TOKEN_FLOOR` env var.
 pub const COLD_PREFIX_TOKEN_FLOOR: usize = 2048;
 
@@ -2277,24 +2278,29 @@ impl RelayCore {
                 let rank = |w: &WorkerState| -> (std::cmp::Reverse<usize>, f64, String) {
                     (std::cmp::Reverse(score_of(w)), dispatch_of(w), w.name.clone())
                 };
-                // Speed-preference ranking (Dec 25 2026, /fast and /slow):
-                // a COLD request — best prefix score across eligible
-                // workers below COLD_PREFIX_TOKEN_FLOOR estimated tokens —
-                // with an explicit fastest/slowest preference ranks workers
-                // by measured decode speed (tok/s) instead of cache score:
-                // descending for fastest, ascending for slowest. Workers
-                // without a measured speed sort AFTER measured ones but
-                // keep the cache order among themselves, so a fresh worker
-                // is neither starved nor a default winner. Equal speeds
-                // fall through to the dispatch-recency and name tiebreaks.
-                // A WARM request (best score at or above the floor) keeps
-                // the cache order even with a preference — a live KV
-                // prefix beats raw speed — and no preference (bare
-                // endpoint) is exactly the cache order above.
+                // Speed-blend ranking (Dec 25 2026; default-fast Dec 25 2026):
+                // a COLD request — best prefix score across eligible workers
+                // below COLD_PREFIX_TOKEN_FLOOR estimated tokens — ranks
+                // workers by measured decode speed (tok/s) instead of cache
+                // score. FASTEST (descending) is the DEFAULT, including a bare
+                // endpoint that carries no explicit preference; an explicit
+                // `slow` ranks slowest (ascending). This blend runs AFTER the
+                // eligibility funnel and owner-first partitioning and selects
+                // within the allowed set; it never inspects caller identity.
+                // Workers without a measured speed sort AFTER measured ones
+                // but keep the cache order among themselves, so a fresh worker
+                // is neither starved nor a default winner. Equal speeds fall
+                // through to the dispatch-recency and name tiebreaks. A WARM
+                // request (best score at or above the floor) keeps the cache
+                // order even with the default — a live KV prefix beats raw
+                // speed.
                 let speed_pref = match session.preference.trim().to_ascii_lowercase().as_str() {
-                    SPEED_FASTEST => Some(false),
                     SPEED_SLOWEST => Some(true),
-                    _ => None,
+                    // DEFAULT = FAST (Doug, Dec 25 2026): an explicit `fast`
+                    // token AND the absence of any preference (bare endpoint,
+                    // no header) both rank workers by measured speed on cold
+                    // requests. `slow` is the only opt-in to slowest-first.
+                    _ => Some(false),
                 };
                 let cold = eligible.iter().map(|w| score_of(w)).max().unwrap_or(0)
                     < cold_prefix_token_floor();
@@ -5326,27 +5332,45 @@ mod contribution_tests {
             "warm KV cache wins over the faster worker");
     }
 
-    /// Cold request + NO preference: exactly today's order — the
-    /// token-score tie (all zero) breaks by least-recent dispatch, and the
-    /// fast worker's speed is irrelevant.
+    /// Warm request + NO preference (DEFAULT = FAST): a live KV prefix
+    /// still beats raw speed — the default speed blend must not evict a
+    /// warm conversation. The worker holding the prefix is leased.
     #[tokio::test]
-    async fn cold_without_preference_keeps_cache_order() {
-        let f = fixture("speed-nopref");
-        let (w_recent, _rx1) = add_worker_with_rx(&f, "bob", "a-recent", 1);
-        let (w_older, _rx2) = add_worker_with_rx(&f, "bob", "b-older", 1);
-        // Out-of-scope records (another caller) keep scores at zero but
-        // give the workers distinct dispatch times; the older dispatch wins
-        // the tie. The recently-dispatched worker is also the fast one.
-        let msgs = vec![serde_json::json!({"role": "user", "content": "zed"})];
-        seed_record(&w_recent, "zed", msgs.clone(), 0.0);
-        seed_record(&w_older, "zed", msgs, 100.0);
-        seed_speed(&w_recent, 999.0);
+    async fn warm_request_without_preference_keeps_the_cache_warm_worker() {
+        let f = fixture("speed-warm-nopref");
+        let (w_warm, _rx1) = add_worker_with_rx(&f, "bob", "a-warm", 1);
+        let (w_fast, _rx2) = add_worker_with_rx(&f, "bob", "b-fast", 1);
+        seed_speed(&w_fast, 500.0);
+        // ~10KB system prompt + question, recorded on w_warm for dave/m:
+        // the prefix match clears the 2048-estimated-token floor => warm.
+        let big = serde_json::json!({"role": "system", "content": "x".repeat(10 * 1024)});
+        let question = serde_json::json!({"role": "user", "content": "q"});
+        seed_record(&w_warm, "dave", vec![big.clone(), question.clone()], 0.0);
+        let s = pref_session("dave", "", vec![big, question]);
+        let lease = f.core.reserve(s, false, Duration::from_millis(100), None).await
+            .expect("warm no-preference request leases a worker");
+        assert_eq!(lease.worker, w_warm.id,
+            "warm KV cache wins over the faster worker even with default-fast");
+    }
+
+    /// Cold request + NO preference (DEFAULT = FAST): the speed blend is
+    /// the default for every session, so the fastest measured worker is
+    /// leased — even though the slower worker would win the plain cache
+    /// order (zero-score tie, alphabetically-first name).
+    #[tokio::test]
+    async fn default_cold_request_ranks_by_measured_speed() {
+        let f = fixture("speed-default-fast");
+        let (w_slow, _rx1) = add_worker_with_rx(&f, "bob", "a-slow", 1);
+        let (w_fast, _rx2) = add_worker_with_rx(&f, "bob", "b-fast", 1);
+        seed_speed(&w_slow, 50.0);
+        seed_speed(&w_fast, 200.0);
+        // No records anywhere: the request is cold (best score 0 < floor).
         let s = pref_session("dave", "",
             vec![serde_json::json!({"role": "user", "content": "hi"})]);
         let lease = f.core.reserve(s, false, Duration::from_millis(100), None).await
-            .expect("no-preference request leases a worker");
-        assert_eq!(lease.worker, w_older.id,
-            "no preference => least-recently-dispatched wins the zero-score tie");
+            .expect("cold no-preference request leases a worker");
+        assert_eq!(lease.worker, w_fast.id,
+            "no preference => fastest worker wins on a cold request (default-fast)");
     }
 
     /// A worker with no measured speed never beats a measured one when a
@@ -5366,6 +5390,42 @@ mod contribution_tests {
             .expect("request leases a worker");
         assert_eq!(lease.worker, w_slow.id,
             "a measured worker beats an unmeasured one under preference");
+    }
+
+    /// Regression (Doug, Dec 25 2026): the speed blend must not special-case
+    /// caller identity. An owner caller and a guest caller, against the same
+    /// worker pool and the same cold no-preference request, are ranked by
+    /// the same criteria — both lease the fastest worker. Owner-first
+    /// partitioning still applies (an owner leases from their own workers,
+    /// a guest from the network pool), but the ranking within each allowed
+    /// set is identical and identity-blind.
+    #[tokio::test]
+    async fn owner_and_guest_callers_get_identical_speed_ranking() {
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+        // Owner caller "bob" owns both workers: leases the fastest of own.
+        let f_owner = fixture("blend-owner");
+        let (o_slow, _r1) = add_worker_with_rx(&f_owner, "bob", "a-slow", 1);
+        let (o_fast, _r2) = add_worker_with_rx(&f_owner, "bob", "b-fast", 1);
+        seed_speed(&o_slow, 50.0);
+        seed_speed(&o_fast, 200.0);
+        let s_owner = pref_session("bob", "", msgs.clone());
+        let lease_owner = f_owner.core.reserve(s_owner, false, Duration::from_millis(100), None).await
+            .expect("owner cold request leases a worker");
+        assert_eq!(lease_owner.worker, o_fast.id,
+            "owner caller: fastest worker wins on a cold no-preference request");
+
+        // Guest caller "dave" owns nothing — same pool, same request.
+        let f_guest = fixture("blend-guest");
+        let (g_slow, _r3) = add_worker_with_rx(&f_guest, "bob", "a-slow", 1);
+        let (g_fast, _r4) = add_worker_with_rx(&f_guest, "bob", "b-fast", 1);
+        seed_speed(&g_slow, 50.0);
+        seed_speed(&g_fast, 200.0);
+        let s_guest = pref_session("dave", "", msgs);
+        let lease_guest = f_guest.core.reserve(s_guest, false, Duration::from_millis(100), None).await
+            .expect("guest cold request leases a worker");
+        assert_eq!(lease_guest.worker, g_fast.id,
+            "guest caller: fastest worker wins on a cold no-preference request (identity-blind ranking)");
     }
 
     /// Feature 2: an owner-recall preemption holds the victim worker's

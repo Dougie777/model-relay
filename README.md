@@ -97,15 +97,16 @@ curl https://openmytoken.com/v1/chat/completions \
   -d '{"model":"llama3.2:3b","messages":[{"role":"user","content":"Hi"}]}'
 ```
 
-Optional path prefixes (combine, any order, at most two): `/fast/` and
-`/slow/` rank workers by measured speed — but only on COLD requests, where
-no connected worker holds a meaningful prefix of the conversation (under
-~2048 estimated tokens). A conversation that is already warm on a worker —
-including one opened with a large shared system prompt — stays there: the
-reusable KV cache beats raw speed. The bare `/v1/` path carries no
-preference and routes exactly like before. A context floor like `/256k/`
-or `/1m/` only routes to workers advertising at least that context. The
-`x-relay-preference: fastest|slowest` header overrides `fast`/`slow`.
+Optional path prefixes (combine, any order, at most two): on COLD requests —
+where no connected worker holds a meaningful prefix of the conversation
+(under ~2048 estimated tokens) — workers are ranked by measured speed,
+FASTEST by default, including the bare `/v1/` endpoint. An explicit `/slow/`
+ranks slowest first; `/fast/` stays fastest-first. A conversation that is
+already warm on a worker — including one opened with a large shared system
+prompt — stays there even with the default: the reusable KV cache beats raw
+speed. A context floor like `/256k/` or `/1m/` only routes to workers
+advertising at least that context. The `x-relay-preference: fastest|slowest`
+header overrides the speed choice on the bare endpoint.
 
 ## Features
 
@@ -114,10 +115,10 @@ or `/1m/` only routes to workers advertising at least that context. The
 - **Preemption with re-issue** — when an owner needs a machine back, borrowed
   requests are cancelled; not-yet-started ones are transparently re-issued to
   another worker. Guests are preempted before other owners.
-- **Fast / slow pools** — `fast`/`slow` requests rank workers by measured
-  decode speed when the request is cold (no worker holds a meaningful
-  conversation prefix); warm conversations stay cache-pinned, and requests
-  without a preference route exactly as before.
+- **Speed-blend routing (fast by default)** — on a cold request (no worker
+  holds a meaningful conversation prefix) workers are ranked by measured
+  decode speed, fastest first by default; `/fast/` and `/slow/` make the
+  choice explicit, and warm conversations stay cache-pinned regardless.
 - **Vision-aware routing** — the relay discovers vision support itself by
   probing each worker model with a tiny 1x1-image completion; requests with
   `image_url` parts only route to workers known to support vision.
