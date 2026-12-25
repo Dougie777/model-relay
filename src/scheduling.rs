@@ -130,15 +130,16 @@ fn preempt_hold_ms() -> u64 {
         .unwrap_or((PREEMPT_HOLD_SECS * 1000.0) as u64)
 }
 
-/// Cold-start floor for speed-preference routing (Dec 25 2026): a request
-/// is COLD when the best token-weighted prefix score across eligible
-/// workers is below this many ESTIMATED tokens — no worker holds a
-/// meaningful KV prefix for the conversation. On a cold request, a
-/// fastest/slowest preference ranks workers by measured decode speed
-/// instead of cache score; a warm request (best score at or above the
-/// floor) keeps cache routing even with a preference, because a live KV
-/// prefix beats raw speed. A shared system prompt at or above the floor
-/// therefore pins its conversations to the warm worker, by design.
+/// Cold-start floor for speed-blend routing (Dec 25 2026): a request is
+/// COLD when the best token-weighted prefix score across eligible workers
+/// is below this many ESTIMATED tokens — no worker holds a meaningful KV
+/// prefix for the conversation. On a cold request, workers are ranked by
+/// measured decode speed instead of cache score — FASTEST by DEFAULT,
+/// including a bare endpoint that carries no explicit preference; an
+/// explicit `slow` ranks slowest-first. A warm request (best score at or
+/// above the floor) keeps cache routing even with the default, because a
+/// live KV prefix beats raw speed. A shared system prompt at or above the
+/// floor therefore pins its conversations to the warm worker, by design.
 /// Overridable via the `RELAY_COLD_PREFIX_TOKEN_FLOOR` env var.
 pub const COLD_PREFIX_TOKEN_FLOOR: usize = 2048;
 
@@ -2277,24 +2278,29 @@ impl RelayCore {
                 let rank = |w: &WorkerState| -> (std::cmp::Reverse<usize>, f64, String) {
                     (std::cmp::Reverse(score_of(w)), dispatch_of(w), w.name.clone())
                 };
-                // Speed-preference ranking (Dec 25 2026, /fast and /slow):
-                // a COLD request — best prefix score across eligible
-                // workers below COLD_PREFIX_TOKEN_FLOOR estimated tokens —
-                // with an explicit fastest/slowest preference ranks workers
-                // by measured decode speed (tok/s) instead of cache score:
-                // descending for fastest, ascending for slowest. Workers
-                // without a measured speed sort AFTER measured ones but
-                // keep the cache order among themselves, so a fresh worker
-                // is neither starved nor a default winner. Equal speeds
-                // fall through to the dispatch-recency and name tiebreaks.
-                // A WARM request (best score at or above the floor) keeps
-                // the cache order even with a preference — a live KV
-                // prefix beats raw speed — and no preference (bare
-                // endpoint) is exactly the cache order above.
+                // Speed-blend ranking (Dec 25 2026; default-fast Dec 25 2026):
+                // a COLD request — best prefix score across eligible workers
+                // below COLD_PREFIX_TOKEN_FLOOR estimated tokens — ranks
+                // workers by measured decode speed (tok/s) instead of cache
+                // score. FASTEST (descending) is the DEFAULT, including a bare
+                // endpoint that carries no explicit preference; an explicit
+                // `slow` ranks slowest (ascending). This blend runs AFTER the
+                // eligibility funnel and owner-first partitioning and selects
+                // within the allowed set; it never inspects caller identity.
+                // Workers without a measured speed sort AFTER measured ones
+                // but keep the cache order among themselves, so a fresh worker
+                // is neither starved nor a default winner. Equal speeds fall
+                // through to the dispatch-recency and name tiebreaks. A WARM
+                // request (best score at or above the floor) keeps the cache
+                // order even with the default — a live KV prefix beats raw
+                // speed.
                 let speed_pref = match session.preference.trim().to_ascii_lowercase().as_str() {
-                    SPEED_FASTEST => Some(false),
                     SPEED_SLOWEST => Some(true),
-                    _ => None,
+                    // DEFAULT = FAST (Doug, Dec 25 2026): an explicit `fast`
+                    // token AND the absence of any preference (bare endpoint,
+                    // no header) both rank workers by measured speed on cold
+                    // requests. `slow` is the only opt-in to slowest-first.
+                    _ => Some(false),
                 };
                 let cold = eligible.iter().map(|w| score_of(w)).max().unwrap_or(0)
                     < cold_prefix_token_floor();
