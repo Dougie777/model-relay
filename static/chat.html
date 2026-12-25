@@ -22,6 +22,9 @@
     .msg.error{align-self:flex-start;background:var(--peach);color:var(--rust);border:1px solid #e7c9bb}
     .msg .meta{display:block;margin-top:6px;font-size:11px;opacity:.75}
     .msg .meta.speed-meta{margin-top:2px;font-variant-numeric:tabular-nums}
+    .msg .think{display:none;color:var(--muted);font-style:italic;font-size:12.5px;line-height:1.45;border-left:2px solid var(--line);padding:2px 0 2px 9px;margin:2px 0 8px;white-space:pre-wrap;overflow-wrap:anywhere}
+    .msg .think.show{display:block}
+    .msg .live-rate{display:block;margin-top:5px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
     .chat-form{display:flex;gap:9px;padding:12px 16px;border-top:1px solid var(--line);background:var(--surface)}
     .chat-form textarea{flex:1;min-height:44px;max-height:140px;resize:vertical}
     .chat-form button{align-self:flex-end}
@@ -35,6 +38,13 @@
     <span class="spacer"></span>
     <label for="model" style="display:block;gap:0">Model</label>
     <select id="model"></select>
+    <label for="thinking" style="display:block;gap:0">Thinking</label>
+    <select id="thinking" title="How much the model reasons before answering. Off = answer directly (fastest). Short/Deep cap the reasoning token budget.">
+      <option value="default">Default</option>
+      <option value="off">Off</option>
+      <option value="short">Short (≤256)</option>
+      <option value="deep">Deep (≤3072)</option>
+    </select>
   </header>
   <div class="cache-strip" id="cache-strip" hidden>
     <span class="stat cold" id="st-streak" title="Consecutive calls where this backend reused cached prefill">— streak</span>
@@ -217,6 +227,11 @@
       }
     }
 
+    // Token estimates for the split rates: the backend batches several tokens
+    // per SSE chunk, so count characters and divide by ~4 (display-only, the
+    // final totals come from `usage`).
+    const estTok = s => Math.max(0, (s || '').length) / 4;
+
     async function send() {
       const text = byId('prompt').value.trim();
       if (!text || generation) return;
@@ -232,24 +247,53 @@
       // Ask the relay for a final `relay_stats` SSE event; older relays
       // ignore the header and simply stream no stats.
       headers['x-relay-stats'] = '1';
+      // Thinking level: forwarded verbatim to the model (verified: the relay
+      // passes unknown request fields through to the backend).
+      const thinkingMode = byId('thinking').value;
+      const body = {
+        model: byId('model').value,
+        messages: history,
+        stream: true,
+        stream_options: { include_usage: true },
+        max_tokens: 2048,
+      };
+      if (thinkingMode === 'off') body.chat_template_kwargs = { enable_thinking: false };
+      if (thinkingMode === 'short') body.reasoning_budget_tokens = 256;
+      if (thinkingMode === 'deep') body.reasoning_budget_tokens = 3072;
       const started = performance.now();
+      // Streamed text, split by phase: thinking (reasoning_content) vs answer.
+      let think = '';
       let reply = '';
       let usage = null;
       let relayStats = null;
+      let t0r = 0, t1r = 0, t0c = 0, t1c = 0; // first/last delta per phase
+      const thinkEl = document.createElement('div');
+      thinkEl.className = 'think';
+      const bodyEl = document.createElement('div');
+      const liveEl = document.createElement('div');
+      liveEl.className = 'live-rate';
+      liveEl.hidden = true;
+      bubble.textContent = '';
+      bubble.append(thinkEl, bodyEl, liveEl);
+      const renderLive = () => {
+        const parts = [];
+        if (think && t1r > t0r) {
+          parts.push(`thinking ~${Math.round(estTok(think) / ((t1r - t0r) / 1000))} tok/s`);
+        }
+        if (reply && t1c > t0c) {
+          parts.push(`answer ~${Math.round(estTok(reply) / ((t1c - t0c) / 1000))} tok/s`);
+        }
+        if (parts.length) { liveEl.hidden = false; liveEl.textContent = parts.join(' · '); }
+        byId('log').scrollTop = byId('log').scrollHeight;
+      };
       try {
         const response = await fetch('/v1/chat/completions', {
           method: 'POST', signal: generation.signal, headers,
-          body: JSON.stringify({
-            model: byId('model').value,
-            messages: history,
-            stream: true,
-            stream_options: { include_usage: true },
-            max_tokens: 2048,
-          }),
+          body: JSON.stringify(body),
         });
         if (!response.ok) {
-          const body = await response.json().catch(() => null);
-          throw new Error(body?.error?.message || `Request failed (${response.status}).`);
+          const bodyText = await response.json().catch(() => null);
+          throw new Error(bodyText?.error?.message || `Request failed (${response.status}).`);
         }
         lastTurn = { status: response.status, ms: 0 };
         const reader = response.body.getReader();
@@ -270,24 +314,50 @@
             try { event = JSON.parse(payload); } catch { continue; }
             if (event.usage) usage = event.usage;
             if (event.relay_stats) relayStats = event.relay_stats;
-            const delta = event.choices?.[0]?.delta?.content;
-            if (delta) {
-              reply += delta;
-              bubble.textContent = reply;
-              byId('log').scrollTop = byId('log').scrollHeight;
+            const delta = event.choices?.[0]?.delta;
+            const reasoning = delta?.reasoning_content ?? delta?.reasoning;
+            if (reasoning) {
+              const now = performance.now();
+              if (!t0r) t0r = now;
+              t1r = now;
+              think += reasoning;
+              thinkEl.textContent = think;
+              thinkEl.classList.add('show');
             }
+            if (delta?.content) {
+              const now = performance.now();
+              if (!t0c) t0c = now;
+              t1c = now;
+              reply += delta.content;
+              bodyEl.textContent = reply;
+            }
+            renderLive();
           }
         }
         lastTurn.ms = Math.round(performance.now() - started);
-        if (!reply) bubble.textContent = '(Empty response)';
+        if (!reply && !think) bodyEl.textContent = '(Empty response)';
         history.push({ role: 'assistant', content: reply });
         const meta = document.createElement('span');
         meta.className = 'meta';
         const promptTokens = usage?.prompt_tokens;
         const cached = usage?.prompt_tokens_details?.cached_tokens;
+        const totalTokens = usage?.completion_tokens;
+        // Phase split (client-side estimate; rates over each phase's own window).
+        const phaseParts = [];
+        if (think && t1r > t0r) {
+          phaseParts.push(`thinking ~${Math.round(estTok(think))} tok (~${Math.round(estTok(think) / ((t1r - t0r) / 1000))} tok/s)`);
+        }
+        if (reply && t1c > t0c) {
+          phaseParts.push(`answer ~${Math.round(estTok(reply))} tok (~${Math.round(estTok(reply) / ((t1c - t0c) / 1000))} tok/s)`);
+        }
         meta.textContent = `${lastTurn.ms} ms`
           + (promptTokens ? ` · ${promptTokens} prompt tok` : '')
-          + (cached ? ` · ${cached} cached` : '');
+          + (cached ? ` · ${cached} cached` : '')
+          + (totalTokens ? ` · ${totalTokens} tok total` : '')
+          + (phaseParts.length ? ` · ${phaseParts.join(' · ')}` : '');
+        meta.title = 'phase token counts are ~estimates (chars ÷ 4); total comes from usage; '
+          + 'each rate is over its own phase window (thinking start→last thinking delta, answer start→last answer delta)';
+        liveEl.hidden = true;
         bubble.append(meta);
         const speedMeta = speedStatsLine(relayStats);
         if (speedMeta) bubble.append(speedMeta);
@@ -314,6 +384,16 @@
       }
     });
     byId('stop').addEventListener('click', () => generation?.abort());
+    // Remember the thinking level across chat windows.
+    try {
+      const saved = localStorage.getItem('relay-chat-thinking');
+      if (saved && [...byId('thinking').options].some(o => o.value === saved)) {
+        byId('thinking').value = saved;
+      }
+    } catch { /* private mode etc. */ }
+    byId('thinking').addEventListener('change', () => {
+      try { localStorage.setItem('relay-chat-thinking', byId('thinking').value); } catch {}
+    });
     // Mobile: keep the composer above the on-screen keyboard. The visual
     // viewport reports the area actually visible (keyboard excluded), so pin
     // the body height to it — the log flexes and the form lifts into view.
