@@ -48,3 +48,30 @@ fn route_tokens_control_speed_and_floor() {
     assert!(parse_route_tokens(&tokens(&["a", "b", "c"])).is_none());
     assert!(parse_route_tokens(&tokens(&["256kb"])).is_none());
 }
+
+#[test]
+fn own_token_restricts_routing_and_ranks_like_fast() {
+    // Own-servers-only endpoint (Doug, Dec 25 2026): the `own` token flags
+    // own-only eligibility and carries the same speed preference as `fast`.
+    let own = parse_route_tokens(&tokens(&["own"])).unwrap();
+    assert!(own.own_only);
+    assert!(!own.slowest && own.pref_explicit);
+    assert_eq!(own.min_context, 0);
+    // Case-insensitive like every other token.
+    assert!(parse_route_tokens(&tokens(&["OWN"])).unwrap().own_only);
+    // Two-token combos stay valid: own+fast, slow+own, own+context floor.
+    let fast = parse_route_tokens(&tokens(&["own", "fast"])).unwrap();
+    assert!(fast.own_only && fast.pref_explicit && !fast.slowest);
+    let slow = parse_route_tokens(&tokens(&["own", "slow"])).unwrap();
+    assert!(slow.own_only && slow.pref_explicit && slow.slowest);
+    let floored = parse_route_tokens(&tokens(&["own", "256k"])).unwrap();
+    assert!(floored.own_only);
+    assert_eq!(floored.min_context, 256 * 1024);
+    // Three tokens stay rejected: /own/fast/256k/ is a 404.
+    assert!(parse_route_tokens(&tokens(&["own", "fast", "256k"])).is_none());
+    // Every other route keeps own_only false.
+    assert!(!parse_route_tokens(&tokens(&[])).unwrap().own_only);
+    assert!(!parse_route_tokens(&tokens(&["fast"])).unwrap().own_only);
+    assert!(!parse_route_tokens(&tokens(&["slow"])).unwrap().own_only);
+    assert!(!parse_route_tokens(&tokens(&["256k"])).unwrap().own_only);
+}

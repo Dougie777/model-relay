@@ -287,6 +287,11 @@ pub struct Session {
     pub key_id: Option<String>,
     pub min_context: u64,
     pub preference: String,
+    /// Own-servers-only routing (`/own/...` route token, Doug Dec 25 2026):
+    /// restricts reserve() eligibility to machines owned by `caller`.
+    /// Ranking, admission, and preemption otherwise behave exactly as for
+    /// a normal request; network workers are never considered.
+    pub own_only: bool,
     pub cache_key: Option<String>,
     /// True when the request carries image_url content parts.
     pub vision: bool,
@@ -365,7 +370,7 @@ impl Session {
         kind: JobKind,
     ) -> (Arc<Self>, mpsc::Receiver<Downstream>) {
         let (session, rx) = Self::with_pin(None, caller, key_id, min_context, preference,
-                                             cache_key, vision, model, body, kind, false);
+                                             cache_key, vision, model, body, kind, false, false);
         (session, rx)
     }
 
@@ -382,6 +387,7 @@ impl Session {
         body: serde_json::Value,
         kind: JobKind,
         stats_optin: bool,
+        own_only: bool,
     ) -> (Arc<Self>, mpsc::Receiver<Downstream>) {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         // Signature + request excerpt are computed once, before the session
@@ -394,6 +400,7 @@ impl Session {
             key_id,
             min_context,
             preference,
+            own_only,
             cache_key,
             vision,
             model,
@@ -2158,6 +2165,14 @@ impl RelayCore {
                         && (session.min_context == 0
                             || w.contexts.get(&session.model).copied().unwrap_or(0)
                                 >= session.min_context)
+                        // Own-servers-only routing (Doug, Dec 25 2026): the
+                        // /own route token restricts candidates to machines
+                        // owned by the caller — the same owner match the
+                        // own/rest partition below uses. Network workers are
+                        // never considered, so nothing can spill to them.
+                        && (!session.own_only || session.caller.as_deref()
+                            .map(|caller| caller == w.owner.as_str())
+                            .unwrap_or(false))
                         && exclude.as_deref().map(|e| e != w.id.as_str()).unwrap_or(true))
                     .filter(|w| {
                         // Bad workers are out of circulation while suspended.
@@ -2205,7 +2220,14 @@ impl RelayCore {
                     }
                 }
                 if eligible.is_empty() {
-                    return Err(if session.vision {
+                    return Err(if session.own_only {
+                        // Own-servers-only routing (Doug, Dec 25 2026): the
+                        // caller has no eligible own workers for this model.
+                        // Fail cleanly — never spill to network capacity.
+                        RelayError::new(503, "no_own_worker",
+                            format!("No own worker is connected serving the model {}.",
+                                session.model))
+                    } else if session.vision {
                         RelayError::new(503, "no_vision_worker",
                             format!("No connected worker serves {} with vision support.",
                                 session.model))
@@ -4923,6 +4945,15 @@ mod contribution_tests {
             "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat)
     }
 
+    /// Own-only session (`/own/...` route token): eligibility restricted to
+    /// the caller's own machines.
+    fn own_session_with_rx(caller: &str) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+        Session::with_pin(
+            None, Some(caller.to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat, false,
+            true)
+    }
+
     /// Put one in-flight lease on `worker` directly (test setup helper).
     fn lease_on(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, session: Arc<Session>,
                 allocation: Allocation) -> Arc<Lease> {
@@ -5213,6 +5244,64 @@ mod contribution_tests {
         let (s_bob2, _rb2) = session_with_rx("bob");
         f.core.reserve(s_bob2, false, Duration::from_millis(100), None).await
             .expect("the owner is always eligible on his own worker");
+    }
+
+    /// Own-only routing (`/own/...` route token, Doug Dec 25 2026): a session
+    /// with own_only set leases on the caller's own worker even when another
+    /// owner's worker sits idle — the core guarantee of the own endpoint.
+    #[tokio::test]
+    async fn own_only_routes_to_callers_own_worker_not_network() {
+        let _env = env_lock();
+        let f = fixture("own-route-basic");
+        let (bob_worker, _rx) = add_worker_with_rx(&f, "bob", "own-net-w1", 2);
+        let (alice_worker, _rx) = add_worker_with_rx(&f, "alice", "own-alice-w1", 2);
+        let (session, _rx) = own_session_with_rx("alice");
+        let lease = f.core.reserve(session, true, Duration::from_millis(50), None).await
+            .expect("alice admitted on her own node");
+        assert_eq!(lease.worker, alice_worker.id,
+            "own_only must land on the caller's own worker, not the idle network worker");
+        assert_ne!(lease.worker, bob_worker.id);
+    }
+
+    /// An own-only caller with no eligible own workers fails cleanly with
+    /// `no_own_worker` — never a silent spill to another owner's worker.
+    #[tokio::test]
+    async fn own_only_without_own_workers_fails_cleanly() {
+        let f = fixture("own-route-none");
+        let (_bob_worker, _rx) = add_worker_with_rx(&f, "bob", "own-net-w1", 2);
+        let (session, _rx) = own_session_with_rx("alice");
+        let outcome = f.core.reserve(session, true, Duration::from_millis(50), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "no_own_worker"),
+            "no own workers => clean no_own_worker, never a spill to bob's worker");
+    }
+
+    /// The caller's own worker is paused: still `no_own_worker` (an idle
+    /// network worker must not absorb the request), and the error is not
+    /// "workers_busy".
+    #[tokio::test]
+    async fn own_only_paused_own_worker_does_not_spill() {
+        let _env = env_lock();
+        let f = fixture("own-route-paused");
+        let (alice_worker, _rx) = add_worker_with_rx(&f, "alice", "own-alice-w1", 2);
+        let (_bob_worker, _rx) = add_worker_with_rx(&f, "bob", "own-net-w1", 2);
+        alice_worker.paused.store(true, Ordering::Relaxed);
+        let (session, _rx) = own_session_with_rx("alice");
+        let outcome = f.core.reserve(session, true, Duration::from_millis(50), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "no_own_worker"),
+            "paused own worker + idle network worker => no_own_worker, no spill");
+    }
+
+    /// A non-own session is unaffected by the own_only plumbing: it still
+    /// routes onto network workers (the owner-first partition is unchanged).
+    #[tokio::test]
+    async fn normal_session_still_uses_network_workers() {
+        let _env = env_lock();
+        let f = fixture("own-route-normal");
+        let (_bob_worker, _rx) = add_worker_with_rx(&f, "bob", "own-net-w1", 2);
+        let (session, _rx) = session_with_rx("alice");
+        let lease = f.core.reserve(session, true, Duration::from_millis(50), None).await
+            .expect("alice admitted on the network worker");
+        assert_eq!(lease.allocation, Allocation::Avail);
     }
 
     /// Feature 1: the affinity window expires — once
@@ -5767,7 +5856,8 @@ mod stats_features_tests {
     fn chat_session(stats_optin: bool) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
         Session::with_pin(
             None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
-            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat, stats_optin)
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat, stats_optin,
+            false)
     }
 
     #[test]
