@@ -2861,12 +2861,16 @@ async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
     ));
     c_rx.recv().await.unwrap();
 
+    // A shared ~10KB prompt keeps bob's conversation WARM (>= the ~2048
+    // estimated-token cold floor) so this affinity test is governed by cache
+    // affinity, not by the default-fast speed blend on cold requests.
+    let prompt = "x".repeat(10 * 1024);
     // Warm-up: bob's conversation lands on alice's node (name tie-break) and
     // its reply record makes alice's node the warm choice for follow-ups.
-    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", &prompt).await;
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable");
-    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", &prompt).await;
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable",
         "bob's conversation is warm on alice's node");
@@ -2895,7 +2899,7 @@ async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
 
     // bob (a guest on alice's node) is affinity-excluded: his request routes
     // to carol's node even though alice's node has a free, warmer slot.
-    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", &prompt).await;
     assert_eq!(status, 200, "the guest is served elsewhere");
     assert_eq!(body["choices"][0]["message"]["content"], "carol-machine",
         "the owner-warmed worker is affinity-excluded for guests");
@@ -2903,7 +2907,7 @@ async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
     // Window expiry (RELAY_OWNER_AFFINITY_SECS=4): once it passes, bob's
     // warm record pulls him back onto alice's node.
     tokio::time::sleep(std::time::Duration::from_millis(4300)).await;
-    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", &prompt).await;
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable",
         "after the affinity window expires the warm node is eligible again");
