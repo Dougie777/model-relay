@@ -257,7 +257,11 @@ function renderMyStats(stats) {
     stats.avg_speed ? `${stats.avg_speed.toFixed(1)} tok/s` : '—';
   byId('ms-bar').textContent =
     stats.bar_tps ? `${stats.bar_tps.toFixed(1)} tok/s` : '—';
-  byId('ms-fresh').textContent = stats.fresh ? 'Active' : 'Expired — contribute to refresh';
+  byId('ms-fresh').textContent = stats.fresh
+    ? 'Active'
+    : (Number(stats.jobs_served) > 0
+      ? 'Expired — contribute to refresh'
+      : 'Not active yet — serve a job to activate');
   byId('ms-contributed').textContent = count(stats.contribution_30d);
   byId('ms-other').textContent = count(stats.other_consumption_30d);
   byId('ms-own').textContent = count(stats.own_consumption_30d);
