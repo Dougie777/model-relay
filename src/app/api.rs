@@ -52,10 +52,18 @@ fn preference_for(headers: &HeaderMap, options: RouteOptions) -> String {
             return SPEED_FASTEST.to_string();
         }
     }
-    if options.slowest {
-        SPEED_SLOWEST.to_string()
+    // Only an explicit /fast or /slow route token sets a preference: on a
+    // cold start those rank workers by measured speed. The bare endpoint
+    // carries NO preference (empty string) so its routing stays exactly
+    // cache-first (Dec 25 2026).
+    if options.pref_explicit {
+        if options.slowest {
+            SPEED_SLOWEST.to_string()
+        } else {
+            SPEED_FASTEST.to_string()
+        }
     } else {
-        SPEED_FASTEST.to_string()
+        String::new()
     }
 }
 
