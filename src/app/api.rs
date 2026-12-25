@@ -266,6 +266,14 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         // Master dashboard session and guests carry no owner identity.
         Auth::Admin(_) | Auth::Guest => None,
     };
+    // Own-servers-only endpoint (Doug, Dec 25 2026): /own/... restricts
+    // routing to the caller's own machines, so it requires an owner
+    // identity. Guests and master dashboard sessions carry none — reject
+    // cleanly here rather than failing inside the scheduler.
+    if options.own_only && caller.is_none() {
+        return error_response(RelayError::new(403, "owner_required",
+            "The /own endpoint requires an owner identity (API key or owner session)."));
+    }
     let key_id = match &auth {
         Auth::ApiKey(_, id) => Some(id.clone()),
         _ => None,
@@ -360,7 +368,7 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         .unwrap_or(false);
     let (session, rx) = Session::with_pin(
         pinned, caller, key_id, options.min_context, preference.clone(), cache_key, vision,
-        model.clone(), parsed, JobKind::Chat, stats_optin);
+        model.clone(), parsed, JobKind::Chat, stats_optin, options.own_only);
     // Dashboard client visibility (Dec 24 2026): remember which application
     // is calling (User-Agent) and which API key authenticated it (label).
     session.set_user_agent(headers.get("user-agent")

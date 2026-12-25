@@ -73,6 +73,10 @@ pub struct RouteOptions {
     /// (fastest) speed blend, while warm conversations stay cache-pinned
     /// (Dec 25 2026).
     pub pref_explicit: bool,
+    /// Own-servers-only routing (Doug, Dec 25 2026): the `own` route token
+    /// restricts worker eligibility to machines owned by the caller.
+    /// Default false — every other route may draw on the whole network.
+    pub own_only: bool,
     pub min_context: u64,
 }
 
@@ -88,6 +92,13 @@ pub fn parse_route_tokens(tokens: &[String]) -> Option<RouteOptions> {
             options.pref_explicit = true;
         } else if token == "slow" {
             options.slowest = true;
+            options.pref_explicit = true;
+        } else if token == "own" {
+            // Own-servers-only endpoint (Doug, Dec 25 2026): eligibility is
+            // restricted to the caller's own machines. The speed preference
+            // matches `fast`, so a bare /own/... ranks like /fast/....
+            options.own_only = true;
+            options.slowest = false;
             options.pref_explicit = true;
         } else {
             options.min_context = parse_context_size(&token)?;

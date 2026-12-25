@@ -719,6 +719,180 @@ async fn bare_endpoint_serves_cold_chat_requests() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// Own-servers endpoint (Doug, Dec 25 2026): POST /own/v1/chat/completions
+/// is the fast endpoint restricted to the caller's OWN machines — each
+/// owner's request is served by their own worker, never the network's.
+#[tokio::test]
+async fn own_endpoint_routes_to_callers_own_worker() {
+    let server = start_server("own-route", &[("alice", "alice-password-123"),
+                                             ("bob", "bob-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    server.ledger.credit_owner_for_test("bob", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    let w_alice = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-w".to_string(),
+        vec!["shared-model".to_string()], HashMap::new(), "alice-machine".to_string(), a_tx));
+    let w_bob = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        bob_key.clone(), "bob".to_string(), "bob-w".to_string(),
+        vec!["shared-model".to_string()], HashMap::new(), "bob-machine".to_string(), b_tx));
+    a_rx.recv().await.unwrap();
+    b_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let post_own = |key: &str| {
+        let client = client.clone();
+        let port = server.port;
+        let key = key.to_string();
+        async move {
+            client.post(format!("http://127.0.0.1:{port}/own/v1/chat/completions"))
+                .bearer_auth(&key)
+                .json(&serde_json::json!({
+                    "model": "shared-model",
+                    "messages": [{ "role": "user", "content": "hi" }],
+                    "stream": false,
+                }))
+                .send().await.unwrap()
+        }
+    };
+
+    let alice_resp = post_own(&alice_key).await;
+    assert_eq!(alice_resp.status(), 200);
+    let alice_body: serde_json::Value = alice_resp.json().await.unwrap();
+    assert_eq!(alice_body["choices"][0]["message"]["content"], "alice-machine",
+        "alice's /own/ request must be served by alice's own worker");
+
+    let bob_resp = post_own(&bob_key).await;
+    assert_eq!(bob_resp.status(), 200);
+    let bob_body: serde_json::Value = bob_resp.json().await.unwrap();
+    assert_eq!(bob_body["choices"][0]["message"]["content"], "bob-machine",
+        "bob's /own/ request must be served by bob's own worker");
+
+    w_alice.abort();
+    w_bob.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// The core own-endpoint guarantee: a caller with no own worker must NOT have
+/// their /own/ request land on (or spill onto) another owner's idle worker —
+/// they get the clean no_own_worker 5xx, not a 200 from someone else's box.
+#[tokio::test]
+async fn own_endpoint_never_spills_to_another_owner_worker() {
+    let server = start_server("own-no-spill", &[("alice", "alice-password-123"),
+                                                 ("bob", "bob-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    server.ledger.credit_owner_for_test("bob", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    // Bob's worker is online and idle, serving the model Alice asks for.
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    let w_bob = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        bob_key, "bob".to_string(), "bob-w".to_string(),
+        vec!["shared-model".to_string()], HashMap::new(), "bob-machine".to_string(), b_tx));
+    b_rx.recv().await.unwrap();
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/own/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({
+            "model": "shared-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 503, "no own worker => clean 5xx, never a spill");
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "no_own_worker");
+    assert!(body["error"]["message"].as_str().unwrap_or("").contains("own worker"),
+        "error must mention the caller's own workers: {body}");
+    w_bob.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// An owner whose worker does not serve the requested model gets the clean
+/// no_own_worker error (the network worker serving it does not count), while
+/// their own model still routes to their own box.
+#[tokio::test]
+async fn own_endpoint_without_own_worker_for_model_fails_cleanly() {
+    let server = start_server("own-no-model", &[("alice", "alice-password-123"),
+                                                 ("bob", "bob-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    server.ledger.credit_owner_for_test("bob", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    // Alice's worker serves only alice-model; Bob's serves shared-model.
+    let w_alice = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-w".to_string(),
+        vec!["alice-model".to_string()], HashMap::new(), "alice-machine".to_string(), a_tx));
+    let w_bob = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        bob_key, "bob".to_string(), "bob-w".to_string(),
+        vec!["shared-model".to_string()], HashMap::new(), "bob-machine".to_string(), b_tx));
+    a_rx.recv().await.unwrap();
+    b_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let post_own = |model: &str| {
+        let client = client.clone();
+        let port = server.port;
+        let key = alice_key.clone();
+        let model = model.to_string();
+        async move {
+            client.post(format!("http://127.0.0.1:{port}/own/v1/chat/completions"))
+                .bearer_auth(&key)
+                .json(&serde_json::json!({
+                    "model": model,
+                    "messages": [{ "role": "user", "content": "hi" }],
+                    "stream": false,
+                }))
+                .send().await.unwrap()
+        }
+    };
+
+    // shared-model: only Bob's worker serves it => clean no_own_worker.
+    let response = post_own("shared-model").await;
+    assert_eq!(response.status(), 503);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "no_own_worker");
+    // alice-model: her own worker serves it => 200 from her box.
+    let response = post_own("alice-model").await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "alice-machine");
+
+    w_alice.abort();
+    w_bob.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Guests (master dashboard sessions, no owner identity) are rejected cleanly
+/// on /own/ — there is no owner to restrict routing to.
+#[tokio::test]
+async fn own_endpoint_rejects_guest_identity() {
+    let server = start_server("own-guest", &[]).await;
+    let cookie = dashboard_cookie(server.port).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/own/v1/chat/completions", server.port))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({
+            "model": "shared-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 403);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "owner_required");
+}
+
 #[tokio::test]
 async fn docs_endpoints_serve_embedded_readme() {
     let server = start_server("docs", &[]).await;

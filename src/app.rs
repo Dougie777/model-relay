@@ -220,6 +220,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
         .route("/slow/v1/chat/completions", post(chat_completions))
+        // Own-servers-only endpoint (Doug, Dec 25 2026): same surface as
+        // /fast, restricted to the caller's own machines. The catch-all
+        // /{p1}/v1/... would match too; the explicit route is for parity
+        // and discoverability.
+        .route("/own/v1/chat/completions", post(chat_completions))
         .route("/{p1}/v1/chat/completions", post(chat_completions))
         .route("/{p1}/{p2}/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(list_models))
