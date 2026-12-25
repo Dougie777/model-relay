@@ -5239,6 +5239,135 @@ mod contribution_tests {
         unsafe { std::env::remove_var("RELAY_OWNER_AFFINITY_SECS") };
     }
 
+    /// --- Speed-preference routing (Dec 25 2026, /fast and /slow) ---
+
+    /// Seed a measured decode speed on a worker via its Timing totals
+    /// (generation tokens over generation seconds), the same source
+    /// measured_tok_s() reads first.
+    fn seed_speed(w: &Arc<WorkerState>, tok_s: f64) {
+        *w.timing.lock().unwrap_or_else(|e| e.into_inner()) = Timing {
+            generation_tokens: (tok_s * 2.0) as u64,
+            generation_secs: 2.0,
+            ..Default::default()
+        };
+    }
+
+    /// Seed a prefix record on a worker for (caller, "m"), dispatched now
+    /// (or `age` seconds ago) so it is inside RECORD_TTL.
+    fn seed_record(w: &Arc<WorkerState>, caller: &str, messages: Vec<serde_json::Value>,
+                   age: f64) {
+        *w.record.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorkerRecord::new(
+            (Some(caller.to_string()), "m".to_string()),
+            messages, None, epoch() - age));
+    }
+
+    /// Session for `caller` with an explicit preference and message body.
+    fn pref_session(caller: &str, preference: &str,
+                    messages: Vec<serde_json::Value>) -> Arc<Session> {
+        let (session, _rx) = Session::new(
+            Some(caller.to_string()), None, 0, preference.to_string(), None, false,
+            "m".to_string(), serde_json::json!({"messages": messages}), JobKind::Chat);
+        session
+    }
+
+    /// Cold request + fastest preference: the worker with the higher
+    /// measured decode speed is leased, even though the slower one would
+    /// win the plain cache order (both scores are zero and it has the
+    /// alphabetically-first name).
+    #[tokio::test]
+    async fn cold_fastest_preference_ranks_by_measured_speed() {
+        let f = fixture("speed-fastest");
+        let (w_slow, _rx1) = add_worker_with_rx(&f, "bob", "a-slow", 1);
+        let (w_fast, _rx2) = add_worker_with_rx(&f, "bob", "b-fast", 1);
+        seed_speed(&w_slow, 50.0);
+        seed_speed(&w_fast, 200.0);
+        // No records anywhere: the request is cold (best score 0 < floor).
+        let s = pref_session("dave", "fastest",
+            vec![serde_json::json!({"role": "user", "content": "hi"})]);
+        let lease = f.core.reserve(s, false, Duration::from_millis(100), None).await
+            .expect("cold fastest request leases a worker");
+        assert_eq!(lease.worker, w_fast.id, "the fastest worker must win");
+    }
+
+    /// Cold request + slowest preference: the slower worker is leased
+    /// (preference match is case-insensitive).
+    #[tokio::test]
+    async fn cold_slowest_preference_ranks_by_measured_speed() {
+        let f = fixture("speed-slowest");
+        let (w_slow, _rx1) = add_worker_with_rx(&f, "bob", "a-slow", 1);
+        let (w_fast, _rx2) = add_worker_with_rx(&f, "bob", "b-fast", 1);
+        seed_speed(&w_slow, 50.0);
+        seed_speed(&w_fast, 200.0);
+        let s = pref_session("dave", "Slowest",
+            vec![serde_json::json!({"role": "user", "content": "hi"})]);
+        let lease = f.core.reserve(s, false, Duration::from_millis(100), None).await
+            .expect("cold slowest request leases a worker");
+        assert_eq!(lease.worker, w_slow.id, "the slowest worker must win");
+    }
+
+    /// Warm request + fastest preference: the worker holding a KV prefix at
+    /// or above the cold floor is leased, NOT the faster worker — a live
+    /// cache beats raw speed by design.
+    #[tokio::test]
+    async fn warm_request_keeps_the_cache_warm_worker_despite_fastest_preference() {
+        let f = fixture("speed-warm");
+        let (w_warm, _rx1) = add_worker_with_rx(&f, "bob", "a-warm", 1);
+        let (w_fast, _rx2) = add_worker_with_rx(&f, "bob", "b-fast", 1);
+        seed_speed(&w_fast, 500.0);
+        // ~10KB system prompt + question, recorded on w_warm for dave/m:
+        // the prefix match clears the 2048-estimated-token floor => warm.
+        let big = serde_json::json!({"role": "system", "content": "x".repeat(10 * 1024)});
+        let question = serde_json::json!({"role": "user", "content": "q"});
+        seed_record(&w_warm, "dave", vec![big.clone(), question.clone()], 0.0);
+        let s = pref_session("dave", "fastest", vec![big, question]);
+        let lease = f.core.reserve(s, false, Duration::from_millis(100), None).await
+            .expect("warm request leases a worker");
+        assert_eq!(lease.worker, w_warm.id,
+            "warm KV cache wins over the faster worker");
+    }
+
+    /// Cold request + NO preference: exactly today's order — the
+    /// token-score tie (all zero) breaks by least-recent dispatch, and the
+    /// fast worker's speed is irrelevant.
+    #[tokio::test]
+    async fn cold_without_preference_keeps_cache_order() {
+        let f = fixture("speed-nopref");
+        let (w_recent, _rx1) = add_worker_with_rx(&f, "bob", "a-recent", 1);
+        let (w_older, _rx2) = add_worker_with_rx(&f, "bob", "b-older", 1);
+        // Out-of-scope records (another caller) keep scores at zero but
+        // give the workers distinct dispatch times; the older dispatch wins
+        // the tie. The recently-dispatched worker is also the fast one.
+        let msgs = vec![serde_json::json!({"role": "user", "content": "zed"})];
+        seed_record(&w_recent, "zed", msgs.clone(), 0.0);
+        seed_record(&w_older, "zed", msgs, 100.0);
+        seed_speed(&w_recent, 999.0);
+        let s = pref_session("dave", "",
+            vec![serde_json::json!({"role": "user", "content": "hi"})]);
+        let lease = f.core.reserve(s, false, Duration::from_millis(100), None).await
+            .expect("no-preference request leases a worker");
+        assert_eq!(lease.worker, w_older.id,
+            "no preference => least-recently-dispatched wins the zero-score tie");
+    }
+
+    /// A worker with no measured speed never beats a measured one when a
+    /// preference is set — even a very slow measured worker — while keeping
+    /// the unmeasured workers in cache order among themselves.
+    #[tokio::test]
+    async fn unmeasured_worker_loses_to_a_measured_one_under_preference() {
+        let f = fixture("speed-unmeasured");
+        // Alphabetically first AND zero-score tie-winner without the
+        // preference; must lose to the measured worker.
+        let (w_none, _rx1) = add_worker_with_rx(&f, "bob", "a-none", 1);
+        let (w_slow, _rx2) = add_worker_with_rx(&f, "bob", "b-slow", 1);
+        seed_speed(&w_slow, 5.0);
+        let s = pref_session("dave", "fastest",
+            vec![serde_json::json!({"role": "user", "content": "hi"})]);
+        let lease = f.core.reserve(s, false, Duration::from_millis(100), None).await
+            .expect("request leases a worker");
+        assert_eq!(lease.worker, w_slow.id,
+            "a measured worker beats an unmeasured one under preference");
+    }
+
     /// Feature 2: an owner-recall preemption holds the victim worker's
     /// freed slot for the preempting session. Phase A checks the hold's
     /// eligibility rule directly (only the holding session may lease);

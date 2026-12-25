@@ -253,8 +253,13 @@ mod tests {
         // Truncated incoming: only two messages count.
         let truncated = matching_prefix_tokens(Some(&rec), &[one.clone(), two.clone()]);
         assert!(full > truncated);
-        assert_eq!(truncated, matching_prefix_tokens(Some(&rec),
-            &[one.clone(), json!({"role": "assistant", "content": "TWO"})]));
+        // An incoming history that edits message two stops there: it scores
+        // exactly the first message's tokens, whether or not message three
+        // later matches again.
+        let first_only = matching_prefix_tokens(Some(&rec), &[one.clone()]);
+        assert_eq!(matching_prefix_tokens(Some(&rec),
+            &[one.clone(), json!({"role": "assistant", "content": "TWO"}), three.clone()]),
+            first_only);
         // Edited history: matches stop at the first difference (message 1).
         let edited = matching_prefix_tokens(Some(&rec),
             &[one.clone(), json!({"role": "assistant", "content": "EDIT"}), three.clone()]);
