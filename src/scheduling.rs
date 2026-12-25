@@ -8,11 +8,11 @@ use tokio::sync::{mpsc, Notify};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::protocol::{
-    BENCHMARK_TOKENS, CHUNK_SIZE, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
-    WorkerFrame,
+    BENCHMARK_TOKENS, CHUNK_SIZE, OWNER_SAMPLES, RelayError, SPEED_FASTEST, SPEED_SLOWEST,
+    ServerFrame, WorkerFrame,
 };
 use crate::comms;
-use crate::routing::{matching_prefix, same_scope, WorkerRecord};
+use crate::routing::{matching_prefix, matching_prefix_tokens, same_scope, WorkerRecord};
 use crate::ledger::{effective_speed, LedgerStore, MIN_CREDIT_TPS, SPEED_CAP_MULT};
 use crate::usage::UsageStore;
 use crate::abuse::AbuseMonitor;
@@ -128,6 +128,28 @@ fn preempt_hold_ms() -> u64 {
         .filter(|value| value.is_finite() && *value >= 0.0)
         .map(|value| (value * 1000.0) as u64)
         .unwrap_or((PREEMPT_HOLD_SECS * 1000.0) as u64)
+}
+
+/// Cold-start floor for speed-preference routing (Dec 25 2026): a request
+/// is COLD when the best token-weighted prefix score across eligible
+/// workers is below this many ESTIMATED tokens — no worker holds a
+/// meaningful KV prefix for the conversation. On a cold request, a
+/// fastest/slowest preference ranks workers by measured decode speed
+/// instead of cache score; a warm request (best score at or above the
+/// floor) keeps cache routing even with a preference, because a live KV
+/// prefix beats raw speed. A shared system prompt at or above the floor
+/// therefore pins its conversations to the warm worker, by design.
+/// Overridable via the `RELAY_COLD_PREFIX_TOKEN_FLOOR` env var.
+pub const COLD_PREFIX_TOKEN_FLOOR: usize = 2048;
+
+/// The configured cold-start floor, read from
+/// `RELAY_COLD_PREFIX_TOKEN_FLOOR` when set (invalid values fall back to
+/// the default).
+fn cold_prefix_token_floor() -> usize {
+    std::env::var("RELAY_COLD_PREFIX_TOKEN_FLOOR")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(COLD_PREFIX_TOKEN_FLOOR)
 }
 
 /// Suspension rounds without recovery before a worker is auto-paused
@@ -2228,11 +2250,12 @@ impl RelayCore {
                     })
                     .collect();
                 // Prefix-match routing: score each eligible worker by the
-                // longest conversation prefix its last successful request
-                // shares with this one (from index zero, scope-checked).
-                // Highest score wins; ties (including all-zero) break by
-                // least recently dispatched, never-used workers first.
-                // Owner-first still applies as the primary partition.
+                // token-weighted conversation prefix its last successful
+                // request shares with this one (from index zero,
+                // scope-checked). Highest score wins; ties (including
+                // all-zero) break by least recently dispatched, never-used
+                // workers first. Owner-first still applies as the primary
+                // partition.
                 let incoming: Option<&Vec<serde_json::Value>> =
                     session.body.get("messages").and_then(serde_json::Value::as_array);
                 let score_of = |w: &WorkerState| -> usize {
@@ -2243,7 +2266,7 @@ impl RelayCore {
                     }
                     let record = record.filter(|r| epoch() - r.dispatched <= RECORD_TTL);
                     match incoming {
-                        Some(messages) => matching_prefix(record, messages),
+                        Some(messages) => matching_prefix_tokens(record, messages),
                         None => 0,
                     }
                 };
@@ -2253,6 +2276,50 @@ impl RelayCore {
                 };
                 let rank = |w: &WorkerState| -> (std::cmp::Reverse<usize>, f64, String) {
                     (std::cmp::Reverse(score_of(w)), dispatch_of(w), w.name.clone())
+                };
+                // Speed-preference ranking (Dec 25 2026, /fast and /slow):
+                // a COLD request — best prefix score across eligible
+                // workers below COLD_PREFIX_TOKEN_FLOOR estimated tokens —
+                // with an explicit fastest/slowest preference ranks workers
+                // by measured decode speed (tok/s) instead of cache score:
+                // descending for fastest, ascending for slowest. Workers
+                // without a measured speed sort AFTER measured ones but
+                // keep the cache order among themselves, so a fresh worker
+                // is neither starved nor a default winner. Equal speeds
+                // fall through to the dispatch-recency and name tiebreaks.
+                // A WARM request (best score at or above the floor) keeps
+                // the cache order even with a preference — a live KV
+                // prefix beats raw speed — and no preference (bare
+                // endpoint) is exactly the cache order above.
+                let speed_pref = match session.preference.trim().to_ascii_lowercase().as_str() {
+                    SPEED_FASTEST => Some(false),
+                    SPEED_SLOWEST => Some(true),
+                    _ => None,
+                };
+                let cold = eligible.iter().map(|w| score_of(w)).max().unwrap_or(0)
+                    < cold_prefix_token_floor();
+                let speed_pref = if cold { speed_pref } else { None };
+                let order = |a: &WorkerState, b: &WorkerState| -> std::cmp::Ordering {
+                    let speed = |w: &WorkerState| match speed_pref {
+                        Some(slowest) => w.measured_tok_s().map(|v| if slowest { v } else { -v }),
+                        None => None,
+                    };
+                    match (speed(a), speed(b)) {
+                        (Some(va), Some(vb)) => {
+                            let (ka, kb) = (rank(a), rank(b));
+                            va.total_cmp(&vb)
+                                .then(ka.1.total_cmp(&kb.1))
+                                .then(ka.2.cmp(&kb.2))
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => {
+                            let (ka, kb) = (rank(a), rank(b));
+                            ka.0.cmp(&kb.0)
+                                .then(ka.1.total_cmp(&kb.1))
+                                .then(ka.2.cmp(&kb.2))
+                        }
+                    }
                 };
                 let mut own: Vec<Arc<WorkerState>> = Vec::new();
                 let mut rest: Vec<Arc<WorkerState>> = Vec::new();
@@ -2267,14 +2334,8 @@ impl RelayCore {
                     }
                 }
                 let cache_started = Instant::now();
-                own.sort_by(|a, b| {
-                    let (ka, kb) = (rank(a), rank(b));
-                    ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
-                });
-                rest.sort_by(|a, b| {
-                    let (ka, kb) = (rank(a), rank(b));
-                    ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
-                });
+                own.sort_by(|a, b| order(a, b));
+                rest.sort_by(|a, b| order(a, b));
                 // Prefix/cache-match timing only when there were incoming
                 // messages to match against (null otherwise, e.g. pinned
                 // routing or a body without messages).

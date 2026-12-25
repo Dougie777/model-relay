@@ -67,6 +67,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RouteOptions {
     pub slowest: bool,
+    /// Whether an explicit `fast`/`slow` route token was present. Bare
+    /// endpoints (`/v1/...`) leave this false, so the session carries NO
+    /// speed preference and routing stays cache-first (Dec 25 2026).
+    pub pref_explicit: bool,
     pub min_context: u64,
 }
 
@@ -79,8 +83,10 @@ pub fn parse_route_tokens(tokens: &[String]) -> Option<RouteOptions> {
         let token = token.to_ascii_lowercase();
         if token == "fast" {
             options.slowest = false;
+            options.pref_explicit = true;
         } else if token == "slow" {
             options.slowest = true;
+            options.pref_explicit = true;
         } else {
             options.min_context = parse_context_size(&token)?;
         }

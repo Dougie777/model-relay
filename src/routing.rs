@@ -52,6 +52,38 @@ pub fn matching_prefix(record: Option<&WorkerRecord>, messages: &[Value]) -> usi
     count
 }
 
+/// Token-weighted prefix score: the same walk, scope, and stop-at-first-
+/// difference semantics as [`matching_prefix`], but each matched whole
+/// message contributes its ESTIMATED token count — the serialized JSON
+/// length divided by four, minimum one — instead of a flat 1. A single big
+/// system prompt (several KB) therefore outweighs a handful of tiny
+/// messages: the KV cache it can reuse is what matters, not the message
+/// count. Used by the scheduler's worker ranking.
+pub fn matching_prefix_tokens(record: Option<&WorkerRecord>, messages: &[Value]) -> usize {
+    let Some(record) = record else { return 0 };
+    let mut stored: Vec<&Value> = record.messages.iter().collect();
+    if let Some(reply) = &record.reply {
+        stored.push(reply);
+    }
+    let mut tokens = 0;
+    for (a, b) in stored.iter().zip(messages.iter()) {
+        if a != &b {
+            break;
+        }
+        tokens += estimated_tokens(b);
+    }
+    tokens
+}
+
+/// Rough token estimate for one message: serialized JSON bytes / 4, at
+/// least 1. Exactness does not matter — only the ranking between records.
+fn estimated_tokens(message: &Value) -> usize {
+    serde_json::to_string(message)
+        .map(|s| s.len() / 4)
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// Scope equality: same authenticated caller and same model. Model revision,
 /// chat template, and tools are part of the request body, not the scope key
 /// here — but a changed system prompt or tools array shows up as a message
@@ -173,5 +205,60 @@ mod tests {
         let rec = record(msgs.clone(), None);
         assert_eq!(matching_prefix(Some(&rec), &msgs), 1);
         assert_eq!(matching_prefix(None, &msgs), 0);
+    }
+
+    #[test]
+    fn token_weighted_score_ranks_a_big_system_prompt_above_small_messages() {
+        // Old-style (message count) a one-message match scores 1 while a
+        // three-message match scores 3 — so a worker holding a tiny
+        // three-message conversation would win. Token-weighted, the one
+        // ~15KB system-prompt message (~3800 estimated tokens) outranks
+        // three ~80-byte messages (~60 tokens): the reusable KV prefix is
+        // what the score is for.
+        let big = json!({"role": "system", "content": "x".repeat(15 * 1024)});
+        let big_record = record(vec![big.clone()], None);
+        let big_incoming = vec![big];
+        let small = vec![
+            json!({"role": "user", "content": "one two three four"}),
+            json!({"role": "assistant", "content": "five six seven eight"}),
+            json!({"role": "user", "content": "nine ten eleven twelve"}),
+        ];
+        let small_record = record(small.clone(), None);
+        // Old-style counts: the small record "wins" 3 vs 1.
+        assert_eq!(matching_prefix(Some(&big_record), &big_incoming), 1);
+        assert_eq!(matching_prefix(Some(&small_record), &small), 3);
+        // Token-weighted: the big single message wins.
+        let big_tokens = matching_prefix_tokens(Some(&big_record), &big_incoming);
+        let small_tokens = matching_prefix_tokens(Some(&small_record), &small);
+        assert!(big_tokens > small_tokens,
+            "one big message ({big_tokens} est. tokens) must out-rank three small ones ({small_tokens})");
+        assert!(big_tokens > 2048, "the big system prompt clears the cold floor");
+        assert!(small_tokens < 2048, "three tiny messages stay below it");
+        // Both are always at least the matched messages' worth, never zero.
+        assert_eq!(matching_prefix_tokens(None, &big_incoming), 0);
+    }
+
+    #[test]
+    fn token_weighted_score_stops_at_the_first_difference() {
+        // The same prefix discipline holds under token weighting: an edited
+        // middle message or a truncated incoming history only scores the
+        // messages that actually matched.
+        let one = json!({"role": "user", "content": "one"});
+        let two = json!({"role": "assistant", "content": "two"});
+        let three = json!({"role": "user", "content": "three"});
+        let rec = record(vec![one.clone(), two.clone(), three.clone()], None);
+        // Full match.
+        let full = matching_prefix_tokens(Some(&rec),
+            &[one.clone(), two.clone(), three.clone()]);
+        // Truncated incoming: only two messages count.
+        let truncated = matching_prefix_tokens(Some(&rec), &[one.clone(), two.clone()]);
+        assert!(full > truncated);
+        assert_eq!(truncated, matching_prefix_tokens(Some(&rec),
+            &[one.clone(), json!({"role": "assistant", "content": "TWO"})]));
+        // Edited history: matches stop at the first difference (message 1).
+        let edited = matching_prefix_tokens(Some(&rec),
+            &[one.clone(), json!({"role": "assistant", "content": "EDIT"}), three.clone()]);
+        assert!(edited < truncated);
+        assert!(edited > 0);
     }
 }
