@@ -216,6 +216,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/docs/AGENT-ONBOARDING.md", get(agent_onboarding_doc))
         .route("/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md", get(tokens_guide_doc))
         .route("/docs/ADVANCED.md", get(advanced_doc))
+        .route("/docs/THINKING-BUDGET.md", get(thinking_budget_doc))
         .route("/chat.html", get(chat_window))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
@@ -313,6 +314,9 @@ for Qwen4-35B-A3B-class models
 credit model in plain terms
 - https://openmytoken.com/docs/ADVANCED.md — endpoint table, worker \
 self-update/release publishing, security notes, contribution internals
+- https://openmytoken.com/docs/THINKING-BUDGET.md — the \
+reasoning_budget_tokens request field: per-request soft cap on the hidden \
+thinking tokens of Qwen4-style thinking models
 - https://openmytoken.com/README.md — project README (overview, features, \
 development)
 
@@ -382,6 +386,7 @@ const STRATA_GUIDE_MD: &str = include_str!("../docs/STRATA-NODE-SETUP-GUIDE.md")
 const AGENT_ONBOARDING_MD: &str = include_str!("../docs/AGENT-ONBOARDING.md");
 const TOKENS_GUIDE_MD: &str = include_str!("../docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md");
 const ADVANCED_MD: &str = include_str!("../docs/ADVANCED.md");
+const THINKING_BUDGET_MD: &str = include_str!("../docs/THINKING-BUDGET.md");
 
 async fn readme_doc() -> Response {
     asset(README_MD, "text/markdown; charset=utf-8")
@@ -409,4 +414,8 @@ async fn tokens_guide_doc() -> Response {
 
 async fn advanced_doc() -> Response {
     asset(ADVANCED_MD, "text/markdown; charset=utf-8")
+}
+
+async fn thinking_budget_doc() -> Response {
+    asset(THINKING_BUDGET_MD, "text/markdown; charset=utf-8")
 }

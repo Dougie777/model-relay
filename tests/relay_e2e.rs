@@ -903,6 +903,7 @@ async fn docs_endpoints_serve_embedded_readme() {
         ("/docs/HOW-TO-ADD-A-WORKER.md", "How to add a worker"),
         ("/docs/HOW-TO-SETUP-A-SERVER.md", "How to set up a server"),
         ("/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md", "How Tokens Are Earned and Exchanged"),
+        ("/docs/THINKING-BUDGET.md", "Thinking Budget"),
     ] {
         let response = client.get(format!("{base}{path}")).send().await.unwrap();
         assert_eq!(response.status(), 200, "{path}");
