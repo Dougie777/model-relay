@@ -5357,7 +5357,7 @@ mod contribution_tests {
         let f = fixture("speed-unmeasured");
         // Alphabetically first AND zero-score tie-winner without the
         // preference; must lose to the measured worker.
-        let (w_none, _rx1) = add_worker_with_rx(&f, "bob", "a-none", 1);
+        let (_w_none, _rx1) = add_worker_with_rx(&f, "bob", "a-none", 1);
         let (w_slow, _rx2) = add_worker_with_rx(&f, "bob", "b-slow", 1);
         seed_speed(&w_slow, 5.0);
         let s = pref_session("dave", "fastest",

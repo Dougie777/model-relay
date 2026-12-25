@@ -97,10 +97,15 @@ curl https://openmytoken.com/v1/chat/completions \
   -d '{"model":"llama3.2:3b","messages":[{"role":"user","content":"Hi"}]}'
 ```
 
-Optional path prefixes (combine, any order, at most two): `/fast/` prefer the
-fastest workers, `/slow/` prefer the leisurely ones, and a context floor like
-`/256k/` or `/1m/` only routes to workers advertising at least that context.
-The `x-relay-preference` header overrides `fast`/`slow`.
+Optional path prefixes (combine, any order, at most two): `/fast/` and
+`/slow/` rank workers by measured speed — but only on COLD requests, where
+no connected worker holds a meaningful prefix of the conversation (under
+~2048 estimated tokens). A conversation that is already warm on a worker —
+including one opened with a large shared system prompt — stays there: the
+reusable KV cache beats raw speed. The bare `/v1/` path carries no
+preference and routes exactly like before. A context floor like `/256k/`
+or `/1m/` only routes to workers advertising at least that context. The
+`x-relay-preference: fastest|slowest` header overrides `fast`/`slow`.
 
 ## Features
 
@@ -109,9 +114,10 @@ The `x-relay-preference` header overrides `fast`/`slow`.
 - **Preemption with re-issue** — when an owner needs a machine back, borrowed
   requests are cancelled; not-yet-started ones are transparently re-issued to
   another worker. Guests are preempted before other owners.
-- **Fast / slow pools** — rank workers by measured speed; `fast` requests
-  fall back to any free matching worker, `slow` requests prefer the
-  leisurely ones.
+- **Fast / slow pools** — `fast`/`slow` requests rank workers by measured
+  decode speed when the request is cold (no worker holds a meaningful
+  conversation prefix); warm conversations stay cache-pinned, and requests
+  without a preference route exactly as before.
 - **Vision-aware routing** — the relay discovers vision support itself by
   probing each worker model with a tiny 1x1-image completion; requests with
   `image_url` parts only route to workers known to support vision.

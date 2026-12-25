@@ -17,9 +17,9 @@ Contents:
 
 | Route | Auth | Purpose |
 |---|---|---|
-| `POST /v1/chat/completions` | owner or guest | Chat completions (streaming and non-streaming), fastest-first |
-| `POST /fast/v1/chat/completions` | owner or guest | Same, explicitly preferring fast workers |
-| `POST /slow/v1/chat/completions` | owner or guest | Same, preferring slow/leisurely workers |
+| `POST /v1/chat/completions` | owner or guest | Chat completions (streaming and non-streaming); no speed preference — cache-affinity routing |
+| `POST /fast/v1/chat/completions` | owner or guest | Same; COLD requests (no worker holds a conversation prefix of ~2048+ estimated tokens) rank workers by measured speed, fastest first; warm conversations stay cache-pinned |
+| `POST /slow/v1/chat/completions` | owner or guest | Same, but cold requests rank workers slowest first |
 | `GET /v1/models` | owner or guest | Models currently advertised by connected workers |
 | `GET /worker` | owner | WebSocket endpoint workers dial into |
 | `GET /api/worker-release` | none | Worker release manifest (auto-generated from the releases directory) |
@@ -34,7 +34,10 @@ Contents:
 
 Optional request headers:
 
-- `x-relay-preference: fastest|slowest` — override pool preference.
+- `x-relay-preference: fastest|slowest` — set the fast/slow preference
+  without changing the base URL. Same semantics as the `/fast` and `/slow`
+  path tokens: measured-speed ranking on cold requests, cache-pinned warm
+  conversations.
 
 Vision routing is automatic: any message whose `content` is an array containing
 an `image_url` part marks the request as needing a vision-capable worker. The
