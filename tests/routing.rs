@@ -28,7 +28,7 @@ fn context_sizes_reject_garbage() {
 #[test]
 fn route_tokens_control_speed_and_floor() {
     assert_eq!(parse_route_tokens(&tokens(&[])).unwrap(), RouteOptions::default());
-    // A bare route carries no speed preference at all.
+    // A bare route carries no explicit speed preference token.
     assert!(!parse_route_tokens(&tokens(&[])).unwrap().pref_explicit);
     assert!(!parse_route_tokens(&tokens(&["256k"])).unwrap().pref_explicit);
     // fast/slow tokens make the preference explicit.

@@ -68,8 +68,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct RouteOptions {
     pub slowest: bool,
     /// Whether an explicit `fast`/`slow` route token was present. Bare
-    /// endpoints (`/v1/...`) leave this false, so the session carries NO
-    /// speed preference and routing stays cache-first (Dec 25 2026).
+    /// endpoints (`/v1/...`) leave this false, so the session carries no
+    /// explicit preference; cold-start routing then uses the default
+    /// (fastest) speed blend, while warm conversations stay cache-pinned
+    /// (Dec 25 2026).
     pub pref_explicit: bool,
     pub min_context: u64,
 }

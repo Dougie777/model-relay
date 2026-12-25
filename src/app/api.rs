@@ -52,10 +52,10 @@ fn preference_for(headers: &HeaderMap, options: RouteOptions) -> String {
             return SPEED_FASTEST.to_string();
         }
     }
-    // Only an explicit /fast or /slow route token sets a preference: on a
-    // cold start those rank workers by measured speed. The bare endpoint
-    // carries NO preference (empty string) so its routing stays exactly
-    // cache-first (Dec 25 2026).
+    // Only an explicit /fast or /slow route token sets an EXPLICIT
+    // preference. The bare endpoint carries no preference (empty string);
+    // cold-start routing treats that as the default — fastest — in the
+    // scheduler, while warm conversations stay cache-pinned (Dec 25 2026).
     if options.pref_explicit {
         if options.slowest {
             SPEED_SLOWEST.to_string()

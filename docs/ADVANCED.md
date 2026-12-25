@@ -17,9 +17,9 @@ Contents:
 
 | Route | Auth | Purpose |
 |---|---|---|
-| `POST /v1/chat/completions` | owner or guest | Chat completions (streaming and non-streaming); no speed preference — cache-affinity routing |
-| `POST /fast/v1/chat/completions` | owner or guest | Same; COLD requests (no worker holds a conversation prefix of ~2048+ estimated tokens) rank workers by measured speed, fastest first; warm conversations stay cache-pinned |
-| `POST /slow/v1/chat/completions` | owner or guest | Same, but cold requests rank workers slowest first |
+| `POST /v1/chat/completions` | owner or guest | Chat completions (streaming and non-streaming); cold requests (no worker holds a conversation prefix of ~2048+ estimated tokens) rank workers by measured speed, fastest first by default; warm conversations stay cache-pinned |
+| `POST /fast/v1/chat/completions` | owner or guest | Same; explicit fastest — cold requests rank workers by measured speed, fastest first; warm conversations stay cache-pinned |
+| `POST /slow/v1/chat/completions` | owner or guest | Same; cold requests rank workers slowest first; warm conversations stay cache-pinned |
 | `GET /v1/models` | owner or guest | Models currently advertised by connected workers |
 | `GET /worker` | owner | WebSocket endpoint workers dial into |
 | `GET /api/worker-release` | none | Worker release manifest (auto-generated from the releases directory) |
