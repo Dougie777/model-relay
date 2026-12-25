@@ -684,6 +684,41 @@ async fn fast_endpoint_serves_cold_chat_requests() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// Bare-endpoint regression (Dec 25 2026): the speed blend is now the
+/// DEFAULT, so a cold chat request to the bare /v1/chat/completions path
+/// (no /fast/ token, no preference header) still completes 200.
+#[tokio::test]
+async fn bare_endpoint_serves_cold_chat_requests() {
+    let server = start_server("bare-ep", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        key.clone(), "alice".to_string(), "w1".to_string(),
+        vec!["fast-model".to_string()], HashMap::new(), "fast reply".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    for content in ["first cold question", "second distinct question"] {
+        let response = client.post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "model": "fast-model",
+                "messages": [{ "role": "user", "content": content }],
+                "stream": false,
+            }))
+            .send().await.unwrap();
+        assert_eq!(response.status(), 200, "content: {content}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert!(body["choices"][0]["message"]["content"].as_str().unwrap_or("").contains("reply"));
+    }
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
 #[tokio::test]
 async fn docs_endpoints_serve_embedded_readme() {
     let server = start_server("docs", &[]).await;
