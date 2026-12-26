@@ -353,8 +353,10 @@ truth for what actually runs. `power_breakdown()` (`src/app/dashboard.rs`)
 computes it additively:
 
 ```text
-own      = Σ measured decode tok/s of online, unpaused workers owned by the member
-own_idle = Σ free_slots × measured tok/s over the same workers
+own      = Σ throughput of online, unpaused workers owned by the member —
+           measured chat speed where live samples exist, else the owner's
+           persisted historical average (token-weighted, full-work basis)
+own_idle = Σ free_slots × that throughput over the same workers
 pool     = max(0, capacity.available_tok_s − own_idle)   # idle capacity on OTHER members' machines
 earned   = share_standing × pool        # share_standing = owner score ÷ Σ all scores (capacity.owner.share)
 extra    = max(0, share_now − share_standing) × pool    # share_now = share among *active* requesters (1.0 if sole)
@@ -368,7 +370,7 @@ total    = own + earned + extra
   no score history claims nothing); `share_now < share_standing` → extra = 0;
   every product NaN/inf-guarded and clamped ≥ 0; shares clamped to [0, 1].
 - Payload (frontend contract — keep field names stable): `total_tok_s`,
-  `total_servers`, `own{servers_owned, servers_online, tok_s}`,
+  `total_servers`, `own{servers_owned, servers_online, tok_s, historical_workers}`,
   `network{idle_total_tok_s, pool_tok_s, share_standing_pct, share_now_pct,
   earned_share_tok_s, extra_idle_tok_s, active_requesters}`. `share_*_pct` are
   0–100; `capacity.owner.share` remains a 0–1 fraction.
@@ -377,6 +379,11 @@ total    = own + earned + extra
   `RELAY_WORKER_REGISTRY_FILE`): every server that has ever registered is
   recorded, so the owned count survives relay restarts (floored by the current
   online count).
+- `historical_workers` counts the member's online servers that have no live
+  speed samples yet and are counted at the ledger historical average
+  (`speed_weighted / completion_tokens`, persisted) instead of 0, so a restart
+  never zeroes a known machine; the UI discloses the mix. An owner with no
+  completed jobs keeps 0 and counts nobody as historical.
 - The old max-of-three headline and its 50 tok/s "surplus draw-rate cap"
   grounding are gone from the power path. `RELAY_MAX_SURPLUS_TPS` remains
   config-display only; the ledger's surplus gate is untouched.

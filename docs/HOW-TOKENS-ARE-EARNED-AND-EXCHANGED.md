@@ -65,7 +65,10 @@ total = your servers + earned network share + extra idle (claimable now)
 
 - **Your servers (guaranteed).** The measured generation speed of the nodes you
   own that are online right now. No credits, no gate — always yours. Paused or
-  offline nodes don't count.
+  offline nodes don't count. A node that just (re)connected and hasn't finished
+  a job yet stands in on your **historical average speed** — the token-weighted,
+  full-job speed already recorded in your ledger — instead of reading 0, so a
+  relay restart never hides capacity you've already proven.
 - **Earned network share.** Your standing share of the network's *idle*
   capacity — the slice your availability score (your contribution potential,
   rolling 7 days) earns you. Your own machines are excluded from this pool, so
@@ -77,6 +80,11 @@ total = your servers + earned network share + extra idle (claimable now)
 Each row prints with its inputs (your share %, the idle pool size, your
 online/owned node counts) plus a total line, e.g.
 `80.0 + 45.2 + 12.0 = 137.2 tok/s · 3 servers online`.
+
+Speeds are labeled by basis so you're always comparing apples to apples:
+**effective tok/s** counts the whole job — prompt prefill included — and is the
+basis credits are paid on; **raw tok/s** is decode-only. The panel's and the
+workers table's `?` buttons explain each in plain English.
 
 Two honesty notes: a single job runs on one machine, so the total is the
 capacity you can direct *across* your work — not a single-job burst rate; and
