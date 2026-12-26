@@ -1577,6 +1577,19 @@ byId('owner-form').addEventListener('submit', async event => {
 // creation time (the secret is only shown once). Pi is the default tab.
 const KEY_FALLBACK_MODEL = 'qwen4-35b-a3b-ud-iq4_xs';
 
+// The xs model is the shared backend every worker serves, so new-key setup
+// snippets default to it (Doug, Dec 25 2026). /v1/models sorts alphabetically
+// and a lone worker can advertise an obscure model that wins the sort — it
+// must not become everyone's default just because it lists first.
+const KEY_PREFERRED_MODEL = 'qwen4-35b-a3b-ud-iq4_xs';
+
+function preferKeyModel(models) {
+  return [
+    ...models.filter(model => model.id === KEY_PREFERRED_MODEL),
+    ...models.filter(model => model.id !== KEY_PREFERRED_MODEL),
+  ];
+}
+
 async function fetchKeyModels() {
   try {
     const response = await fetch('/v1/models', { signal: AbortSignal.timeout(10000) });
@@ -1652,7 +1665,9 @@ function selectKeyTab(name) {
 }
 
 async function renderKeySnippets(secret) {
-  const models = await fetchKeyModels();
+  // Preferred model first — it becomes the hermes/curl default and the first
+  // entry of the pi models list.
+  const models = preferKeyModel(await fetchKeyModels());
   const modelId = models[0]?.id || KEY_FALLBACK_MODEL;
   // textContent only — never innerHTML: the snippets contain the secret.
   setText('key-snippet-pi', piSnippet(models, secret));
