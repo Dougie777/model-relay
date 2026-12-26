@@ -461,13 +461,21 @@ function renderPower(power) {
   const ownCard = byId('power-row-own');
   if (own) {
     ownCard.hidden = false;
-    setText('power-own-tok', rate(own.tok_s) ?? '—');
+    const ownNum = num(own.tok_s);
+    const onlineNum = num(own.servers_online) ?? 0;
+    // Online servers with 0.0 tok/s = no speed samples yet (measured
+    // decode speed only populates after a job completes). Show an
+    // em-dash + explanation instead of a misleading 0.0.
+    const noSamples = ownNum === 0 && onlineNum > 0;
+    setText('power-own-tok', noSamples ? '—' : (rate(own.tok_s) ?? '—'));
     const derive = byId('power-own-derive');
     const parts = [];
     const online = num(own.servers_online);
     const owned = num(own.servers_owned);
     if (online != null && owned != null) parts.push(`${online} of ${owned} servers online`);
-    parts.push('sum of measured decode speeds — always yours');
+    parts.push(noSamples
+      ? 'no speed samples yet — measuring starts with the first job'
+      : 'sum of measured decode speeds — always yours');
     derive.textContent = parts.join(' · ');
     derive.hidden = false;
   } else {
