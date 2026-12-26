@@ -413,6 +413,163 @@ function renderAdminContribution(contribution) {
   }
 }
 
+// Owner "power" panel: available tok/s = max(three sources). Rendered from
+// the "power" key on the owner-scoped /api/status payload. Every field is
+// optional — missing data hides just that piece, and a missing/invalid
+// payload hides the whole panel instead of printing "undefined".
+function renderPower(power) {
+  const panel = byId('power');
+  if (!panel) return;
+  const isObj = value => value && typeof value === 'object' && !Array.isArray(value);
+  // Numbers only: reject null/""/NaN/Infinity so nothing prints "undefined".
+  const num = value => {
+    if (value == null || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  };
+  const rate = value => { const n = num(value); return n == null ? null : n.toFixed(1); };
+  const amount = value => { const n = num(value); return n == null ? null : Math.round(n).toLocaleString(); };
+  const share = value => { const n = num(value); return n == null ? null : `${(n * 100).toFixed(1)}%`; };
+
+  // Reset, then reveal only the pieces the payload actually carries.
+  panel.hidden = true;
+  if (!isObj(power)) return;
+
+  const own = isObj(power.own) ? power.own : null;
+  const earned = isObj(power.earned) ? power.earned : null;
+  const surplus = isObj(power.surplus) ? power.surplus : null;
+  const available = rate(power.available_tok_s);
+  const winner = ['own', 'earned', 'surplus'].includes(power.winning_source)
+    ? power.winning_source : null;
+  const winnerNames = {
+    own: 'your own servers',
+    earned: 'your earned credits',
+    surplus: 'surplus capacity',
+  };
+
+  // Headline: the strongest source, as a single number.
+  const headline = panel.querySelector('.power-headline');
+  if (available != null) {
+    setText('power-available', available);
+    headline.hidden = false;
+  } else {
+    headline.hidden = true;
+  }
+  const winnerEl = byId('power-winner');
+  if (available != null && winner) {
+    winnerEl.textContent = `Strongest right now: ${winnerNames[winner]}`;
+    winnerEl.hidden = false;
+  } else {
+    winnerEl.hidden = true;
+  }
+
+  // "My Servers" card — guaranteed, always yours.
+  const ownCard = byId('power-card-own');
+  if (own) {
+    ownCard.hidden = false;
+    setText('power-own-tok', rate(own.tok_s) ?? '—');
+    const online = num(own.servers_online);
+    const owned = num(own.servers_owned);
+    const onlineEl = byId('power-own-online');
+    if (online != null && owned != null) {
+      onlineEl.textContent = `${online} of ${owned} servers online`;
+      onlineEl.hidden = false;
+    } else {
+      onlineEl.hidden = true;
+    }
+    const allTime = amount(own.tokens_all_time);
+    const recent = amount(own.tokens_30d);
+    const tokensEl = byId('power-own-tokens');
+    const tokenParts = [];
+    if (allTime != null) tokenParts.push(`${allTime} tokens all-time`);
+    if (recent != null) tokenParts.push(`${recent} in the last 30 days`);
+    if (tokenParts.length) {
+      tokensEl.textContent = tokenParts.join(' · ');
+      tokensEl.hidden = false;
+    } else {
+      tokensEl.hidden = true;
+    }
+    ownCard.classList.toggle('is-strongest', winner === 'own');
+    byId('power-win-own').hidden = winner !== 'own';
+  } else {
+    ownCard.hidden = true;
+  }
+
+  // "Earned Credits" card — earned by contributing.
+  const earnedCard = byId('power-card-earned');
+  if (earned) {
+    earnedCard.hidden = false;
+    setText('power-earned-tok', rate(earned.tok_s) ?? '—');
+    const creditsEl = byId('power-earned-credits');
+    const credits = amount(earned.credits);
+    if (credits != null) {
+      creditsEl.textContent = `${credits} credits`;
+      const exchange = amount(earned.exchange);
+      const contribution = amount(earned.contribution);
+      const breakdown = [];
+      if (exchange != null) breakdown.push(`Exchange: ${exchange}`);
+      if (contribution != null) breakdown.push(`Contribution: ${contribution}`);
+      creditsEl.title = breakdown.length
+        ? `Credits breakdown — ${breakdown.join(' · ')}` : '';
+      creditsEl.hidden = false;
+    } else {
+      creditsEl.hidden = true;
+    }
+    const deriveEl = byId('power-earned-derive');
+    const sharePct = share(earned.share_now);
+    const idle = rate(earned.network_idle_tok_s);
+    const deriveParts = [];
+    if (sharePct != null) deriveParts.push(`Your availability share ${sharePct} of the network's idle throughput`);
+    if (idle != null) deriveParts.push(`the network has ${idle} tok/s idle right now`);
+    if (deriveParts.length) {
+      deriveEl.textContent = deriveParts.length === 2 && sharePct != null
+        ? `Your availability share ${sharePct} of the network's idle throughput (${idle} tok/s).`
+        : `${deriveParts.join('; ')}.`;
+      deriveEl.hidden = false;
+    } else {
+      deriveEl.hidden = true;
+    }
+    earnedCard.classList.toggle('is-strongest', winner === 'earned');
+    byId('power-win-earned').hidden = winner !== 'earned';
+  } else {
+    earnedCard.hidden = true;
+  }
+
+  // "Surplus Capacity" card — extra beyond earned, no guaranteed total.
+  const surplusCard = byId('power-card-surplus');
+  if (surplus) {
+    surplusCard.hidden = false;
+    setText('power-surplus-tok', rate(surplus.tok_s) ?? '—');
+    const extraEl = byId('power-surplus-extra');
+    const extra = amount(surplus.extra_headroom);
+    if (extra != null) {
+      extraEl.textContent = `Extra tokens beyond earned: ${extra}`;
+      extraEl.hidden = false;
+    } else {
+      extraEl.hidden = true;
+    }
+    const allowEl = byId('power-surplus-allow');
+    const allowance = amount(surplus.allowance);
+    const drawn = amount(surplus.drawn_today);
+    const allowParts = [];
+    if (allowance != null) allowParts.push(`Allowance ${allowance}`);
+    if (drawn != null) allowParts.push(`drawn today ${drawn}`);
+    if (allowParts.length) {
+      allowEl.textContent = allowParts.join(' · ');
+      allowEl.hidden = false;
+    } else {
+      allowEl.hidden = true;
+    }
+    surplusCard.classList.toggle('is-strongest', winner === 'surplus');
+    byId('power-win-surplus').hidden = winner !== 'surplus';
+  } else {
+    surplusCard.hidden = true;
+  }
+
+  // Only show the panel when there is something to show.
+  panel.hidden = !(available != null || own || earned || surplus);
+}
+
 function renderOwnerContribution(contribution) {
   const group = byId('owner-contribution');
   if (!group) return;
@@ -1156,6 +1313,7 @@ function render(data) {
     renderOwnerContribution(data.contribution);
     renderOwnerCapacity(data.capacity);
     renderTimeAllocation(data.time_allocation);
+    renderPower(data.power);
     // Scoped users see the workers they are USING (all of them) with their
     // own machines flagged first.
     const workers = [...(data.own_workers || []), ...(data.other_workers || [])];

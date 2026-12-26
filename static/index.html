@@ -157,6 +157,52 @@
       <section id="mystats" class="panel" hidden>
         <header class="section-header"><h2>My stats</h2><span>Your contribution and usage — only your data</span></header>
         <div class="stats-body">
+          <div class="stat-group" id="power" hidden>
+            <h3>Your power right now</h3>
+            <div class="power-headline">
+              <span class="power-headline-label">Available to you right now</span>
+              <span class="power-headline-value"><strong id="power-available">&mdash;</strong> <span class="power-headline-unit">tok/s</span></span>
+              <span class="power-headline-winner" id="power-winner" hidden></span>
+            </div>
+            <div class="power-cards">
+              <article class="power-card" id="power-card-own" hidden>
+                <header class="power-card-head">
+                  <h4>My Servers</h4>
+                  <span class="power-tag">guaranteed &middot; always yours</span>
+                  <span class="power-win" id="power-win-own" hidden>strongest right now</span>
+                </header>
+                <p class="power-rate"><strong id="power-own-tok">&mdash;</strong> <span class="power-unit">tok/s</span></p>
+                <p class="power-line" id="power-own-online" hidden></p>
+                <p class="power-line" id="power-own-tokens" hidden></p>
+                <p class="power-derive">Sum of measured decode speeds of your online servers.</p>
+                <p class="power-significance">Always guaranteed &mdash; the baseline you can use any time, no credits needed.</p>
+              </article>
+              <article class="power-card" id="power-card-earned" hidden>
+                <header class="power-card-head">
+                  <h4>Earned Credits</h4>
+                  <span class="power-tag">earned by contributing</span>
+                  <span class="power-win" id="power-win-earned" hidden>strongest right now</span>
+                </header>
+                <p class="power-rate"><strong id="power-earned-tok">&mdash;</strong> <span class="power-unit">tok/s</span></p>
+                <p class="power-line" id="power-earned-credits" hidden></p>
+                <p class="power-derive" id="power-earned-derive" hidden></p>
+                <p class="power-significance">Your contribution share of the network&rsquo;s idle throughput &mdash; grows as you contribute.</p>
+              </article>
+              <article class="power-card" id="power-card-surplus" hidden>
+                <header class="power-card-head">
+                  <h4>Surplus Capacity</h4>
+                  <span class="power-tag">extra beyond earned</span>
+                  <span class="power-win" id="power-win-surplus" hidden>strongest right now</span>
+                </header>
+                <p class="power-rate"><strong id="power-surplus-tok">&mdash;</strong> <span class="power-unit">tok/s (draw-rate cap)</span></p>
+                <p class="power-line" id="power-surplus-extra" hidden></p>
+                <p class="power-line" id="power-surplus-allow" hidden></p>
+                <p class="power-derive">No guaranteed total tokens &mdash; this emphasizes the EXTRA capacity you can draw on top of earned credits.</p>
+                <p class="power-significance">Pure headroom: draw it when your earned capacity is busy.</p>
+              </article>
+            </div>
+            <p class="power-explainer">Available now = the MAX of your three sources &mdash; the fastest capacity you can actually use right now. Your own servers are always guaranteed; earned credits and surplus add network capacity on top.</p>
+          </div>
           <div class="stat-group" id="owner-contribution" hidden>
             <h3>Earned Credits &amp; contribution</h3>
             <div class="stat-row">
@@ -205,10 +251,11 @@
               <article><p>Jobs served</p><strong id="ms-jobs">0</strong></article>
             </div>
             <div class="stat-row" style="margin-top:12px">
-              <article><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
+              <article title="Credit-basis speed: full job time (includes prompt prefill), clamped to [10, 3× the 30-day bar], token-weighted. This is the speed your credits are paid on."><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
               <article><p>Network bar (30d)</p><strong id="ms-bar">—</strong></article>
               <article><p>Contribution status</p><strong id="ms-fresh">—</strong></article>
             </div>
+            <p class="my-stats-note">"Avg speed" is credit-basis (full job time, includes prompt prefill); "Avg generation speed" in Server time is decode-only (excludes prefill) — the two differ by design.</p>
           </div>
           <div class="stat-group">
             <h3>Where your tokens went (30d)</h3>
@@ -232,7 +279,7 @@
               <article title="Share of measured job time spent generating tokens (total time − time-to-first-token), totaled across your servers."><p>Generation time</p><strong id="st-gen-pct">—</strong></article>
               <article title="Cached tokens ÷ prompt tokens across your servers. Cache-read time is NOT measured separately — the backend reports cached-token counts but no cache timing, so cached prefill happens inside time-to-first-token. This hit rate is shown instead of a fabricated cache-time slice."><p>Cache hit rate</p><strong id="st-cache-pct">—</strong></article>
               <article title="Prompt tokens ÷ prefill seconds across measured jobs (includes cached tokens — cached prefill is part of TTFT)."><p>Avg prefill speed</p><strong id="st-prefill-tok">—</strong></article>
-              <article title="Completion tokens ÷ generation seconds (total − TTFT) across measured jobs."><p>Avg generation speed</p><strong id="st-gen-tok">—</strong></article>
+              <article title="Decode-only speed: generation tokens ÷ generation seconds — EXCLUDES prompt prefill. Reads higher than 'Avg speed' by design."><p>Avg generation speed</p><strong id="st-gen-tok">—</strong></article>
             </div>
             <h3 id="recon-head" hidden>Request time: work vs overhead</h3>
             <div class="alloc-bar" id="recon-bar" hidden aria-hidden="true">
