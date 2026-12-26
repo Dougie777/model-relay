@@ -212,17 +212,27 @@ pub struct CapacityInfo {
 }
 
 /// Per-owner live stats for the dashboard's additive `power` breakdown
-/// (plan 2026-12-26). `own_workers` = workers with `owner == viewer`, online
-/// (not closing), not paused: `servers_online` counts them, `own_tok_s` sums
-/// their measured decode throughput, and `own_idle_tok_s` sums
-/// free_slots × measured_tok_s — the slice of network idle capacity coming
+/// (plan 2026-12-26, revised Dec 26 2026). `own_workers` = workers with
+/// `owner == viewer`, online (not closing), not paused: `servers_online`
+/// counts them, `own_tok_s` sums their throughput, and `own_idle_tok_s` sums
+/// free_slots × that throughput — the slice of network idle capacity coming
 /// from the owner's OWN machines, subtracted from the network idle total so
 /// the shared pool doesn't double-count row 1.
+///
+/// Throughput is the worker's measured chat speed when it has live samples;
+/// a server that just (re)connected has none, so it falls back to the owner's
+/// persisted historical average speed (token-weighted, full-work basis, from
+/// the ledger) rather than contributing a misleading 0.0 — the fix for
+/// "Amanda's guaranteed row showed 0.0 after a restart". `historical_workers`
+/// counts the servers standing in on history so the UI can disclose the mix.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct OwnerPowerStats {
     pub servers_online: u32,
     pub own_tok_s: f64,
     pub own_idle_tok_s: f64,
+    /// Own servers with no live speed samples yet, counted at the owner's
+    /// persisted historical average instead of 0 (provenance for the UI).
+    pub historical_workers: u32,
 }
 
 /// Availability-ticker action for one worker this tick.
@@ -1550,23 +1560,45 @@ impl RelayCore {
     }
 
     /// Per-owner live stats for the dashboard's additive `power` breakdown
-    /// (plan 2026-12-26): `own_workers` = workers with `owner`, online (not
-    /// closing), not paused. `servers_online` counts them; `own_tok_s` sums
-    /// their measured decode throughput (decode speed -> chat-sample mean ->
-    /// 0; same source as Raw tok/s); `own_idle_tok_s` sums free_slots ×
-    /// measured_tok_s with the same slot math as `Core::capacity`, so the
-    /// dashboard can subtract the owner's own idle share from the network
-    /// idle total without double-counting. Paused workers contribute nothing.
+    /// (plan 2026-12-26, revised Dec 26 2026): `own_workers` = workers with
+    /// `owner`, online (not closing), not paused. `servers_online` counts
+    /// them; `own_tok_s` sums their throughput; `own_idle_tok_s` sums
+    /// free_slots × that throughput with the same slot math as
+    /// `Core::capacity`, so the dashboard can subtract the owner's own idle
+    /// share from the network idle total without double-counting.
+    ///
+    /// Per-worker throughput is the measured chat speed when live samples
+    /// exist; a server that just (re)connected has none, so it falls back to
+    /// the owner's persisted historical average speed (token-weighted,
+    /// full-work basis, from the ledger) instead of contributing a misleading
+    /// 0.0 — the fix for "Amanda's guaranteed row showed 0.0 after a restart".
+    /// `historical_workers` counts the servers standing in on history so the
+    /// UI can disclose the mix. Paused workers contribute nothing.
     pub fn owner_power_stats(&self, owner: &str) -> OwnerPowerStats {
         let core = self.lock();
         let mut stats = OwnerPowerStats::default();
+        // Persisted fallback: the owner's token-weighted average full-job
+        // (effective) speed. Survives relay restarts, so a machine with no
+        // live samples yet still shows known capacity. `None` when the owner
+        // has no completed jobs — those workers stay 0 and are NOT counted as
+        // historical (truly unknown, not "known from history").
+        let history = self.ledger.owner(owner).and_then(|o| o.avg_speed());
         for w in core.workers.values() {
             if w.owner != owner || w.closing.load(Ordering::Relaxed)
                 || w.paused.load(Ordering::Relaxed) {
                 continue;
             }
             stats.servers_online += 1;
-            let tps = w.measured_tok_s().filter(|v| v.is_finite()).unwrap_or(0.0);
+            let tps = match w.measured_tok_s() {
+                Some(v) if v.is_finite() && v > 0.0 => v,
+                _ => match history {
+                    Some(h) if h.is_finite() && h > 0.0 => {
+                        stats.historical_workers += 1;
+                        h
+                    }
+                    _ => 0.0,
+                },
+            };
             stats.own_tok_s += tps;
             let slots = w.slots as usize;
             let busy = w.job_count.load(Ordering::Relaxed).min(slots);
@@ -4930,6 +4962,43 @@ mod contribution_tests {
         assert_eq!(s.servers_online, 1);
         assert!((s.own_tok_s - 30.0).abs() < 1e-9, "tok_s with busy slot={}", s.own_tok_s);
         assert!(s.own_idle_tok_s.abs() < 1e-9, "idle with busy slot={}", s.own_idle_tok_s);
+    }
+
+    /// owner_power_stats falls back to the owner's PERSISTED historical average
+    /// speed for a worker with no live samples yet (the fix for "Amanda's
+    /// guaranteed row showed 0.0 after a restart"), and counts those servers in
+    /// `historical_workers`. Workers with live samples keep their measured
+    /// speed; an owner with no ledger history stays at 0 and counts nobody as
+    /// historical (truly unknown, not "known from history").
+    #[test]
+    fn owner_power_stats_falls_back_to_historical_speed() {
+        let f = fixture("owner-power-history");
+        // Persisted history: alice completed 1000 tokens at 50 tok/s effective.
+        f.core.ledger.record_job("alice", 1000, 20.0, 50.0, None);
+        // a1: online, NO live samples -> must stand in on history (50.0).
+        add_worker(&f, "alice", "a1", 1);
+        // a2: online WITH a live sample (30.0) -> measured wins, no fallback.
+        add_worker(&f, "alice", "a2", 1);
+        {
+            let core = f.core.lock();
+            core.workers.values().find(|w| w.name == "a2").unwrap()
+                .record(JobKind::Chat, 30.0);
+        }
+        let s = f.core.owner_power_stats("alice");
+        assert_eq!(s.servers_online, 2);
+        // a1 -> history 50.0, a2 -> measured 30.0.
+        assert!((s.own_tok_s - 80.0).abs() < 1e-9, "tok_s={}", s.own_tok_s);
+        assert_eq!(s.historical_workers, 1, "only a1 stands in on history");
+        // Both slots free -> idle = 50 + 30 = 80.
+        assert!((s.own_idle_tok_s - 80.0).abs() < 1e-9, "idle={}", s.own_idle_tok_s);
+
+        // An owner with a worker but NO ledger history stays at 0 and counts
+        // nobody as historical.
+        add_worker(&f, "bob", "b1", 1);
+        let bob = f.core.owner_power_stats("bob");
+        assert_eq!(bob.servers_online, 1);
+        assert!(bob.own_tok_s.abs() < 1e-9, "bob tok_s={}", bob.own_tok_s);
+        assert_eq!(bob.historical_workers, 0);
     }
 
     /// A benchmark probe alone never feeds the availability score.

@@ -305,3 +305,11 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
   #power .power-headline-servers{margin-left:0}
   #power .power-row-main{justify-content:flex-start}
 }
+
+/* help popovers (Dec 26): clickable "?" beside jargon terms */
+.help-q{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;margin-left:5px;padding:0;border:1px solid var(--line);border-radius:50%;background:#fff;color:var(--muted);font:inherit;font-size:10px;font-weight:700;line-height:1;cursor:pointer;vertical-align:middle}
+.help-q:hover,.help-q:focus-visible{border-color:var(--green);color:var(--green);outline:none}
+.help-pop{position:fixed;z-index:80;max-width:300px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);box-shadow:0 8px 24px rgba(0,0,0,.14);font-size:12px;line-height:1.5;color:var(--ink)}
+.help-pop strong{display:block;margin-bottom:4px;font-size:12px}
+.power-basis{margin:6px 0 0;font-size:12px;color:var(--muted)}
+.power-term{margin-right:12px;white-space:nowrap}

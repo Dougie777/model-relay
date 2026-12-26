@@ -195,6 +195,20 @@ impl OwnerCredits {
     pub fn spendable(&self) -> f64 {
         (self.credits - self.locked).max(0.0)
     }
+
+    /// Token-weighted average full-job (effective) speed across every job
+    /// recorded for this owner. Persisted, so it survives relay restarts —
+    /// the dashboard power panel falls back to it when a worker has no live
+    /// speed samples yet, instead of showing a misleading 0.0 for a machine
+    /// whose capacity is already known. Full-work basis (prefill + cache +
+    /// inference), matching the bar and credit speed (Doug, Dec 19).
+    pub fn avg_speed(&self) -> Option<f64> {
+        if self.completion_tokens > 0 {
+            Some(self.speed_weighted / self.completion_tokens as f64)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

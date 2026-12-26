@@ -638,6 +638,7 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "servers_owned": servers_owned,
             "servers_online": stats.servers_online,
             "tok_s": power.own_tok_s,
+            "historical_workers": stats.historical_workers,
         },
         "network": {
             "idle_total_tok_s": capacity.available_tok_s,
@@ -655,8 +656,10 @@ fn owner_status(state: &AppState, name: &str) -> Value {
 /// The additive power breakdown for the owner dashboard (plan 2026-12-26
 /// §3): the headline is a SUM of three rows, not a max —
 ///
-/// - `own_tok_s`: measured throughput of the owner's own online, non-paused
-///   servers (no gate; always theirs). Passed in, NaN-guarded here.
+/// - `own_tok_s`: throughput of the owner's own online, non-paused servers
+///   (no gate; always theirs) — measured chat speed where live samples exist,
+///   else the owner's persisted historical average (see `historical_workers`).
+///   Passed in, NaN-guarded here.
 /// - `pool_tok_s`: idle throughput on OTHER members' machines — network
 ///   idle minus the owner's own idle share, clamped at 0 so a racing
 ///   snapshot can never produce a negative pool.

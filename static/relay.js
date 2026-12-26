@@ -457,25 +457,32 @@ function renderPower(power) {
     serversEl.hidden = true;
   }
 
-  // Row 1 — your servers (guaranteed): sum of measured decode speeds.
+  // Row 1 — your servers (guaranteed): measured chat speed, plus the
+  // owner's persisted historical average for servers that just reconnected
+  // (no live samples yet). See server.rs owner_power_stats.
   const ownCard = byId('power-row-own');
   if (own) {
     ownCard.hidden = false;
     const ownNum = num(own.tok_s);
     const onlineNum = num(own.servers_online) ?? 0;
-    // Online servers with 0.0 tok/s = no speed samples yet (measured
-    // decode speed only populates after a job completes). Show an
-    // em-dash + explanation instead of a misleading 0.0.
-    const noSamples = ownNum === 0 && onlineNum > 0;
-    setText('power-own-tok', noSamples ? '—' : (rate(own.tok_s) ?? '—'));
+    const histNum = num(own.historical_workers) ?? 0;
+    // Online servers still at 0.0 tok/s AND no historical average = no speed
+    // data at all (measured speed only populates after a job completes, and
+    // there's no persisted history yet). Show an em-dash + explanation
+    // instead of a misleading 0.0.
+    const noData = ownNum === 0 && onlineNum > 0;
+    setText('power-own-tok', noData ? '—' : (rate(own.tok_s) ?? '—'));
     const derive = byId('power-own-derive');
     const parts = [];
-    const online = num(own.servers_online);
-    const owned = num(own.servers_owned);
-    if (online != null && owned != null) parts.push(`${online} of ${owned} servers online`);
-    parts.push(noSamples
-      ? 'no speed samples yet — measuring starts with the first job'
-      : 'sum of measured decode speeds — always yours');
+    if (onlineNum != null) parts.push(`${onlineNum} of ${num(own.servers_owned) ?? onlineNum} servers online`);
+    if (histNum > 0) {
+      parts.push(`${histNum} server${histNum === 1 ? '' : 's'} at historical average (no live samples yet)`);
+    }
+    if (noData) {
+      parts.push('no speed samples or history yet — measuring starts with your first job');
+    } else if (histNum === 0) {
+      parts.push('sum of measured speeds — always yours');
+    }
     derive.textContent = parts.join(' · ');
     derive.hidden = false;
   } else {
@@ -1943,6 +1950,63 @@ showSection();
     history.replaceState(null, '', location.pathname);
   }
 }
+
+// ---- help popovers (Dec 26): clickable "?" beside jargon terms ----
+// A single delegated click handler drives every .help-q button. Clicking a
+// button toggles a small popover with a plain-English definition; clicking
+// anywhere else, pressing Escape, or scrolling/resizing closes it. No hover
+// dependency, so it works on touch and for keyboard users too.
+const HELP_TEXT = {
+  effective: {
+    title: 'Effective tokens/second',
+    body: 'Full-job speed. Total tokens divided by total backend job time, so prompt prefill (reading and processing your prompt) is included. This is the speed your credits are earned and paid on, and the basis of the network speed bar. It reads lower than raw decode speed because it counts the whole job, not just generation.',
+  },
+  raw: {
+    title: 'Raw tokens/second',
+    body: 'Decode-only speed. Generated tokens divided by generation time, excluding prompt prefill. The machine\u2019s pure generation throughput. It reads higher than effective speed because it skips prompt processing.',
+  },
+};
+let helpPop = null;
+function closeHelpPop() {
+  if (helpPop) { helpPop.remove(); helpPop = null; }
+}
+function openHelpPop(btn) {
+  closeHelpPop();
+  const text = HELP_TEXT[btn.dataset.help];
+  if (!text) return;
+  helpPop = document.createElement('div');
+  helpPop.className = 'help-pop';
+  helpPop.setAttribute('role', 'dialog');
+  const title = document.createElement('strong');
+  title.textContent = text.title;
+  const body = document.createElement('span');
+  body.textContent = text.body;
+  helpPop.append(title, body);
+  document.body.appendChild(helpPop);
+  const r = btn.getBoundingClientRect();
+  const pw = helpPop.offsetWidth;
+  const ph = helpPop.offsetHeight;
+  let left = r.left + r.width / 2 - pw / 2;
+  left = Math.max(8, Math.min(left, window.innerWidth - pw - 8));
+  let top = r.bottom + 8;
+  if (top + ph > window.innerHeight - 8) top = r.top - ph - 8;
+  helpPop.style.left = left + 'px';
+  helpPop.style.top = top + 'px';
+}
+document.addEventListener('click', (e) => {
+  const btn = e.target && e.target.closest ? e.target.closest('.help-q') : null;
+  if (btn) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (helpPop) closeHelpPop();
+    else openHelpPop(btn);
+    return;
+  }
+  if (helpPop && !helpPop.contains(e.target)) closeHelpPop();
+});
+window.addEventListener('scroll', closeHelpPop, true);
+window.addEventListener('resize', closeHelpPop);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeHelpPop(); });
 
 refresh();
 setInterval(() => { if (!byId('console').hidden || byId('signin').hidden) refresh(); }, 3000);
