@@ -256,7 +256,7 @@ spendable grants, not reserve-locked, and count toward Earned Credits.
 | `RELAY_MAX_SURPLUS_TPS` | 50 | per-owner token rate on internal allowance (v2 enforcement) |
 | `RELAY_MAX_SURPLUS_DAILY` | 50000 | per-owner daily internal allowance cap |
 
-## Contribution & credit system (Dec 18 2026; corrected Dec 19; Earned Credits Dec 21 2026)
+## Contribution & credit system (Dec 18 2026; corrected Dec 19; Earned Credits Dec 21 2026; additive speed panel Dec 26 2026)
 
 The user-facing model has **one number** and **one idle-capacity concept**:
 
@@ -344,6 +344,42 @@ again increases the balance.
   worst case wait is bounded by the per-request duration cap (300 s) or the
   output token limit, whichever comes first. A credit holder may bump a
   general job instead of waiting.
+
+### Available speed (owner dashboard)
+
+The owner dashboard's **Available Speed Right Now** panel is an *estimate* of
+the capacity a member can direct right now; the scheduler remains the source of
+truth for what actually runs. `power_breakdown()` (`src/app/dashboard.rs`)
+computes it additively:
+
+```text
+own      = Σ measured decode tok/s of online, unpaused workers owned by the member
+own_idle = Σ free_slots × measured tok/s over the same workers
+pool     = max(0, capacity.available_tok_s − own_idle)   # idle capacity on OTHER members' machines
+earned   = share_standing × pool        # share_standing = owner score ÷ Σ all scores (capacity.owner.share)
+extra    = max(0, share_now − share_standing) × pool    # share_now = share among *active* requesters (1.0 if sole)
+total    = own + earned + extra
+```
+
+- The pool **excludes the member's own machines** (their idle contribution is
+  subtracted) so the guaranteed row is never double-counted; `earned`/`extra`
+  therefore describe claims on *other members'* idle capacity.
+- Edge rules: zero scores → shares 0 and earned/extra 0 (a sole requester with
+  no score history claims nothing); `share_now < share_standing` → extra = 0;
+  every product NaN/inf-guarded and clamped ≥ 0; shares clamped to [0, 1].
+- Payload (frontend contract — keep field names stable): `total_tok_s`,
+  `total_servers`, `own{servers_owned, servers_online, tok_s}`,
+  `network{idle_total_tok_s, pool_tok_s, share_standing_pct, share_now_pct,
+  earned_share_tok_s, extra_idle_tok_s, active_requesters}`. `share_*_pct` are
+  0–100; `capacity.owner.share` remains a 0–1 fraction.
+- `servers_owned` comes from the persistent worker registry
+  (`src/worker_registry.rs`, `data/worker_registry.json`, env override
+  `RELAY_WORKER_REGISTRY_FILE`): every server that has ever registered is
+  recorded, so the owned count survives relay restarts (floored by the current
+  online count).
+- The old max-of-three headline and its 50 tok/s "surplus draw-rate cap"
+  grounding are gone from the power path. `RELAY_MAX_SURPLUS_TPS` remains
+  config-display only; the ledger's surplus gate is untouched.
 
 ### Access gate
 

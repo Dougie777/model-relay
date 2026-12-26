@@ -53,6 +53,37 @@ Guaranteed priority is **a place in line, not a fixed quota**. You still compete
 - **Extra connections do not raise your share.** All of a member's nodes and requests count together.
 - **Earlier use never penalizes you.** Shares are recomputed fresh at each request boundary, so using idle capacity today does not lower your share tomorrow.
 
+## Your available speed right now
+
+Your dashboard's **Available Speed Right Now** panel shows how fast you can run
+work at this moment — and shows exactly how that number was arrived at. It is
+**additive**, not a pick-the-best-of:
+
+```text
+total = your servers + earned network share + extra idle (claimable now)
+```
+
+- **Your servers (guaranteed).** The measured generation speed of the nodes you
+  own that are online right now. No credits, no gate — always yours. Paused or
+  offline nodes don't count.
+- **Earned network share.** Your standing share of the network's *idle*
+  capacity — the slice your availability score (your contribution potential,
+  rolling 7 days) earns you. Your own machines are excluded from this pool, so
+  they are never counted twice.
+- **Extra idle (claimable now).** When other members who are requesting aren't
+  using all of their shares, you can claim the rest. If you are the only one
+  requesting, this is all of the unused idle capacity.
+
+Each row prints with its inputs (your share %, the idle pool size, your
+online/owned node counts) plus a total line, e.g.
+`80.0 + 45.2 + 12.0 = 137.2 tok/s · 3 servers online`.
+
+Two honesty notes: a single job runs on one machine, so the total is the
+capacity you can direct *across* your work — not a single-job burst rate; and
+the network rows are estimates of what is claimable right now — they shrink as
+other members start requesting. The scheduler, not the dashboard, decides what
+actually runs where.
+
 ## How credits are priced: the speed bar
 
 Credits are priced against the network's current average speed — the **speed bar** (the trailing 30-day network average).
@@ -128,7 +159,7 @@ Your **availability** is what keeps rolling: as long as your node stays verified
 
 ## Where to see your own numbers
 
-Your dashboard's **My stats** card shows a **single Earned Credits number** (hover or tap for the exchange/contribution breakdown), your live availability score, online status, and **uptime**: your total eligible time inside the rolling 7-day window, the possible time (time since you joined, capped at 7 days — time before you joined is never counted against you), and the resulting uptime percentage. The **Open Network Capacity** panel shows the share of the network's throughput that is free right now and how many nodes have a free slot, alongside your fair-share estimate (your availability share of the currently idle capacity). Admins also get a network-wide capacity panel (with live idle percentages) and a contribution table with one **Earned Credits** column per member (plus uptime %).
+Your dashboard's **My stats** card shows a **single Earned Credits number** (hover or tap for the exchange/contribution breakdown), your live availability score, online status, and **uptime**: your total eligible time inside the rolling 7-day window, the possible time (time since you joined, capped at 7 days — time before you joined is never counted against you), and the resulting uptime percentage. The **Available Speed Right Now** panel shows your total available speed as an additive breakdown — your own servers, your earned share of the network's idle capacity, and any extra idle you can claim right now — with each row's inputs, the total line, and how many of your servers are online (see *Your available speed right now* above). Admins also get a network-wide capacity panel (with live idle percentages) and a contribution table with one **Earned Credits** column per member (plus uptime %).
 
 ## FAQ / edge cases
 
@@ -168,6 +199,7 @@ The defaults are: a 7-day rolling availability window, permanent Earned Credits,
 | Bump cooldown | 30 seconds per machine |
 | Availability window | 7 days (rolling), normalized for time joined (capped at 7 days) |
 | Open Network Capacity sharing | Proportional to contribution (availability score); unused shares redistributed |
+| Available speed panel | Additive estimate: own servers + earned network share + extra idle claimable now |
 | Credit valuation floor | 10 tokens/second |
 | Credit valuation cap | 3× the network bar speed |
 | Model normalization | Ratio = XS baseline speed ÷ model speed, clamped [0.25, 4], 5+ samples in 30 days |
