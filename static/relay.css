@@ -278,8 +278,9 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 .hang-count{font-variant-numeric:tabular-nums}
 .hang-count.nonzero{color:#b3261e;font-weight:650}
 
-/* ---- Owner "Your power right now" panel (Dec 23) ---- */
-/* Scoped to #power / .power-* so nothing leaks into other panels. Mirrors the
+/* ---- Owner "Your available speed right now" panel (Dec 26 rework) ---- */
+/* Scoped to #power / .power-* so nothing leaks into other panels. Additive
+   breakdown: headline total -> three derivation rows -> sum line. Mirrors the
    .stat-row card language: label -> big number -> muted detail lines. */
 #power{padding:16px 0 6px}
 #power h3{margin:0 0 4px}
@@ -288,22 +289,19 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 .power-headline-value{display:flex;align-items:baseline;gap:6px}
 .power-headline-value strong{font-size:34px;font-weight:680;line-height:1;letter-spacing:-.06em;font-variant-numeric:tabular-nums;color:var(--green)}
 .power-headline-unit{font-size:14px;font-weight:620;color:var(--muted)}
-.power-headline-winner{margin-left:auto;font-size:12px;font-weight:620;color:var(--green);background:#fff;border:1px solid #bcd8c6;border-radius:999px;padding:4px 10px;white-space:nowrap}
-.power-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
-.power-card{border:1px solid var(--line);border-radius:10px;background:#fbfcfa;padding:14px 16px;display:grid;gap:8px;align-content:start;min-width:0}
-.power-card.is-strongest{border-color:var(--green);box-shadow:0 0 0 1px var(--green) inset}
-.power-card-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
-.power-card-head h4{margin:0;font-size:14px;font-weight:650;letter-spacing:-.01em}
-.power-tag{font-size:11px;font-weight:600;color:var(--muted);background:#eef1ec;border-radius:999px;padding:3px 8px;white-space:nowrap}
-.power-win{font-size:11px;font-weight:650;color:#fff;background:var(--green);border-radius:999px;padding:3px 8px;white-space:nowrap}
-.power-rate{margin:0;font-size:13px;color:var(--muted)}
-.power-rate strong{font-size:24px;font-weight:630;line-height:1;letter-spacing:-.05em;font-variant-numeric:tabular-nums;color:var(--ink)}
+.power-headline-servers{margin-left:auto;font-size:12px;font-weight:620;color:var(--green);background:#fff;border:1px solid #bcd8c6;border-radius:999px;padding:4px 10px;white-space:nowrap}
+.power-rows{display:grid;gap:10px}
+.power-row{border:1px solid var(--line);border-radius:10px;background:#fbfcfa;padding:12px 16px;display:grid;gap:6px;min-width:0}
+.power-row-main{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 12px}
+.power-row-label{font-size:14px;font-weight:650;letter-spacing:-.01em;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+.power-row-tag{font-size:11px;font-weight:600;color:var(--muted);background:#eef1ec;border-radius:999px;padding:3px 8px;white-space:nowrap}
+.power-row-rate{font-size:13px;color:var(--muted);white-space:nowrap}
+.power-row-rate strong{font-size:22px;font-weight:630;line-height:1;letter-spacing:-.05em;font-variant-numeric:tabular-nums;color:var(--ink)}
 .power-unit{font-size:12px;font-weight:600;color:var(--muted)}
-.power-line{margin:0;font-size:12.5px;color:var(--muted);line-height:1.45;overflow-wrap:anywhere}
-.power-derive{margin:2px 0 0;font-size:12px;color:var(--muted);line-height:1.45;border-top:1px dashed var(--line);padding-top:8px}
-.power-significance{margin:0;font-size:12px;color:var(--muted);line-height:1.45}
-.power-explainer{margin:14px 0 0;font-size:12.5px;color:var(--muted);line-height:1.5;max-width:80ch}
+.power-row-derive{margin:0;font-size:12px;color:var(--muted);line-height:1.45;border-top:1px dashed var(--line);padding-top:6px;overflow-wrap:anywhere}
+.power-total-line{margin:12px 0 0;font-size:13.5px;font-weight:620;font-variant-numeric:tabular-nums;color:var(--ink);border-top:1px solid var(--line);padding-top:10px}
+.power-explainer{margin:10px 0 0;font-size:12.5px;color:var(--muted);line-height:1.5;max-width:80ch}
 @media(max-width:740px){
-  #power .power-cards{grid-template-columns:1fr}
-  #power .power-headline-winner{margin-left:0}
+  #power .power-headline-servers{margin-left:0}
+  #power .power-row-main{justify-content:flex-start}
 }

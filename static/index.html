@@ -158,50 +158,37 @@
         <header class="section-header"><h2>My stats</h2><span>Your contribution and usage — only your data</span></header>
         <div class="stats-body">
           <div class="stat-group" id="power" hidden>
-            <h3>Your power right now</h3>
+            <h3>Your available speed right now</h3>
             <div class="power-headline">
               <span class="power-headline-label">Available to you right now</span>
-              <span class="power-headline-value"><strong id="power-available">&mdash;</strong> <span class="power-headline-unit">tok/s</span></span>
-              <span class="power-headline-winner" id="power-winner" hidden></span>
+              <span class="power-headline-value"><strong id="power-total">&mdash;</strong> <span class="power-headline-unit">tok/s</span></span>
+              <span class="power-headline-servers" id="power-servers" hidden></span>
             </div>
-            <div class="power-cards">
-              <article class="power-card" id="power-card-own" hidden>
-                <header class="power-card-head">
-                  <h4>My Servers</h4>
-                  <span class="power-tag">guaranteed &middot; always yours</span>
-                  <span class="power-win" id="power-win-own" hidden>strongest right now</span>
-                </header>
-                <p class="power-rate"><strong id="power-own-tok">&mdash;</strong> <span class="power-unit">tok/s</span></p>
-                <p class="power-line" id="power-own-online" hidden></p>
-                <p class="power-line" id="power-own-tokens" hidden></p>
-                <p class="power-derive">Sum of measured decode speeds of your online servers.</p>
-                <p class="power-significance">Always guaranteed &mdash; the baseline you can use any time, no credits needed.</p>
-              </article>
-              <article class="power-card" id="power-card-earned" hidden>
-                <header class="power-card-head">
-                  <h4>Earned Credits</h4>
-                  <span class="power-tag">earned by contributing</span>
-                  <span class="power-win" id="power-win-earned" hidden>strongest right now</span>
-                </header>
-                <p class="power-rate"><strong id="power-earned-tok">&mdash;</strong> <span class="power-unit">tok/s</span></p>
-                <p class="power-line" id="power-earned-credits" hidden></p>
-                <p class="power-derive" id="power-earned-derive" hidden></p>
-                <p class="power-significance">Your contribution share of the network&rsquo;s idle throughput &mdash; grows as you contribute.</p>
-              </article>
-              <article class="power-card" id="power-card-surplus" hidden>
-                <header class="power-card-head">
-                  <h4>Surplus Capacity</h4>
-                  <span class="power-tag">extra beyond earned</span>
-                  <span class="power-win" id="power-win-surplus" hidden>strongest right now</span>
-                </header>
-                <p class="power-rate"><strong id="power-surplus-tok">&mdash;</strong> <span class="power-unit">tok/s (draw-rate cap)</span></p>
-                <p class="power-line" id="power-surplus-extra" hidden></p>
-                <p class="power-line" id="power-surplus-allow" hidden></p>
-                <p class="power-derive">No guaranteed total tokens &mdash; this emphasizes the EXTRA capacity you can draw on top of earned credits.</p>
-                <p class="power-significance">Pure headroom: draw it when your earned capacity is busy.</p>
-              </article>
+            <div class="power-rows">
+              <div class="power-row" id="power-row-own">
+                <div class="power-row-main">
+                  <span class="power-row-label">Your servers <span class="power-row-tag">guaranteed &middot; always yours</span></span>
+                  <span class="power-row-rate"><strong id="power-own-tok">&mdash;</strong> <span class="power-unit">tok/s</span></span>
+                </div>
+                <p class="power-row-derive" id="power-own-derive" hidden></p>
+              </div>
+              <div class="power-row" id="power-row-earned">
+                <div class="power-row-main">
+                  <span class="power-row-label">Earned network share <span class="power-row-tag">contribution-weighted</span></span>
+                  <span class="power-row-rate"><strong id="power-earned-tok">&mdash;</strong> <span class="power-unit">tok/s</span></span>
+                </div>
+                <p class="power-row-derive" id="power-earned-derive" hidden></p>
+              </div>
+              <div class="power-row" id="power-row-extra">
+                <div class="power-row-main">
+                  <span class="power-row-label">Extra idle <span class="power-row-tag">claimable now</span></span>
+                  <span class="power-row-rate"><strong id="power-extra-tok">&mdash;</strong> <span class="power-unit">tok/s</span></span>
+                </div>
+                <p class="power-row-derive" id="power-extra-derive" hidden></p>
+              </div>
             </div>
-            <p class="power-explainer">Available now = the MAX of your three sources &mdash; the fastest capacity you can actually use right now. Your own servers are always guaranteed; earned credits and surplus add network capacity on top.</p>
+            <p class="power-total-line" id="power-total-line" hidden></p>
+            <p class="power-explainer">Total available = your own servers + your earned share of the network&rsquo;s idle capacity + the extra slice you can claim right now because other members aren&rsquo;t using their share. Estimates only &mdash; the scheduler stays the source of truth.</p>
           </div>
           <div class="stat-group" id="owner-contribution" hidden>
             <h3>Earned Credits &amp; contribution</h3>
