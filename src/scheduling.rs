@@ -211,6 +211,20 @@ pub struct CapacityInfo {
     pub idle_slots_pct: f64,
 }
 
+/// Per-owner live stats for the dashboard's additive `power` breakdown
+/// (plan 2026-12-26). `own_workers` = workers with `owner == viewer`, online
+/// (not closing), not paused: `servers_online` counts them, `own_tok_s` sums
+/// their measured decode throughput, and `own_idle_tok_s` sums
+/// free_slots × measured_tok_s — the slice of network idle capacity coming
+/// from the owner's OWN machines, subtracted from the network idle total so
+/// the shared pool doesn't double-count row 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OwnerPowerStats {
+    pub servers_online: u32,
+    pub own_tok_s: f64,
+    pub own_idle_tok_s: f64,
+}
+
 /// Availability-ticker action for one worker this tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AvailTick {
@@ -1535,26 +1549,30 @@ impl RelayCore {
         info
     }
 
-    /// Per-owner live stats for the dashboard `power` breakdown: the number
-    /// of `owner`'s workers currently connected (not closing), and the sum
-    /// of measured throughput across the owner's ONLINE, non-paused workers
-    /// (decode speed -> chat-sample mean -> 0; same source as Raw tok/s).
-    /// Paused workers still count as connected but contribute no throughput.
-    pub fn owner_power_stats(&self, owner: &str) -> (u32, f64) {
+    /// Per-owner live stats for the dashboard's additive `power` breakdown
+    /// (plan 2026-12-26): `own_workers` = workers with `owner`, online (not
+    /// closing), not paused. `servers_online` counts them; `own_tok_s` sums
+    /// their measured decode throughput (decode speed -> chat-sample mean ->
+    /// 0; same source as Raw tok/s); `own_idle_tok_s` sums free_slots ×
+    /// measured_tok_s with the same slot math as `Core::capacity`, so the
+    /// dashboard can subtract the owner's own idle share from the network
+    /// idle total without double-counting. Paused workers contribute nothing.
+    pub fn owner_power_stats(&self, owner: &str) -> OwnerPowerStats {
         let core = self.lock();
-        let mut online = 0u32;
-        let mut tok_s = 0.0f64;
+        let mut stats = OwnerPowerStats::default();
         for w in core.workers.values() {
-            if w.owner != owner || w.closing.load(Ordering::Relaxed) {
+            if w.owner != owner || w.closing.load(Ordering::Relaxed)
+                || w.paused.load(Ordering::Relaxed) {
                 continue;
             }
-            online += 1;
-            if w.paused.load(Ordering::Relaxed) {
-                continue;
-            }
-            tok_s += w.measured_tok_s().unwrap_or(0.0);
+            stats.servers_online += 1;
+            let tps = w.measured_tok_s().filter(|v| v.is_finite()).unwrap_or(0.0);
+            stats.own_tok_s += tps;
+            let slots = w.slots as usize;
+            let busy = w.job_count.load(Ordering::Relaxed).min(slots);
+            stats.own_idle_tok_s += tps * (slots - busy) as f64;
         }
-        (online, tok_s)
+        stats
     }
 
     /// Members currently holding at least one active lease — the set of
@@ -4862,41 +4880,56 @@ mod contribution_tests {
             "idle tok/s pct={}", cap.idle_tok_s_pct);
     }
 
-    /// owner_power_stats sums the measured throughput of the owner's own
-    /// ONLINE, non-paused workers. Paused workers still count as connected
-    /// (servers_online) but contribute no throughput; closing workers are
-    /// excluded entirely; other owners' workers are ignored.
+    /// owner_power_stats counts the owner's own online, non-paused workers
+    /// and sums their measured throughput and free-slot idle capacity.
+    /// Paused and closing workers are excluded entirely (the plan's
+    /// `own_workers` definition); other owners' workers are ignored; a busy
+    /// slot reduces own_idle_tok_s but not own_tok_s.
     #[test]
-    fn owner_power_stats_sums_own_online_unpaused_workers() {
+    fn owner_power_stats_counts_online_unpaused_workers_and_idle_capacity() {
         let f = fixture("owner-power");
         add_worker(&f, "alice", "a1", 1);
         add_worker(&f, "alice", "a2", 1);
-        add_worker(&f, "alice", "a3", 1);
+        add_worker(&f, "alice", "a3", 2);
         add_worker(&f, "bob", "b1", 1);
         {
             let core = f.core.lock();
             for w in core.workers.values() {
                 match w.name.as_str() {
                     "a1" => w.record(JobKind::Chat, 30.0),
-                    // a2 paused: connected, but contributes no throughput.
+                    // a2 paused: excluded from the count and throughput entirely.
                     "a2" => { w.record(JobKind::Chat, 999.0); w.paused.store(true, Ordering::Relaxed); }
-                    // a3 closing: excluded from the connected count entirely.
+                    // a3 closing: excluded entirely.
                     "a3" => { w.record(JobKind::Chat, 500.0); w.closing.store(true, Ordering::Relaxed); }
                     "b1" => w.record(JobKind::Chat, 77.0),
                     _ => {}
                 }
             }
         }
-        let (online, tok_s) = f.core.owner_power_stats("alice");
-        assert_eq!(online, 2, "a1 + paused a2 are connected; closing a3 is not");
-        assert!((tok_s - 30.0).abs() < 1e-9, "tok_s={}", tok_s);
-        let (bob_online, bob_tok_s) = f.core.owner_power_stats("bob");
-        assert_eq!(bob_online, 1);
-        assert!((bob_tok_s - 77.0).abs() < 1e-9, "bob tok_s={}", bob_tok_s);
+        let s = f.core.owner_power_stats("alice");
+        assert_eq!(s.servers_online, 1, "only a1 is online and unpaused");
+        assert!((s.own_tok_s - 30.0).abs() < 1e-9, "tok_s={}", s.own_tok_s);
+        // a1: 1 slot, 0 busy -> idle capacity = 30.
+        assert!((s.own_idle_tok_s - 30.0).abs() < 1e-9, "idle={}", s.own_idle_tok_s);
+        let bob = f.core.owner_power_stats("bob");
+        assert_eq!(bob.servers_online, 1);
+        assert!((bob.own_tok_s - 77.0).abs() < 1e-9, "bob tok_s={}", bob.own_tok_s);
         // An owner with no workers reports zero.
-        let (none_online, none_tok_s) = f.core.owner_power_stats("carol");
-        assert_eq!(none_online, 0);
-        assert_eq!(none_tok_s, 0.0);
+        let none = f.core.owner_power_stats("carol");
+        assert_eq!(none.servers_online, 0);
+        assert_eq!(none.own_tok_s, 0.0);
+        assert_eq!(none.own_idle_tok_s, 0.0);
+        // Busy slot: a1's single slot occupied -> idle capacity drops to 0,
+        // while the measured speed still counts toward own_tok_s.
+        {
+            let core = f.core.lock();
+            core.workers.values().find(|w| w.name == "a1").unwrap()
+                .job_count.store(1, Ordering::Relaxed);
+        }
+        let s = f.core.owner_power_stats("alice");
+        assert_eq!(s.servers_online, 1);
+        assert!((s.own_tok_s - 30.0).abs() < 1e-9, "tok_s with busy slot={}", s.own_tok_s);
+        assert!(s.own_idle_tok_s.abs() < 1e-9, "idle with busy slot={}", s.own_idle_tok_s);
     }
 
     /// A benchmark probe alone never feeds the availability score.

@@ -622,77 +622,85 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "estimated_available_slots": est_slots,
         },
     }));
-    // Power: the strongest capacity this owner can use right now, from
-    // three sources — their own online servers, the open-network idle share
-    // claimable with earned credits, and the per-owner surplus draw-rate
-    // cap. available_tok_s is the MAX of the three; winning_source names
-    // the largest. Field names are a frontend contract — keep them stable.
-    let (servers_online, own_tok_s) = state.core.owner_power_stats(name);
+    // Power: the ADDITIVE breakdown of the capacity this owner can use right
+    // now (plan 2026-12-26): own servers + the standing earned share of the
+    // network's idle pool + the extra slice claimable now. total = own +
+    // earned + extra. Field names are a frontend contract — keep them stable.
+    let stats = state.core.owner_power_stats(name);
     let servers_owned = state.worker_registry.owned_servers(name)
-        .max(servers_online as usize) as u32;
-    let tokens_all_time = state.ledger.owner(name)
-        .map(|c| c.completion_tokens as f64).unwrap_or(0.0);
-    let tokens_30d = state.ledger.contribution_30d(name) as f64;
-    let earned_credits = state.core.earned_credits(name);
-    let surplus_tok_s = state.ledger.max_surplus_tps();
-    let surplus_drawn_today = state.ledger.surplus_drawn_today(name);
-    let (available_tok_s, winning_source) =
-        winning_power_source(own_tok_s, est_tok_s, surplus_tok_s);
+        .max(stats.servers_online as usize) as u32;
+    let power = power_breakdown(stats.own_tok_s, capacity.available_tok_s,
+                                stats.own_idle_tok_s, share, share_now);
     object.insert("power".to_string(), json!({
-        "available_tok_s": available_tok_s,
-        "winning_source": winning_source,
+        "total_tok_s": power.total_tok_s,
+        "total_servers": stats.servers_online,
         "own": {
             "servers_owned": servers_owned,
-            "servers_online": servers_online,
-            "tok_s": own_tok_s,
-            "tokens_all_time": tokens_all_time,
-            "tokens_30d": tokens_30d,
+            "servers_online": stats.servers_online,
+            "tok_s": power.own_tok_s,
         },
-        "earned": {
-            "credits": earned_credits,
-            "exchange": exchange_balance,
-            "contribution": contribution_spendable,
-            "tok_s": est_tok_s,
-            "share_now": share_now,
-            "network_idle_tok_s": capacity.available_tok_s,
-        },
-        "surplus": {
-            "tok_s": surplus_tok_s,
-            "allowance": allowance,
-            "drawn_today": surplus_drawn_today,
-            "extra_headroom": extra_headroom(allowance, surplus_drawn_today),
+        "network": {
+            "idle_total_tok_s": capacity.available_tok_s,
+            "pool_tok_s": power.pool_tok_s,
+            "share_standing_pct": share * 100.0,
+            "share_now_pct": share_now * 100.0,
+            "earned_share_tok_s": power.earned_share_tok_s,
+            "extra_idle_tok_s": power.extra_idle_tok_s,
+            "active_requesters": active_requesters,
         },
     }));
     value
 }
 
-/// The `power` breakdown for the owner dashboard: the strongest capacity the
-/// owner can use right now, from three sources — their own online servers,
-/// the open-network idle share claimable with earned credits, and the
-/// per-owner surplus draw-rate cap. Returns the MAX of the three tok/s
-/// values plus which source attains it. Tie-break order is own > earned >
-/// surplus (strict `>` keeps the earlier source on ties). NaN/inf inputs
-/// are treated as 0 so the contract is never NaN.
-fn winning_power_source(own: f64, earned: f64, surplus: f64) -> (f64, &'static str) {
-    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
-    let (own, earned, surplus) = (finite(own), finite(earned), finite(surplus));
-    let mut best = own;
-    let mut source = "own";
-    if earned > best {
-        best = earned;
-        source = "earned";
-    }
-    if surplus > best {
-        best = surplus;
-        source = "surplus";
-    }
-    (best, source)
+/// The additive power breakdown for the owner dashboard (plan 2026-12-26
+/// §3): the headline is a SUM of three rows, not a max —
+///
+/// - `own_tok_s`: measured throughput of the owner's own online, non-paused
+///   servers (no gate; always theirs). Passed in, NaN-guarded here.
+/// - `pool_tok_s`: idle throughput on OTHER members' machines — network
+///   idle minus the owner's own idle share, clamped at 0 so a racing
+///   snapshot can never produce a negative pool.
+/// - `earned_share_tok_s`: the owner's standing availability share of that
+///   pool (share_standing × pool).
+/// - `extra_idle_tok_s`: the slice above the standing share claimable RIGHT
+///   NOW because other active requesters aren't using theirs
+///   (max(0, share_now − share_standing) × pool). Zero when the owner has
+///   no standing claim (zero availability score / no score history) — no
+///   share of the network to stand on or over-use.
+///
+/// Every product is NaN-guarded and shares are clamped to [0, 1], so the
+/// contract never emits NaN/inf. `total_tok_s` = own + earned + extra.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerBreakdown {
+    pub own_tok_s: f64,
+    pub pool_tok_s: f64,
+    pub earned_share_tok_s: f64,
+    pub extra_idle_tok_s: f64,
+    pub total_tok_s: f64,
 }
 
-/// Surplus headroom the owner may still draw today: allowance minus what has
-/// been drawn, clamped at zero (an over-draw never goes negative).
-fn extra_headroom(allowance: f64, drawn_today: f64) -> f64 {
-    (allowance - drawn_today).max(0.0)
+pub fn power_breakdown(own_tok_s: f64, network_idle_tok_s: f64,
+                       own_idle_tok_s: f64, share_standing: f64,
+                       share_now: f64) -> PowerBreakdown {
+    let finite = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let own = finite(own_tok_s);
+    let pool = (finite(network_idle_tok_s) - finite(own_idle_tok_s)).max(0.0);
+    let standing = finite(share_standing).min(1.0);
+    let now = finite(share_now).min(1.0);
+    let earned = standing * pool;
+    let extra = if standing > 0.0 {
+        (now - standing).max(0.0) * pool
+    } else {
+        0.0
+    };
+    let total = (own + earned + extra).max(0.0);
+    PowerBreakdown {
+        own_tok_s: own,
+        pool_tok_s: pool,
+        earned_share_tok_s: earned,
+        extra_idle_tok_s: extra,
+        total_tok_s: if total.is_finite() { total } else { 0.0 },
+    }
 }
 
 pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
@@ -1175,8 +1183,7 @@ pub async fn comms_log(State(state): State<AppState>, headers: HeaderMap,
 
 #[cfg(test)]
 mod tests {
-    use super::{capacity_estimate, extra_headroom, open_capacity_estimate, owner_time_allocation,
-                winning_power_source};
+    use super::{capacity_estimate, open_capacity_estimate, owner_time_allocation, power_breakdown};
     use serde_json::{json, Value};
 
     /// Worker JSON shaped exactly like the core status payload (timing +
@@ -1430,53 +1437,85 @@ mod tests {
     }
 
     #[test]
-    fn winning_power_source_picks_the_largest_of_the_three() {
-        // Own biggest.
-        let (value, source) = winning_power_source(12.0, 5.0, 2.0);
-        assert!((value - 12.0).abs() < 1e-9);
-        assert_eq!(source, "own");
-        // Earned biggest.
-        let (value, source) = winning_power_source(5.0, 12.0, 2.0);
-        assert!((value - 12.0).abs() < 1e-9);
-        assert_eq!(source, "earned");
-        // Surplus biggest.
-        let (value, source) = winning_power_source(5.0, 2.0, 12.0);
-        assert!((value - 12.0).abs() < 1e-9);
-        assert_eq!(source, "surplus");
+    fn power_breakdown_adds_own_standing_share_and_extra() {
+        // own = 20; pool = network idle 100 - own idle 10 = 90; standing
+        // share 38% of the pool, current share 50% -> extra slice on top.
+        let b = power_breakdown(20.0, 100.0, 10.0, 0.38, 0.50);
+        assert!((b.own_tok_s - 20.0).abs() < 1e-9);
+        assert!((b.pool_tok_s - 90.0).abs() < 1e-9);
+        assert!((b.earned_share_tok_s - 34.2).abs() < 1e-9);
+        assert!((b.extra_idle_tok_s - 10.8).abs() < 1e-9);
+        assert!((b.total_tok_s - 65.0).abs() < 1e-9);
     }
 
     #[test]
-    fn winning_power_source_tie_break_is_own_then_earned_then_surplus() {
-        // own == earned: own wins.
-        let (value, source) = winning_power_source(7.0, 7.0, 3.0);
-        assert!((value - 7.0).abs() < 1e-9);
-        assert_eq!(source, "own");
-        // earned == surplus (own smaller): earned wins.
-        let (value, source) = winning_power_source(3.0, 7.0, 7.0);
-        assert!((value - 7.0).abs() < 1e-9);
-        assert_eq!(source, "earned");
-        // All zero: own wins the tie at 0.
-        let (value, source) = winning_power_source(0.0, 0.0, 0.0);
-        assert_eq!(value, 0.0);
-        assert_eq!(source, "own");
+    fn power_breakdown_pool_clamps_at_zero() {
+        // Own idle exceeds the (stale) network snapshot: no negative pool,
+        // rows 2-3 clamp to 0, own is untouched.
+        let b = power_breakdown(15.0, 10.0, 30.0, 0.5, 0.9);
+        assert_eq!(b.pool_tok_s, 0.0);
+        assert_eq!(b.earned_share_tok_s, 0.0);
+        assert_eq!(b.extra_idle_tok_s, 0.0);
+        assert!((b.total_tok_s - 15.0).abs() < 1e-9);
     }
 
     #[test]
-    fn winning_power_source_is_nan_safe() {
-        // A NaN term is treated as 0, never propagated.
-        let (value, source) = winning_power_source(f64::NAN, 4.0, 1.0);
-        assert!((value - 4.0).abs() < 1e-9);
-        assert_eq!(source, "earned");
-        let (value, source) = winning_power_source(f64::NAN, f64::NAN, f64::NAN);
-        assert_eq!(value, 0.0);
-        assert_eq!(source, "own");
+    fn power_breakdown_extra_is_zero_when_share_now_below_standing() {
+        // Others are using MORE than the owner's standing share: row 3 = 0,
+        // row 2 keeps the standing claim.
+        let b = power_breakdown(10.0, 100.0, 0.0, 0.50, 0.20);
+        assert!((b.earned_share_tok_s - 50.0).abs() < 1e-9);
+        assert_eq!(b.extra_idle_tok_s, 0.0);
     }
 
     #[test]
-    fn extra_headroom_clamps_at_zero() {
-        assert!((extra_headroom(10.0, 4.0) - 6.0).abs() < 1e-9);
-        assert_eq!(extra_headroom(5.0, 5.0), 0.0);
-        // Over-draw never goes negative.
-        assert_eq!(extra_headroom(2.0, 9.0), 0.0);
+    fn power_breakdown_zero_score_claims_nothing_even_as_sole_requester() {
+        // No availability score -> no standing claim: rows 2-3 = 0 even when
+        // share_now = 1.0 (sole requester).
+        let b = power_breakdown(0.0, 80.0, 0.0, 0.0, 1.0);
+        assert_eq!(b.earned_share_tok_s, 0.0);
+        assert_eq!(b.extra_idle_tok_s, 0.0);
+        assert_eq!(b.total_tok_s, 0.0);
+    }
+
+    #[test]
+    fn power_breakdown_sole_requester_claims_the_unused_pool() {
+        // Standing 40%, now the sole requester (1.0): earned + extra = pool.
+        let b = power_breakdown(5.0, 100.0, 20.0, 0.40, 1.0);
+        assert!((b.pool_tok_s - 80.0).abs() < 1e-9);
+        assert!((b.earned_share_tok_s - 32.0).abs() < 1e-9);
+        assert!((b.extra_idle_tok_s - 48.0).abs() < 1e-9);
+        assert!((b.earned_share_tok_s + b.extra_idle_tok_s - b.pool_tok_s).abs() < 1e-9);
+    }
+
+    #[test]
+    fn power_breakdown_identity_own_plus_earned_plus_extra_equals_total() {
+        let cases = [
+            (20.0, 100.0, 10.0, 0.38, 0.50),
+            (0.0, 250.0, 0.0, 0.0, 1.0),
+            (7.5, 40.0, 40.0, 0.25, 0.25),
+            (100.0, 90.0, 5.0, 0.75, 0.40),
+            (0.0, 0.0, 0.0, 0.0, 0.0),
+            (12.0, 300.0, 120.0, 1.0, 1.0),
+        ];
+        for (own, idle, own_idle, standing, now) in cases {
+            let b = power_breakdown(own, idle, own_idle, standing, now);
+            assert!(b.total_tok_s.is_finite());
+            assert!((b.total_tok_s - (b.own_tok_s + b.earned_share_tok_s
+                     + b.extra_idle_tok_s)).abs() < 1e-9,
+                    "identity broken for {own}/{idle}/{own_idle}/{standing}/{now}");
+        }
+    }
+
+    #[test]
+    fn power_breakdown_is_nan_safe() {
+        // Non-finite inputs contribute 0, never propagate.
+        let b = power_breakdown(f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        assert_eq!(b.total_tok_s, 0.0);
+        assert!(b.own_tok_s.is_finite() && b.pool_tok_s.is_finite()
+                && b.earned_share_tok_s.is_finite() && b.extra_idle_tok_s.is_finite());
+        let b = power_breakdown(10.0, f64::INFINITY, 0.0, 0.5, 0.5);
+        assert_eq!(b.pool_tok_s, 0.0);
+        assert!((b.total_tok_s - 10.0).abs() < 1e-9);
     }
 }

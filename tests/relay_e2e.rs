@@ -1274,10 +1274,11 @@ async fn owner_time_allocation_reported_per_owner_and_per_worker() {
 }
 
 #[tokio::test]
-async fn owner_status_carries_power_breakdown() {
-    // The frontend codes against the `power` contract: available_tok_s is the
-    // MAX of the three source tok/s values, winning_source names the largest
-    // (tie-break own > earned > surplus), and every field is present/zero-safe.
+async fn owner_status_carries_additive_power_breakdown() {
+    // The frontend codes against the `power` contract (plan 2026-12-26):
+    // total_tok_s = own + earned + extra, total_servers = online own-worker
+    // count, and every field is present/zero-safe. The old max()-headline
+    // fields (available_tok_s / winning_source / surplus) must be gone.
     let server = start_server("power", &[("alice", "alice-password-123")]).await;
     let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
     let client = reqwest::Client::new();
@@ -1285,33 +1286,33 @@ async fn owner_status_carries_power_breakdown() {
         .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
     let power = &status["power"];
     assert!(power.is_object(), "power object must be present: {status}");
-    let available = power["available_tok_s"].as_f64().expect("available_tok_s is a number");
-    let source = power["winning_source"].as_str().expect("winning_source is a string");
-    assert!(source == "own" || source == "earned" || source == "surplus");
-    let own = power["own"]["tok_s"].as_f64().unwrap();
-    let earned = power["earned"]["tok_s"].as_f64().unwrap();
-    let surplus = power["surplus"]["tok_s"].as_f64().unwrap();
-    let expected = own.max(earned).max(surplus);
-    assert!((available - expected).abs() < 1e-9,
-        "available_tok_s={available} must be the max of the three sources");
-    let expected_source = if own >= earned && own >= surplus { "own" }
-        else if earned >= surplus { "earned" } else { "surplus" };
-    assert_eq!(source, expected_source, "winning_source must name the largest term");
-    // own block: servers_owned is floored at servers_online; ledger fields safe.
-    let owned = power["own"]["servers_owned"].as_u64().unwrap();
-    let online = power["own"]["servers_online"].as_u64().unwrap();
+    let total = power["total_tok_s"].as_f64().expect("total_tok_s is a number");
+    let total_servers = power["total_servers"].as_u64().expect("total_servers is a number");
+    let own = &power["own"];
+    let own_tok = own["tok_s"].as_f64().expect("own.tok_s is a number");
+    let owned = own["servers_owned"].as_u64().expect("servers_owned is a number");
+    let online = own["servers_online"].as_u64().expect("servers_online is a number");
     assert!(owned >= online, "servers_owned ({owned}) floored at servers_online ({online})");
-    assert!(power["own"]["tokens_all_time"].is_number());
-    assert!(power["own"]["tokens_30d"].is_number());
-    assert!(power["earned"]["credits"].is_number());
-    assert!(power["earned"]["exchange"].is_number());
-    assert!(power["earned"]["contribution"].is_number());
-    assert!(power["earned"]["share_now"].is_number());
-    assert!(power["earned"]["network_idle_tok_s"].is_number());
-    assert!(power["surplus"]["allowance"].is_number());
-    assert!(power["surplus"]["drawn_today"].is_number());
-    assert!(power["surplus"]["extra_headroom"].is_number());
-    let _ = std::fs::remove_file(&server.path);
+    assert_eq!(total_servers, online, "total_servers is the online own-worker count");
+    let net = &power["network"];
+    let idle = net["idle_total_tok_s"].as_f64().expect("idle_total_tok_s is a number");
+    let pool = net["pool_tok_s"].as_f64().expect("pool_tok_s is a number");
+    let earned = net["earned_share_tok_s"].as_f64().expect("earned_share_tok_s is a number");
+    let extra = net["extra_idle_tok_s"].as_f64().expect("extra_idle_tok_s is a number");
+    let standing = net["share_standing_pct"].as_f64().expect("share_standing_pct is a number");
+    let now = net["share_now_pct"].as_f64().expect("share_now_pct is a number");
+    assert!(pool >= 0.0 && earned >= 0.0 && extra >= 0.0, "no negative contributions");
+    assert!(pool <= idle + 1e-9, "pool never exceeds network idle");
+    assert!((0.0..=100.0).contains(&standing), "standing share is a 0-100 pct");
+    assert!((0.0..=100.0).contains(&now), "now share is a 0-100 pct");
+    assert!(net["active_requesters"].is_number());
+    // Headline identity: total = own + earned + extra.
+    assert!((total - (own_tok + earned + extra)).abs() < 1e-6,
+            "total_tok_s={total} must equal own {own_tok} + earned {earned} + extra {extra}");
+    // The old max()-headline contract is gone.
+    assert!(power.get("available_tok_s").is_none(), "available_tok_s (max headline) removed");
+    assert!(power.get("winning_source").is_none(), "winning_source removed");
+    assert!(power.get("surplus").is_none(), "surplus (50 tok/s cap grounding) removed");
 }
 
 #[tokio::test]
