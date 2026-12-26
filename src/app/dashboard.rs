@@ -622,7 +622,77 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "estimated_available_slots": est_slots,
         },
     }));
+    // Power: the strongest capacity this owner can use right now, from
+    // three sources — their own online servers, the open-network idle share
+    // claimable with earned credits, and the per-owner surplus draw-rate
+    // cap. available_tok_s is the MAX of the three; winning_source names
+    // the largest. Field names are a frontend contract — keep them stable.
+    let (servers_online, own_tok_s) = state.core.owner_power_stats(name);
+    let servers_owned = state.worker_registry.owned_servers(name)
+        .max(servers_online as usize) as u32;
+    let tokens_all_time = state.ledger.owner(name)
+        .map(|c| c.completion_tokens as f64).unwrap_or(0.0);
+    let tokens_30d = state.ledger.contribution_30d(name) as f64;
+    let earned_credits = state.core.earned_credits(name);
+    let surplus_tok_s = state.ledger.max_surplus_tps();
+    let surplus_drawn_today = state.ledger.surplus_drawn_today(name);
+    let (available_tok_s, winning_source) =
+        winning_power_source(own_tok_s, est_tok_s, surplus_tok_s);
+    object.insert("power".to_string(), json!({
+        "available_tok_s": available_tok_s,
+        "winning_source": winning_source,
+        "own": {
+            "servers_owned": servers_owned,
+            "servers_online": servers_online,
+            "tok_s": own_tok_s,
+            "tokens_all_time": tokens_all_time,
+            "tokens_30d": tokens_30d,
+        },
+        "earned": {
+            "credits": earned_credits,
+            "exchange": exchange_balance,
+            "contribution": contribution_spendable,
+            "tok_s": est_tok_s,
+            "share_now": share_now,
+            "network_idle_tok_s": capacity.available_tok_s,
+        },
+        "surplus": {
+            "tok_s": surplus_tok_s,
+            "allowance": allowance,
+            "drawn_today": surplus_drawn_today,
+            "extra_headroom": extra_headroom(allowance, surplus_drawn_today),
+        },
+    }));
     value
+}
+
+/// The `power` breakdown for the owner dashboard: the strongest capacity the
+/// owner can use right now, from three sources — their own online servers,
+/// the open-network idle share claimable with earned credits, and the
+/// per-owner surplus draw-rate cap. Returns the MAX of the three tok/s
+/// values plus which source attains it. Tie-break order is own > earned >
+/// surplus (strict `>` keeps the earlier source on ties). NaN/inf inputs
+/// are treated as 0 so the contract is never NaN.
+fn winning_power_source(own: f64, earned: f64, surplus: f64) -> (f64, &'static str) {
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let (own, earned, surplus) = (finite(own), finite(earned), finite(surplus));
+    let mut best = own;
+    let mut source = "own";
+    if earned > best {
+        best = earned;
+        source = "earned";
+    }
+    if surplus > best {
+        best = surplus;
+        source = "surplus";
+    }
+    (best, source)
+}
+
+/// Surplus headroom the owner may still draw today: allowance minus what has
+/// been drawn, clamped at zero (an over-draw never goes negative).
+fn extra_headroom(allowance: f64, drawn_today: f64) -> f64 {
+    (allowance - drawn_today).max(0.0)
 }
 
 pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
@@ -1105,7 +1175,8 @@ pub async fn comms_log(State(state): State<AppState>, headers: HeaderMap,
 
 #[cfg(test)]
 mod tests {
-    use super::{capacity_estimate, open_capacity_estimate, owner_time_allocation};
+    use super::{capacity_estimate, extra_headroom, open_capacity_estimate, owner_time_allocation,
+                winning_power_source};
     use serde_json::{json, Value};
 
     /// Worker JSON shaped exactly like the core status payload (timing +
@@ -1356,5 +1427,56 @@ mod tests {
         assert_eq!(tok_s, 0.0);
         assert_eq!(workers, 0.0);
         assert_eq!(slots, 0.0);
+    }
+
+    #[test]
+    fn winning_power_source_picks_the_largest_of_the_three() {
+        // Own biggest.
+        let (value, source) = winning_power_source(12.0, 5.0, 2.0);
+        assert!((value - 12.0).abs() < 1e-9);
+        assert_eq!(source, "own");
+        // Earned biggest.
+        let (value, source) = winning_power_source(5.0, 12.0, 2.0);
+        assert!((value - 12.0).abs() < 1e-9);
+        assert_eq!(source, "earned");
+        // Surplus biggest.
+        let (value, source) = winning_power_source(5.0, 2.0, 12.0);
+        assert!((value - 12.0).abs() < 1e-9);
+        assert_eq!(source, "surplus");
+    }
+
+    #[test]
+    fn winning_power_source_tie_break_is_own_then_earned_then_surplus() {
+        // own == earned: own wins.
+        let (value, source) = winning_power_source(7.0, 7.0, 3.0);
+        assert!((value - 7.0).abs() < 1e-9);
+        assert_eq!(source, "own");
+        // earned == surplus (own smaller): earned wins.
+        let (value, source) = winning_power_source(3.0, 7.0, 7.0);
+        assert!((value - 7.0).abs() < 1e-9);
+        assert_eq!(source, "earned");
+        // All zero: own wins the tie at 0.
+        let (value, source) = winning_power_source(0.0, 0.0, 0.0);
+        assert_eq!(value, 0.0);
+        assert_eq!(source, "own");
+    }
+
+    #[test]
+    fn winning_power_source_is_nan_safe() {
+        // A NaN term is treated as 0, never propagated.
+        let (value, source) = winning_power_source(f64::NAN, 4.0, 1.0);
+        assert!((value - 4.0).abs() < 1e-9);
+        assert_eq!(source, "earned");
+        let (value, source) = winning_power_source(f64::NAN, f64::NAN, f64::NAN);
+        assert_eq!(value, 0.0);
+        assert_eq!(source, "own");
+    }
+
+    #[test]
+    fn extra_headroom_clamps_at_zero() {
+        assert!((extra_headroom(10.0, 4.0) - 6.0).abs() < 1e-9);
+        assert_eq!(extra_headroom(5.0, 5.0), 0.0);
+        // Over-draw never goes negative.
+        assert_eq!(extra_headroom(2.0, 9.0), 0.0);
     }
 }

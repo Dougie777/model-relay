@@ -74,6 +74,14 @@ async fn main() -> Result<()> {
         Ok(monitor) => Arc::new(monitor),
         Err(err) => anyhow::bail!("cannot open abuse file {abuse_file}: {err}"),
     };
+    // Persistent worker registry: owner -> server name -> first/last seen.
+    // Missing file = empty registry (created on first write), never fatal.
+    let worker_registry_file = std::env::var("RELAY_WORKER_REGISTRY_FILE")
+        .unwrap_or_else(|_| "data/worker_registry.json".to_string());
+    let worker_registry = match relay::worker_registry::WorkerRegistryStore::open(&worker_registry_file) {
+        Ok(store) => Arc::new(store),
+        Err(err) => anyhow::bail!("cannot open worker registry file {worker_registry_file}: {err}"),
+    };
     // Comms capture + failover (Dec 22 2026). RELAY_COMMS_LOG=0 disables the
     // capture log entirely (entries are still counted in memory by the core,
     // but nobody consumes them). Defaults mirror the ledger's path pattern.
@@ -162,6 +170,7 @@ async fn main() -> Result<()> {
         keys,
         usage,
         ledger,
+        worker_registry,
         releases,
         comms,
         Config { dashboard_password, api_token, admin_owners, public_url },

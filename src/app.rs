@@ -57,6 +57,10 @@ pub struct AppState {
     pub keys: Arc<KeyRegistry>,
     pub usage: Arc<UsageStore>,
     pub ledger: Arc<crate::ledger::LedgerStore>,
+    /// Persistent worker-server registry (owner -> server name -> first/last
+    /// seen). Every worker registration is recorded here so the dashboard can
+    /// count an owner's distinct servers even while they are offline.
+    pub worker_registry: Arc<crate::worker_registry::WorkerRegistryStore>,
     /// Worker release directory scanner (manifest + binary downloads).
     pub releases: Arc<crate::releases::ReleaseStore>,
     /// Comms log (request/reply capture for the admin dashboard). The
@@ -72,11 +76,12 @@ impl AppState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(core: Arc<RelayCore>, registry: Arc<Registry>, keys: Arc<KeyRegistry>,
                usage: Arc<UsageStore>, ledger: Arc<crate::ledger::LedgerStore>,
+               worker_registry: Arc<crate::worker_registry::WorkerRegistryStore>,
                releases: Arc<crate::releases::ReleaseStore>,
                comms: Arc<crate::comms::CommsStore>,
                config: Config, mail: Option<Mailer>) -> Self {
-        Self { core, registry, keys, usage, ledger, releases, config: Arc::new(config),
-               mail: mail.map(Arc::new), comms }
+        Self { core, registry, keys, usage, ledger, worker_registry, releases,
+               config: Arc::new(config), mail: mail.map(Arc::new), comms }
     }
 }
 

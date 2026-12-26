@@ -37,6 +37,7 @@ struct Server {
     exchange: Arc<relay::exchange::ExchangeStore>,
     core: Arc<RelayCore>,
     comms: Arc<relay::comms::CommsStore>,
+    workers: Arc<relay::worker_registry::WorkerRegistryStore>,
 }
 
 /// Log in to the dashboard and return the session cookie value.
@@ -109,12 +110,15 @@ async fn start_server_with_admins(tag: &str, owners: &[(&str, &str)],
     });
     let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
                               comms_tx, 2);
+    let workers = Arc::new(relay::worker_registry::WorkerRegistryStore::open(
+        temp_path(&format!("{tag}-workers"))).unwrap());
     let state = AppState::new(
         core.clone(),
         registry,
         keys,
         usage,
         ledger,
+        workers.clone(),
         releases,
         comms.clone(),
         Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None,
@@ -128,7 +132,7 @@ async fn start_server_with_admins(tag: &str, owners: &[(&str, &str)],
         axum::serve(listener, build_router(state)).await.unwrap();
     });
     Server { port, path, releases: releases_dir, ledger: server_ledger,
-             exchange: server_exchange, core, comms }
+             exchange: server_exchange, core, comms, workers }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -314,6 +318,31 @@ async fn routes_chat_to_owner_worker() {
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], "hello from w1");
 
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn worker_registration_is_recorded_in_persistent_registry() {
+    // Every server registration is recorded per owner (first/last seen) so
+    // the owner dashboard can count distinct servers even while they are
+    // offline — in-memory worker state is lost on relay restart.
+    let server = start_server("worker-registry", &[("alice", "alice-password-123")]).await;
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        key.clone(), "alice".to_string(), "reg-w1".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "ok".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+
+    assert!(server.workers.owned_servers("alice") >= 1,
+            "a live registration must be counted for its owner");
+    let snapshot = server.workers.snapshot();
+    let alice = snapshot.get("alice").expect("owner must appear in the registry");
+    let record = alice.get("reg-w1").expect("server name must be recorded");
+    assert!(record.first_seen > 0.0 && record.last_seen >= record.first_seen);
     worker.abort();
     let _ = std::fs::remove_file(&server.path);
 }
@@ -1245,6 +1274,47 @@ async fn owner_time_allocation_reported_per_owner_and_per_worker() {
 }
 
 #[tokio::test]
+async fn owner_status_carries_power_breakdown() {
+    // The frontend codes against the `power` contract: available_tok_s is the
+    // MAX of the three source tok/s values, winning_source names the largest
+    // (tie-break own > earned > surplus), and every field is present/zero-safe.
+    let server = start_server("power", &[("alice", "alice-password-123")]).await;
+    let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
+    let client = reqwest::Client::new();
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let power = &status["power"];
+    assert!(power.is_object(), "power object must be present: {status}");
+    let available = power["available_tok_s"].as_f64().expect("available_tok_s is a number");
+    let source = power["winning_source"].as_str().expect("winning_source is a string");
+    assert!(source == "own" || source == "earned" || source == "surplus");
+    let own = power["own"]["tok_s"].as_f64().unwrap();
+    let earned = power["earned"]["tok_s"].as_f64().unwrap();
+    let surplus = power["surplus"]["tok_s"].as_f64().unwrap();
+    let expected = own.max(earned).max(surplus);
+    assert!((available - expected).abs() < 1e-9,
+        "available_tok_s={available} must be the max of the three sources");
+    let expected_source = if own >= earned && own >= surplus { "own" }
+        else if earned >= surplus { "earned" } else { "surplus" };
+    assert_eq!(source, expected_source, "winning_source must name the largest term");
+    // own block: servers_owned is floored at servers_online; ledger fields safe.
+    let owned = power["own"]["servers_owned"].as_u64().unwrap();
+    let online = power["own"]["servers_online"].as_u64().unwrap();
+    assert!(owned >= online, "servers_owned ({owned}) floored at servers_online ({online})");
+    assert!(power["own"]["tokens_all_time"].is_number());
+    assert!(power["own"]["tokens_30d"].is_number());
+    assert!(power["earned"]["credits"].is_number());
+    assert!(power["earned"]["exchange"].is_number());
+    assert!(power["earned"]["contribution"].is_number());
+    assert!(power["earned"]["share_now"].is_number());
+    assert!(power["earned"]["network_idle_tok_s"].is_number());
+    assert!(power["surplus"]["allowance"].is_number());
+    assert!(power["surplus"]["drawn_today"].is_number());
+    assert!(power["surplus"]["extra_headroom"].is_number());
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn lifecycle_reconciliation_reports_work_vs_overhead() {
     let server = start_server("lifecycle", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
@@ -2089,6 +2159,8 @@ async fn admin_owner_sees_network_but_user_does_not() {
         RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
                        mpsc::unbounded_channel().0, 2),
         registry, keys, usage, ledger,
+        Arc::new(relay::worker_registry::WorkerRegistryStore::open(
+            temp_path("admin-workers")).unwrap()),
         Arc::new(relay::releases::ReleaseStore::open(temp_releases_dir("admin")).unwrap()),
         Arc::new(relay::comms::CommsStore::new(500, 8192, None)),
         Config {

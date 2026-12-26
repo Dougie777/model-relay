@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 
-use super::{authenticate, error_response, unauthorized, Auth, AppState};
+use super::{authenticate, epoch_secs, error_response, unauthorized, Auth, AppState};
 use crate::owners::Owner;
 use crate::protocol::{RelayError, ServerFrame, WorkerFrame, MAX_CONTEXT, MAX_MODELS, MAX_SLOTS, MAX_WS_MESSAGE, PROTOCOL};
 use crate::scheduling::WorkerState;
@@ -88,6 +88,9 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
             return;
         }
     };
+    // Persistent server registry: record every registration so the owner
+    // dashboard can count distinct servers even while they are offline.
+    state.worker_registry.note(&owner.name, &name, epoch_secs());
     let contexts: HashMap<String, u64> = contexts.into_iter()
         .filter(|(model, ctx)| models.contains(model) && *ctx > 0 && *ctx <= MAX_CONTEXT)
         .collect();

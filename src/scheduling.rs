@@ -1535,6 +1535,28 @@ impl RelayCore {
         info
     }
 
+    /// Per-owner live stats for the dashboard `power` breakdown: the number
+    /// of `owner`'s workers currently connected (not closing), and the sum
+    /// of measured throughput across the owner's ONLINE, non-paused workers
+    /// (decode speed -> chat-sample mean -> 0; same source as Raw tok/s).
+    /// Paused workers still count as connected but contribute no throughput.
+    pub fn owner_power_stats(&self, owner: &str) -> (u32, f64) {
+        let core = self.lock();
+        let mut online = 0u32;
+        let mut tok_s = 0.0f64;
+        for w in core.workers.values() {
+            if w.owner != owner || w.closing.load(Ordering::Relaxed) {
+                continue;
+            }
+            online += 1;
+            if w.paused.load(Ordering::Relaxed) {
+                continue;
+            }
+            tok_s += w.measured_tok_s().unwrap_or(0.0);
+        }
+        (online, tok_s)
+    }
+
     /// Members currently holding at least one active lease — the set of
     /// requesters the scheduler's contention math competes against. Empty
     /// when nobody is requesting right now (the dashboard's Open Network
@@ -4838,6 +4860,43 @@ mod contribution_tests {
         assert!((cap.idle_slots_pct - 75.0).abs() < 1e-9, "idle slots pct={}", cap.idle_slots_pct);
         assert!((cap.idle_tok_s_pct - 25.0 / 75.0 * 100.0).abs() < 1e-6,
             "idle tok/s pct={}", cap.idle_tok_s_pct);
+    }
+
+    /// owner_power_stats sums the measured throughput of the owner's own
+    /// ONLINE, non-paused workers. Paused workers still count as connected
+    /// (servers_online) but contribute no throughput; closing workers are
+    /// excluded entirely; other owners' workers are ignored.
+    #[test]
+    fn owner_power_stats_sums_own_online_unpaused_workers() {
+        let f = fixture("owner-power");
+        add_worker(&f, "alice", "a1", 1);
+        add_worker(&f, "alice", "a2", 1);
+        add_worker(&f, "alice", "a3", 1);
+        add_worker(&f, "bob", "b1", 1);
+        {
+            let core = f.core.lock();
+            for w in core.workers.values() {
+                match w.name.as_str() {
+                    "a1" => w.record(JobKind::Chat, 30.0),
+                    // a2 paused: connected, but contributes no throughput.
+                    "a2" => { w.record(JobKind::Chat, 999.0); w.paused.store(true, Ordering::Relaxed); }
+                    // a3 closing: excluded from the connected count entirely.
+                    "a3" => { w.record(JobKind::Chat, 500.0); w.closing.store(true, Ordering::Relaxed); }
+                    "b1" => w.record(JobKind::Chat, 77.0),
+                    _ => {}
+                }
+            }
+        }
+        let (online, tok_s) = f.core.owner_power_stats("alice");
+        assert_eq!(online, 2, "a1 + paused a2 are connected; closing a3 is not");
+        assert!((tok_s - 30.0).abs() < 1e-9, "tok_s={}", tok_s);
+        let (bob_online, bob_tok_s) = f.core.owner_power_stats("bob");
+        assert_eq!(bob_online, 1);
+        assert!((bob_tok_s - 77.0).abs() < 1e-9, "bob tok_s={}", bob_tok_s);
+        // An owner with no workers reports zero.
+        let (none_online, none_tok_s) = f.core.owner_power_stats("carol");
+        assert_eq!(none_online, 0);
+        assert_eq!(none_tok_s, 0.0);
     }
 
     /// A benchmark probe alone never feeds the availability score.
