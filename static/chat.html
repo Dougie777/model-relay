@@ -134,7 +134,7 @@
       const segments = [];
       if (tokens > 0 && genSecs > 0) {
         const rate = fmtRate(tokens / genSecs);
-        if (rate) segments.push(`⚡ ${rate} tok/s`);
+        if (rate) segments.push(`⚡ ${rate} raw tok/s`);
       }
       if (promptTokens > 0 && ttft > 0) {
         const rate = fmtRate(promptTokens / ttft);
@@ -146,7 +146,7 @@
       }
       if (tokens > 0 && seconds > 0) {
         const rate = fmtRate(tokens / seconds);
-        if (rate) segments.push(`${rate} tok/s e2e`);
+        if (rate) segments.push(`${rate} tok/s e2e (effective)`);
       }
       if (!segments.length) return null;
       const raw = [];
@@ -159,8 +159,9 @@
       line.className = 'meta speed-meta';
       line.textContent = segments.join(' · ');
       line.title = (raw.length ? raw.join(' · ') + '\n' : '')
-        + 'tokens incl. reasoning; prefill = prompt tok/s over time-to-first-token; '
-        + 'cache = cached-prefix tok/s; e2e = completion tok/s over total seconds';
+        + 'tokens incl. reasoning; ⚡ = raw decode tok/s (generation only, prefill excluded); '
+        + 'prefill = prompt tok/s over time-to-first-token; '
+        + 'cache = cached-prefix tok/s; e2e = effective tok/s over total seconds';
       return line;
     }
 

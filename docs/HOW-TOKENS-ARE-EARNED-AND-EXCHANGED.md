@@ -83,8 +83,9 @@ online/owned node counts) plus a total line, e.g.
 
 Speeds are labeled by basis so you're always comparing apples to apples:
 **effective tok/s** counts the whole job — prompt prefill included — and is the
-basis credits are paid on; **raw tok/s** is decode-only. The panel's and the
-workers table's `?` buttons explain each in plain English.
+basis credits are paid on; **raw tok/s** is decode-only. Every speed figure on
+the dashboard carries its basis in the label, and the `?` buttons explain each
+in plain English.
 
 Two honesty notes: a single job runs on one machine, so the total is the
 capacity you can direct *across* your work — not a single-job burst rate; and

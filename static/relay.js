@@ -309,7 +309,7 @@ function renderCapacity(capacity) {
     return;
   }
   const metrics = [
-    { label: 'Throughput', free: capacity.available_tok_s, total: capacity.total_tok_s, digits: 1, unit: 'tok/s free', pct: Number(capacity.total_tok_s) > 0 ? capacity.idle_tok_s_pct : null },
+    { label: 'Throughput — raw tok/s', help: 'capacity', free: capacity.available_tok_s, total: capacity.total_tok_s, digits: 1, unit: 'tok/s free', pct: Number(capacity.total_tok_s) > 0 ? capacity.idle_tok_s_pct : null },
     { label: 'Workers', free: capacity.workers_available, total: capacity.workers_online, digits: 0, unit: 'workers idle', pct: null },
     { label: 'Slots', free: capacity.available_slots, total: capacity.total_slots, digits: 0, unit: 'slots free', pct: capacity.idle_slots_pct },
   ];
@@ -328,6 +328,15 @@ function renderCapacity(capacity) {
     const article = document.createElement('article');
     const label = document.createElement('p');
     label.textContent = metric.label;
+    if (metric.help) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'help-q';
+      btn.dataset.help = metric.help;
+      btn.setAttribute('aria-label', 'What is network throughput?');
+      btn.textContent = '?';
+      label.append(btn);
+    }
     const value = document.createElement('strong');
     value.textContent = `${free ?? '—'} / ${total ?? '—'}`;
     const unit = document.createElement('p');
@@ -1964,6 +1973,22 @@ const HELP_TEXT = {
   raw: {
     title: 'Raw tokens/second',
     body: 'Decode-only speed. Generated tokens divided by generation time, excluding prompt prefill. The machine\u2019s pure generation throughput. It reads higher than effective speed because it skips prompt processing.',
+  },
+  bar: {
+    title: 'Network speed bar — effective tok/s',
+    body: 'Total tokens ÷ total job time across the whole network over the trailing 30 days. Full-job basis — prompt prefill is included, so this is an effective speed, not raw. Serving at the bar earns exactly 1 credit per token; faster earns more, slower earns less.',
+  },
+  power: {
+    title: 'Available speed — raw tok/s',
+    body: 'Your servers’ measured decode speeds plus your share of the network’s idle capacity. Measured speeds are raw: generation tokens ÷ generation time, prompt prefill excluded. Right after a restart or reconnect, servers without live samples show their historical full-job (effective) average instead — the row says so.',
+  },
+  capacity: {
+    title: 'Network throughput — raw tok/s',
+    body: 'Total and idle throughput measured from real chat jobs: each online worker contributes its slots × its measured decode speed (raw — generation only, prefill excluded). “Free” counts slots no job is using right now. Shows — until a chat job has been measured since the relay last restarted.',
+  },
+  est: {
+    title: 'Estimated capacity — raw tok/s',
+    body: 'Your fair share of the network’s idle throughput right now. Idle throughput is built from workers’ measured decode speeds (raw basis — generation only, prefill excluded). Estimate only: actual access is governed by the contribution gate and the scheduler.',
   },
 };
 let helpPop = null;

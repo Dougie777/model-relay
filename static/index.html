@@ -159,10 +159,9 @@
         <div class="stats-body">
           <div class="stat-group" id="power" hidden>
             <h3>Your available speed right now</h3>
-            <p class="power-basis"><span class="power-term">effective tok/s<button type="button" class="help-q" data-help="effective" aria-label="What is effective tokens per second?">?</button></span><span class="power-term">raw tok/s<button type="button" class="help-q" data-help="raw" aria-label="What is raw tokens per second?">?</button></span></p>
             <div class="power-headline">
               <span class="power-headline-label">Available to you right now</span>
-              <span class="power-headline-value"><strong id="power-total">&mdash;</strong> <span class="power-headline-unit">tok/s</span></span>
+              <span class="power-headline-value"><strong id="power-total">&mdash;</strong> <span class="power-headline-unit">raw tok/s<button type="button" class="help-q" data-help="power" aria-label="What is the available-speed measure?">?</button></span></span>
               <span class="power-headline-servers" id="power-servers" hidden></span>
             </div>
             <div class="power-rows">
@@ -215,7 +214,7 @@
               </div>
               <h3 style="margin:18px 0 12px">Your capacity right now (estimate)</h3>
               <div class="stat-row">
-                <article title="Your share right now × the network's currently-idle throughput (free slots × measured speeds from real chat jobs). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity</p><strong id="oc-est-tok">—</strong></article>
+                <article title="Your share right now × the network's currently-idle throughput (free slots × measured speeds from real chat jobs). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity — raw tok/s<button type="button" class="help-q" data-help="est" aria-label="What is estimated capacity?">?</button></p><strong id="oc-est-tok">—</strong></article>
                 <article title="Your share right now × the workers with a free slot right now. Estimate only."><p>Estimated workers</p><strong id="oc-est-workers">—</strong></article>
                 <article title="Your share right now × the free slots across the network right now. Estimate only."><p>Estimated slots</p><strong id="oc-est-slots">—</strong></article>
               </div>
@@ -239,8 +238,8 @@
               <article><p>Jobs served</p><strong id="ms-jobs">0</strong></article>
             </div>
             <div class="stat-row" style="margin-top:12px">
-              <article title="Credit-basis speed: full job time (includes prompt prefill), clamped to [10, 3× the 30-day bar], token-weighted. This is the speed your credits are paid on."><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
-              <article><p>Network bar (30d)</p><strong id="ms-bar">—</strong></article>
+              <article title="Credit-basis speed: full job time (includes prompt prefill), clamped to [10, 3× the 30-day bar], token-weighted. This is the speed your credits are paid on."><p>Avg speed — effective tok/s<button type="button" class="help-q" data-help="effective" aria-label="What is effective tokens per second?">?</button></p><strong id="ms-avg-speed">—</strong></article>
+              <article><p>Network bar (30d) — effective tok/s<button type="button" class="help-q" data-help="bar" aria-label="What is the network speed bar?">?</button></p><strong id="ms-bar">—</strong></article>
               <article><p>Contribution status</p><strong id="ms-fresh">—</strong></article>
             </div>
             <p class="my-stats-note">"Avg speed" is credit-basis (full job time, includes prompt prefill); "Avg generation speed" in Server time is decode-only (excludes prefill) — the two differ by design.</p>
@@ -267,7 +266,7 @@
               <article title="Share of measured job time spent generating tokens (total time − time-to-first-token), totaled across your servers."><p>Generation time</p><strong id="st-gen-pct">—</strong></article>
               <article title="Cached tokens ÷ prompt tokens across your servers. Cache-read time is NOT measured separately — the backend reports cached-token counts but no cache timing, so cached prefill happens inside time-to-first-token. This hit rate is shown instead of a fabricated cache-time slice."><p>Cache hit rate</p><strong id="st-cache-pct">—</strong></article>
               <article title="Prompt tokens ÷ prefill seconds across measured jobs (includes cached tokens — cached prefill is part of TTFT)."><p>Avg prefill speed</p><strong id="st-prefill-tok">—</strong></article>
-              <article title="Decode-only speed: generation tokens ÷ generation seconds — EXCLUDES prompt prefill. Reads higher than 'Avg speed' by design."><p>Avg generation speed</p><strong id="st-gen-tok">—</strong></article>
+              <article title="Decode-only speed: generation tokens ÷ generation seconds — EXCLUDES prompt prefill. Reads higher than 'Avg speed' by design."><p>Avg generation speed — raw tok/s<button type="button" class="help-q" data-help="raw" aria-label="What is raw tokens per second?">?</button></p><strong id="st-gen-tok">—</strong></article>
             </div>
             <h3 id="recon-head" hidden>Request time: work vs overhead</h3>
             <div class="alloc-bar" id="recon-bar" hidden aria-hidden="true">
@@ -285,7 +284,7 @@
             </div>
             <div class="table-wrap" id="alloc-table-wrap" hidden>
               <table>
-                <thead><tr><th>Server</th><th>Jobs</th><th>Prefill</th><th>Generation</th><th>Prefill tok/s</th><th>Generation tok/s</th><th>Cache hit</th><th>Overhead</th><th>Avg overhead</th></tr></thead>
+                <thead><tr><th>Server</th><th>Jobs</th><th>Prefill</th><th>Generation</th><th>Prefill tok/s</th><th>Generation tok/s<button type="button" class="help-q" data-help="raw" aria-label="What is raw tokens per second?">?</button></th><th>Cache hit</th><th>Overhead</th><th>Avg overhead</th></tr></thead>
                 <tbody id="alloc-rows"></tbody>
               </table>
             </div>
@@ -310,7 +309,7 @@
         </table></div>
       </section>
       <section id="workers" class="panel">
-        <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span><button id="rediscover-vision" type="button" class="secondary" title="Re-probe every worker backend for vision support">Rediscover vision</button></header>
+        <header class="section-header"><h2>Connected workers</h2><span>Raw (decode-only) and effective (full-job) tok/s from recent queries</span><button id="rediscover-vision" type="button" class="secondary" title="Re-probe every worker backend for vision support">Rediscover vision</button></header>
         <div class="table-wrap"><table>
           <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th title="Who is making requests to this worker — API key label plus the calling application (User-Agent)">Client</th><th>Find worker</th><th>Find cache</th><th title="New (non-cached) prompt tokens ÷ time-to-first-token — the tokens the machine actually had to compute. Cached tokens are excluded.">Preprocess tok/s</th><th title="Prompt tokens served from the backend KV/prefix cache over the same prefill window. Cached prefill is read, not freshly computed — higher is better (less compute per prompt).">Cached read tok/s</th><th title="Completion tokens ÷ generation time (prompt processing excluded) — the machine's raw decode speed">Raw tok/s<button type="button" class="help-q" data-help="raw" aria-label="What is raw tokens per second?">?</button></th><th class="effective" title="Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s<button type="button" class="help-q" data-help="effective" aria-label="What is effective tokens per second?">?</button></th><th title="Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs)">Failed</th><th>Status</th><th id="worker-stats-head" title="Reset a worker's accumulated measured stats (admin only)">Stats</th></tr></thead>
           <tbody id="worker-rows"></tbody>
@@ -393,13 +392,13 @@
       <section id="ledger" class="panel">
         <header class="section-header"><h2>Token contributions</h2><span>Speed-weighted credits: machines at the network average earn 1 credit per token generated; faster machines earn more</span></header>
         <div class="stat-row">
-          <article><p>Network speed bar (30-day avg)</p><strong id="ledger-bar">—</strong></article>
+          <article><p>Network speed bar (30-day avg) — effective tok/s<button type="button" class="help-q" data-help="bar" aria-label="What is the network speed bar?">?</button></p><strong id="ledger-bar">—</strong></article>
           <article title="Speed-weighted credits earned across the whole network — not a raw token count."><p>Total contribution credits</p><strong id="ledger-total">0</strong></article>
           <article><p>Surplus drawn / generated</p><strong id="ledger-surplus">—</strong></article>
           <article><p>Trial pool</p><strong id="ledger-trial">—</strong></article>
         </div>
         <div class="table-wrap"><table>
-          <thead><tr><th>Owner</th><th>Credits</th><th>Share</th><th>Jobs</th><th>Tokens generated</th><th>Avg speed</th><th>vs bar</th><th>Last job</th></tr></thead>
+          <thead><tr><th>Owner</th><th>Credits</th><th>Share</th><th>Jobs</th><th>Tokens generated</th><th>Avg speed — effective tok/s<button type="button" class="help-q" data-help="effective" aria-label="What is effective tokens per second?">?</button></th><th>vs bar</th><th>Last job</th></tr></thead>
           <tbody id="ledger-rows"></tbody>
         </table></div>
       </section>
