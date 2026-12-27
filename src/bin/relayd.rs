@@ -68,6 +68,15 @@ async fn main() -> Result<()> {
         Ok(store) => Arc::new(store),
         Err(err) => anyhow::bail!("cannot open availability file {availability_file}: {err}"),
     };
+    // Persisted per-worker speed stats: last measured chat mean per
+    // owner/name, so a reconnect/restart does not go blind on speed until
+    // the next chat job. Missing/corrupt file loads empty, never fatal.
+    let speeds_file = std::env::var("RELAY_SPEEDS_FILE")
+        .unwrap_or_else(|_| "data/worker_speeds.json".to_string());
+    let speeds = match relay::speeds::SpeedsStore::open(&speeds_file) {
+        Ok(store) => Arc::new(store),
+        Err(err) => anyhow::bail!("cannot open worker speeds file {speeds_file}: {err}"),
+    };
     let abuse_file = std::env::var("RELAY_ABUSE_FILE")
         .unwrap_or_else(|_| "data/abuse.json".to_string());
     let abuse = match relay::abuse::AbuseMonitor::open(&abuse_file) {
@@ -129,7 +138,7 @@ async fn main() -> Result<()> {
         Arc::new(relay::comms::CommsStore::new(0, 0, None))
     };
     let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
-                              comms_tx, failover_attempts);
+                              comms_tx, failover_attempts, speeds);
     let releases_dir = std::env::var("RELAY_RELEASES_DIR")
         .unwrap_or_else(|_| "data/releases".to_string());
     let releases = match relay::releases::ReleaseStore::open(&releases_dir) {

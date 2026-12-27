@@ -18,6 +18,7 @@ use crate::usage::UsageStore;
 use crate::abuse::AbuseMonitor;
 use crate::availability::AvailabilityStore;
 use crate::exchange::ExchangeStore;
+use crate::speeds::{seed_max_age_secs, worker_key, SpeedRec, SpeedsStore};
 
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
@@ -209,6 +210,10 @@ pub struct CapacityInfo {
     pub idle_tok_s_pct: f64,
     /// Idle share of network slots right now: available_slots ÷ total_slots × 100.
     pub idle_slots_pct: f64,
+    /// Free, unpaused, non-closing workers with NO measured chat speed yet
+    /// (no live samples and no persisted seed): their free capacity counts
+    /// as 0 tok/s in `available_tok_s` until a chat job is measured on them.
+    pub unmeasured_available: usize,
 }
 
 /// Per-owner live stats for the dashboard's additive `power` breakdown
@@ -698,6 +703,11 @@ pub struct WorkerState {
     /// plus its assistant reply (see crate::routing). One record per backend.
     record: Mutex<Option<WorkerRecord>>,
     speed: Mutex<Speed>,
+    /// Persisted-speed seed: the worker's last known chat mean restored on
+    /// attach when there are no live samples yet (see SpeedsStore). Used
+    /// only as the last fallback in measured_tok_s() and cleared as soon as
+    /// a real chat sample lands.
+    seed_speed: Mutex<Option<SpeedRec>>,
     /// Prompt-cache statistics for the dashboard (see CacheStats).
     cache_stats: Mutex<CacheStats>,
     /// Time-allocation totals (see Timing): prefill vs generation seconds
@@ -750,6 +760,7 @@ impl WorkerState {
             hang_failures: AtomicU32::new(0),
             record: Mutex::new(None),
             speed: Mutex::new(Speed::default()),
+            seed_speed: Mutex::new(None),
             cache_stats: Mutex::new(CacheStats::default()),
             timing: Mutex::new(Timing::default()),
             last_preempt_ms: AtomicU64::new(0),
@@ -829,15 +840,33 @@ impl WorkerState {
     /// Measured throughput from real chat jobs — the dashboard's Raw tok/s:
     /// true decode speed (generation tokens ÷ generation time) when timing
     /// samples exist, else the mean of recorded end-to-end chat samples, else
-    /// None (no measured chat job yet). The one-shot 32-token benchmark probe
-    /// is deliberately NOT used.
+    /// the persisted speed seed restored on attach (last known chat mean for
+    /// this owner/name, when fresh), else None (nothing measured yet). The
+    /// one-shot 32-token benchmark probe is deliberately NOT used.
     pub fn measured_tok_s(&self) -> Option<f64> {
         let t = self.timing_view();
         if t.generation_tokens > 0 && t.generation_secs > 0.0 {
             return Some(t.generation_tokens as f64 / t.generation_secs);
         }
         let (_, average, samples) = self.speed_view();
-        if samples > 0 { Some(average) } else { None }
+        if samples > 0 {
+            return Some(average);
+        }
+        self.seed_speed.lock().unwrap_or_else(|e| e.into_inner())
+            .map(|rec| rec.tok_s)
+    }
+
+    /// Snapshot of the worker's live chat-speed samples: (mean, count), or
+    /// None when no chat job has been measured yet. Used by the relay to
+    /// persist the per-worker speed across reconnects and restarts.
+    pub fn speed_snapshot(&self) -> Option<(f64, usize)> {
+        let guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.samples.is_empty() {
+            None
+        } else {
+            let mean = guard.samples.iter().sum::<f64>() / guard.samples.len() as f64;
+            Some((mean, guard.samples.len()))
+        }
     }
 
     /// Benchmark probe throughput (tok/s), serialized as `workers[].benchmark`
@@ -1256,6 +1285,10 @@ pub struct RelayCore {
     /// Abuse-pattern monitoring (reciprocal traffic, disposable accounts,
     /// replays, self-service). Visibility only — not enforcement.
     pub abuse: Arc<AbuseMonitor>,
+    /// Persisted per-worker speed stats (`owner/name` -> last chat mean):
+    /// seeds workers on attach after a reconnect/restart and is updated on
+    /// every valid chat-speed sample (see SpeedsStore).
+    pub speeds: Arc<SpeedsStore>,
     /// Earned-credit bump cooldown per worker in milliseconds (initialised
     /// from PREEMPT_COOLDOWN_SECS). Guards §5.2 #4.
     preempt_cooldown_ms: AtomicU64,
@@ -1281,7 +1314,7 @@ impl RelayCore {
                exchange: Arc<ExchangeStore>, availability: Arc<AvailabilityStore>,
                abuse: Arc<AbuseMonitor>,
                comms_tx: mpsc::UnboundedSender<comms::CommsEntry>,
-               failover_attempts: u32) -> Arc<Self> {
+               failover_attempts: u32, speeds: Arc<SpeedsStore>) -> Arc<Self> {
         let core = Arc::new(Self {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
@@ -1291,6 +1324,7 @@ impl RelayCore {
             exchange,
             availability,
             abuse,
+            speeds,
             preempt_cooldown_ms: AtomicU64::new(preempt_cooldown_ms()),
             comms_tx,
             failover_attempts,
@@ -1539,7 +1573,13 @@ impl RelayCore {
                 info.workers_available += 1;
             }
             info.available_slots += free;
-            let tps = w.measured_tok_s().unwrap_or(0.0);
+            let measured = w.measured_tok_s();
+            if free > 0 && measured.is_none() {
+                // Free capacity that contributes 0 tok/s to available_tok_s
+                // because nothing has been measured on this worker yet.
+                info.unmeasured_available += 1;
+            }
+            let tps = measured.unwrap_or(0.0);
             info.total_tok_s += tps;
             info.available_tok_s += tps * free as f64;
             slot_tok_s_total += tps * slots as f64;
@@ -1715,6 +1755,19 @@ impl RelayCore {
                     "reconnecting worker {} (owner {}) inherits {} failure strikes / suspension until {} (pause + last-request state kept)",
                     worker.name, worker.owner,
                     existing.failures.load(Ordering::Relaxed), existing.suspended_until.load(Ordering::Relaxed));
+            }
+        }
+        // Persisted speed seed: a worker that arrives with no live chat
+        // samples yet (fresh connect or reconnect after a restart) inherits
+        // its last known chat mean from the speeds store so the dashboard,
+        // capacity readout and routing keep a measured speed until real
+        // samples land. Stale records (older than seed_max_age_secs) are
+        // ignored.
+        if worker.speed_view().2 == 0 {
+            if let Some(rec) = self.speeds.get(&worker_key(&worker.owner, &worker.name)) {
+                if epoch() as f64 - rec.at <= seed_max_age_secs() {
+                    *worker.seed_speed.lock().unwrap_or_else(|e| e.into_inner()) = Some(rec);
+                }
             }
         }
         let worker = Arc::new(worker);
@@ -1985,6 +2038,16 @@ impl RelayCore {
             };
             if let Some(worker) = worker {
                 worker.record(lease.kind, core_speed);
+                if lease.kind == JobKind::Chat && core_speed.is_finite() && core_speed > 0.0 && core_speed <= MAX_SPEED {
+                    // Persist the worker's chat-speed mean across reconnects
+                    // and relay restarts (Fix 1); benchmark/probe jobs never
+                    // persist. A real chat sample supersedes any seed.
+                    if let Some((mean, samples)) = worker.speed_snapshot() {
+                        self.speeds.record(
+                            &worker_key(&worker.owner, &worker.name), mean, samples);
+                    }
+                    *worker.seed_speed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
                 if lease.kind == JobKind::Benchmark && core_speed.is_finite() && core_speed > 0.0 && core_speed <= MAX_SPEED {
                     let mut core = self.lock();
                     core.counters.benchmarks += 1;
@@ -3821,6 +3884,10 @@ impl RelayCore {
         let core = self.lock();
         let Some(worker) = core.workers.get(worker_id) else { return false };
         *worker.speed.lock().unwrap_or_else(|e| e.into_inner()) = Speed::default();
+        *worker.seed_speed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Drop the persisted record too, so a reconnect or restart cannot
+        // resurrect the speed estimate the reset just cleared.
+        self.speeds.remove(&worker_key(&worker.owner, &worker.name));
         *worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner()) = CacheStats::default();
         *worker.timing.lock().unwrap_or_else(|e| e.into_inner()) = Timing::default();
         worker.hang_failures.store(0, Ordering::Relaxed);
@@ -4325,6 +4392,7 @@ mod timing_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path("exchange")).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path("availability")).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path("abuse")).unwrap()),
+            speeds: Arc::new(SpeedsStore::open(temp_path("speeds")).unwrap()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -4348,6 +4416,7 @@ mod timing_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path("exchange-ap")).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path("avail-ap")).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path("abuse-ap")).unwrap()),
+            speeds: Arc::new(SpeedsStore::open(temp_path("speeds-ap")).unwrap()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -4549,6 +4618,7 @@ mod contribution_tests {
             exchange: exchange.clone(),
             availability: availability.clone(),
             abuse,
+            speeds: Arc::new(SpeedsStore::open(temp_path(&format!("{tag}-speeds"))).unwrap()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -5853,6 +5923,7 @@ mod normalization_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
+            speeds: Arc::new(SpeedsStore::open(temp_path(&format!("{tag}-speeds"))).unwrap()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -5999,6 +6070,7 @@ mod stats_features_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
+            speeds: Arc::new(SpeedsStore::open(temp_path(&format!("{tag}-speeds"))).unwrap()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -6248,5 +6320,177 @@ mod stats_features_tests {
         assert_eq!(worker.job_count.load(Ordering::Relaxed), 1, "in-flight job_count preserved");
         // Unknown worker id => false (404 at the HTTP layer).
         assert!(!core.reset_worker_stats("no-such-worker"));
+    }
+}
+
+#[cfg(test)]
+mod speed_persistence_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("sched-speeds-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    struct Fixture {
+        core: Arc<RelayCore>,
+        speeds: Arc<SpeedsStore>,
+    }
+
+    /// RelayCore built directly (no spawned tasks) with a temp speeds store.
+    fn fixture(tag: &str) -> Fixture {
+        let speeds = Arc::new(SpeedsStore::open(temp_path(&format!("{tag}-speeds"))).unwrap());
+        let core = Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage: Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap()),
+            ledger: Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap()),
+            exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
+            availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
+            abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
+            speeds: speeds.clone(),
+            preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
+            auto_pause_suspensions: 0,
+            changed: Notify::new(),
+        });
+        Fixture { core, speeds }
+    }
+
+    fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str) -> Arc<WorkerState> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        core.attach(WorkerState::new(
+            name.to_string(), owner.to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap()
+    }
+
+    /// attach() seeds a worker with no live samples from a fresh persisted
+    /// record: measured_tok_s() reports the seed speed, speed_snapshot() is
+    /// still None (no live samples).
+    #[test]
+    fn attach_seeds_fresh_record_when_worker_has_no_samples() {
+        let f = fixture("seed-fresh");
+        f.speeds.record("alice/w1", 77.5, 4);
+        let w = attach_worker(&f.core, "alice", "w1");
+        assert_eq!(w.speed_snapshot(), None, "no live chat samples");
+        assert_eq!(w.speed_view().2, 0);
+        assert_eq!(w.measured_tok_s(), Some(77.5));
+    }
+
+    /// A record older than the default 7-day max age is not used as a seed.
+    #[test]
+    fn attach_ignores_stale_record() {
+        let f = fixture("seed-stale");
+        f.speeds.record_at("alice/w1", 77.5, 4, epoch() - 8.0 * 86400.0);
+        let w = attach_worker(&f.core, "alice", "w1");
+        assert_eq!(w.measured_tok_s(), None, "8-day-old record is stale");
+    }
+
+    /// No persisted record => no seed, measured_tok_s() stays None.
+    #[test]
+    fn attach_without_record_has_no_seed() {
+        let f = fixture("seed-none");
+        let w = attach_worker(&f.core, "alice", "w1");
+        assert_eq!(w.measured_tok_s(), None);
+    }
+
+    /// measured_tok_s() precedence: live chat samples beat the seed; the
+    /// seed only stands in while the sample deque is empty.
+    #[test]
+    fn chat_samples_override_the_seed() {
+        let f = fixture("seed-precedence");
+        f.speeds.record("alice/w1", 77.5, 4);
+        let w = attach_worker(&f.core, "alice", "w1");
+        assert_eq!(w.measured_tok_s(), Some(77.5), "seed fallback while empty");
+        w.record(JobKind::Chat, 30.0);
+        assert_eq!(w.measured_tok_s(), Some(30.0), "real chat samples win over seed");
+    }
+
+    /// record_stats on a chat job persists the worker's sample mean, counts
+    /// the samples, and clears the seed so the estimate stops being shown.
+    #[test]
+    fn record_stats_persists_chat_mean_and_clears_seed() {
+        let f = fixture("record-stats-persist");
+        f.speeds.record("alice/w1", 77.5, 4);
+        let w = attach_worker(&f.core, "alice", "w1");
+        assert_eq!(w.measured_tok_s(), Some(77.5), "seeded");
+        // Real chat job: 100 tokens in 2s = 50 tok/s.
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({}), JobKind::Chat);
+        let lease = Arc::new(Lease::new(session, w.id.clone()));
+        f.core.record_stats(&lease, 100, 2.0, None, None, None);
+        let rec = f.speeds.get("alice/w1").expect("persisted after chat sample");
+        assert!((rec.tok_s - 50.0).abs() < 1e-9, "persisted mean={}", rec.tok_s);
+        assert_eq!(rec.samples, 1);
+        assert!(w.seed_speed.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "seed cleared once a real chat sample exists");
+        assert_eq!(w.measured_tok_s(), Some(50.0));
+        // A benchmark job must NOT touch the persisted store.
+        let (bench_session, _rb) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({}), JobKind::Benchmark);
+        let bench_lease = Arc::new(Lease::new(bench_session, w.id.clone()));
+        f.core.record_stats(&bench_lease, 32, 0.5, None, None, None);
+        let rec = f.speeds.get("alice/w1").expect("record still present");
+        assert!((rec.tok_s - 50.0).abs() < 1e-9, "benchmark did not persist");
+        assert_eq!(rec.samples, 1);
+    }
+
+    /// capacity(): free unpaused non-closing workers with no measured speed
+    /// are counted in unmeasured_available; paused and busy ones are not.
+    #[test]
+    fn capacity_counts_unmeasured_free_workers() {
+        let f = fixture("capacity-unmeasured");
+        f.speeds.record("alice/w1", 40.0, 2);
+        let _w1 = attach_worker(&f.core, "alice", "w1"); // seeded => measured
+        let w2 = attach_worker(&f.core, "bob", "w2");    // free, unmeasured
+        let w3 = attach_worker(&f.core, "carol", "w3");  // paused, unmeasured
+        w3.paused.store(true, Ordering::Relaxed);
+        let cap = f.core.capacity();
+        assert_eq!(cap.workers_online, 3);
+        assert_eq!(cap.workers_available, 2);
+        assert_eq!(cap.unmeasured_available, 1, "only w2 is free and unmeasured");
+        assert!((cap.available_tok_s - 40.0).abs() < 1e-9,
+            "unmeasured capacity contributes 0: {}", cap.available_tok_s);
+        // Busy unmeasured worker: no free slot, so not counted.
+        w2.job_count.store(1, Ordering::Relaxed);
+        let cap = f.core.capacity();
+        assert_eq!(cap.workers_available, 1);
+        assert_eq!(cap.unmeasured_available, 0);
+    }
+
+    /// capacity(): when every free worker is seeded (measured), the
+    /// unmeasured count is 0 and the seeds feed available_tok_s.
+    #[test]
+    fn capacity_unmeasured_is_zero_when_free_workers_are_seeded() {
+        let f = fixture("capacity-seeded");
+        f.speeds.record("alice/w1", 40.0, 2);
+        f.speeds.record("bob/w2", 20.0, 1);
+        let _w1 = attach_worker(&f.core, "alice", "w1");
+        let _w2 = attach_worker(&f.core, "bob", "w2");
+        let cap = f.core.capacity();
+        assert_eq!(cap.workers_available, 2);
+        assert_eq!(cap.unmeasured_available, 0);
+        assert!((cap.available_tok_s - 60.0).abs() < 1e-9, "available={}", cap.available_tok_s);
+    }
+
+    /// Admin stats reset clears the in-memory seed and removes the persisted
+    /// record, so a reconnect cannot resurrect the estimate.
+    #[test]
+    fn reset_worker_stats_removes_persisted_speed_and_seed() {
+        let f = fixture("reset-removes");
+        f.speeds.record("alice/w1", 77.5, 4);
+        let w = attach_worker(&f.core, "alice", "w1");
+        assert_eq!(w.measured_tok_s(), Some(77.5));
+        assert!(f.core.reset_worker_stats(&w.id));
+        assert!(f.speeds.get("alice/w1").is_none(), "persisted record removed");
+        assert_eq!(w.measured_tok_s(), None, "in-memory seed cleared");
+        let again = attach_worker(&f.core, "alice", "w1");
+        assert_eq!(again.measured_tok_s(), None, "reconnect has nothing to seed");
     }
 }

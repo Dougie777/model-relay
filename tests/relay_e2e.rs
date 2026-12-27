@@ -109,7 +109,8 @@ async fn start_server_with_admins(tag: &str, owners: &[(&str, &str)],
         }
     });
     let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
-                              comms_tx, 2);
+                              comms_tx, 2, Arc::new(relay::speeds::SpeedsStore::open(
+                                  temp_path(&format!("{tag}-speeds"))).unwrap()));
     let workers = Arc::new(relay::worker_registry::WorkerRegistryStore::open(
         temp_path(&format!("{tag}-workers"))).unwrap());
     let state = AppState::new(
@@ -959,7 +960,8 @@ async fn suspension_backoff_ladder_and_reset() {
         Arc::new(relay::exchange::ExchangeStore::open(temp_path("backoff-exchange")).unwrap()),
         Arc::new(relay::availability::AvailabilityStore::open(temp_path("backoff-avail")).unwrap()),
         Arc::new(relay::abuse::AbuseMonitor::open(temp_path("backoff-abuse")).unwrap()),
-        mpsc::unbounded_channel().0, 2);
+        mpsc::unbounded_channel().0, 2,
+        Arc::new(relay::speeds::SpeedsStore::open(temp_path("backoff-speeds")).unwrap()));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 
@@ -2158,7 +2160,9 @@ async fn admin_owner_sees_network_but_user_does_not() {
     let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path("admin-abuse")).unwrap());
     let state = AppState::new(
         RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
-                       mpsc::unbounded_channel().0, 2),
+                       mpsc::unbounded_channel().0, 2,
+                       Arc::new(relay::speeds::SpeedsStore::open(
+                           temp_path("admin-speeds")).unwrap())),
         registry, keys, usage, ledger,
         Arc::new(relay::worker_registry::WorkerRegistryStore::open(
             temp_path("admin-workers")).unwrap()),
@@ -2835,7 +2839,8 @@ async fn headers_hold_stashes_headers_until_first_chunk() {
         Arc::new(relay::exchange::ExchangeStore::open(temp_path("hh-exchange")).unwrap()),
         Arc::new(relay::availability::AvailabilityStore::open(temp_path("hh-avail")).unwrap()),
         Arc::new(relay::abuse::AbuseMonitor::open(temp_path("hh-abuse")).unwrap()),
-        comms_tx, 2);
+        comms_tx, 2,
+        Arc::new(relay::speeds::SpeedsStore::open(temp_path("hh-speeds")).unwrap()));
     let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<ServerFrame>();
     let worker = core.attach(WorkerState::new(
         "w1".to_string(), "alice".to_string(), 1,

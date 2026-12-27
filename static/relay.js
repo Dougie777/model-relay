@@ -642,8 +642,16 @@ function renderOwnerCapacity(capacity) {
       ? `${Math.round(idlePct)}%` : '—');
     const avail = Number(network.workers_available);
     const online = Number(network.workers_online);
-    setText('oc-net-nodes', Number.isFinite(avail) && Number.isFinite(online)
-      ? `${avail} of ${online}` : '—');
+    const unmeasured = Number(network.unmeasured_available);
+    let nodesText = Number.isFinite(avail) && Number.isFinite(online)
+      ? `${avail} of ${online}` : '—';
+    // Free nodes with no measured chat speed yet count as 0 tok/s until a
+    // chat job measures them — disclose how many so the capacity readout
+    // stays honest.
+    if (nodesText !== '—' && Number.isFinite(unmeasured) && unmeasured > 0) {
+      nodesText += ` · ${unmeasured} unmeasured`;
+    }
+    setText('oc-net-nodes', nodesText);
   }
   const estTok = Number(owner.estimated_available_tok_s);
   setText('oc-est-tok', Number.isFinite(estTok)

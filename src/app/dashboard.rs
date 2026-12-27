@@ -610,6 +610,7 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "available_tok_s": capacity.available_tok_s,
             "idle_tok_s_pct": capacity.idle_tok_s_pct,
             "idle_slots_pct": capacity.idle_slots_pct,
+            "unmeasured_available": capacity.unmeasured_available,
         },
         "owner": {
             "availability_score": owner_score,
