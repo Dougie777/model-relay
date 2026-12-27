@@ -546,7 +546,7 @@ function renderPower(power) {
   const earnedTok = net ? rate(net.earned_share_tok_s) : null;
   const extraTok = net ? rate(net.extra_idle_tok_s) : null;
   if (total != null && ownTok != null && earnedTok != null && extraTok != null) {
-    totalLine.textContent = `${ownTok} + ${earnedTok} + ${extraTok} = ${total} tok/s`;
+    totalLine.textContent = `${ownTok} + ${earnedTok} + ${extraTok} = ${total} raw tok/s`;
     totalLine.hidden = false;
   } else {
     totalLine.hidden = true;
