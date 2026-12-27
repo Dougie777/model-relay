@@ -1,0 +1,43 @@
+name: 🖥️ Worker / setup help
+description: Need help connecting a machine, setting up a server, or understanding the credit model.
+title: "[Help]: "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening an issue, check the docs — most setup questions are answered there:
+
+        - [How to add a worker](https://github.com/Dougie777/model-relay/blob/main/docs/HOW-TO-ADD-A-WORKER.md) — downloads, flags, service install, troubleshooting
+        - [How to set up a server](https://github.com/Dougie777/model-relay/blob/main/docs/HOW-TO-SETUP-A-SERVER.md) — env vars, systemd, TLS, owners & keys
+        - [Strata node guide](https://github.com/Dougie777/model-relay/blob/main/docs/STRATA-NODE-SETUP-GUIDE.md) — GPU nodes, tuned flags, benchmarks
+        - [How tokens are earned & exchanged](https://github.com/Dougie777/model-relay/blob/main/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md) — the credit model
+        - [Advanced reference](https://github.com/Dougie777/model-relay/blob/main/docs/ADVANCED.md) — endpoints, auto-update, security
+
+        **Never post API keys or passwords.**
+  - type: textarea
+    id: question
+    attributes:
+      label: What do you need help with?
+      description: Describe your setup and the question or blocker.
+      placeholder: |
+        Example: I'm running Ollama on Windows and the worker connects but the dashboard shows no models...
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup
+      description: OS, machine/GPU, local model backend, and whether you're targeting openmytoken.com or your own relay.
+      placeholder: "Windows 11, RTX 4070, Ollama serving qwen3, targeting openmytoken.com"
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-flight
+      options:
+        - label: I checked the docs listed above
+          required: true
+        - label: This report contains no secrets (API keys, passwords)
+          required: true

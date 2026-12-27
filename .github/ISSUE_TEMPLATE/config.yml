@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 Documentation
+    url: https://github.com/Dougie777/model-relay/tree/main/docs
+    about: Worker setup, server setup, token model, Strata node guide, and the advanced reference live here (also served at openmytoken.com/docs/).
+  - name: 💬 Discussions
+    url: https://github.com/Dougie777/model-relay/discussions
+    about: Questions about running the network, sharing machines, or the credit model.
+  - name: 🔒 Report a security vulnerability
+    url: https://github.com/Dougie777/model-relay/security/policy
+    about: Please do NOT open a public issue for security vulnerabilities.

@@ -1,0 +1,83 @@
+name: 🐛 Bug report
+description: Something is broken in relayd, relay-worker, or the dashboard.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+
+        **Never include API keys (`relay-…`), owner passwords, or `.env` contents in your report.** Redact anything that looks like a secret.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Where did you see the problem?
+      options:
+        - relayd (server / routing / scheduling)
+        - relay-worker (client / auto-update)
+        - Dashboard (web UI)
+        - API (chat completions / models endpoint)
+        - Worker self-update / release manifest
+        - Build / packaging
+        - Other / not sure
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug, including what you expected vs. what happened.
+      placeholder: |
+        Example: worker with --slots 2 gets marked Bad after one timeout, even though the backend was healthy...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands, flags, and request payloads that reproduce the behavior.
+      placeholder: |
+        1. Run relay-worker with flags: ...
+        2. Send request: curl ...
+        3. Observe: ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / error output
+      description: |
+        Relevant log lines (worker log, `journalctl -u model-relay`, engine logs). Redact secrets.
+      render: text
+    validations:
+      required: false
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: |
+        relayd / relay-worker version (shown on the dashboard or in logs), plus OS and Rust version if built from source.
+      placeholder: "relayd 0.8.7, relay-worker 0.8.7, Ubuntu 24.04, Rust 1.85+"
+    validations:
+      required: true
+  - type: textarea
+    id: backend
+    attributes:
+      label: Local model backend (if worker-related)
+      description: Which OpenAI-compatible backend and model? (Ollama, LM Studio, vLLM, Strata, llama-swap, ...)
+      placeholder: "Ollama 0.x serving llama3.2:3b at http://127.0.0.1:11434/v1"
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-flight
+      options:
+        - label: I searched existing issues and this is not a duplicate
+          required: true
+        - label: I have read the relevant docs (docs/ folder or openmytoken.com/docs/)
+          required: false
+        - label: This report contains no secrets (API keys, passwords, .env contents)
+          required: true
