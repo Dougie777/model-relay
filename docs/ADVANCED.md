@@ -66,8 +66,8 @@ file drop — no manifest editing, no relay restart:
 # 1. Build the new worker (from the branch being deployed; version comes from Cargo.toml)
 cargo build --release --bin relay-worker
 # 2. Name it relay-worker-<version>-<os>-<arch> and copy it to the releases directory
-scp target/release/relay-worker clawd@app.collinspainting.ca:/tmp/relay-worker-0.8.0-linux-x86_64
-ssh clawd@app.collinspainting.ca \
+scp target/release/relay-worker you@your-server:/tmp/relay-worker-0.8.0-linux-x86_64
+ssh you@your-server \
   'sudo install -o llmcloud -g llmcloud -m 755 /tmp/relay-worker-0.8.0-linux-x86_64 \
      /opt/llm-cloud/releases/relay-worker-0.8.0-linux-x86_64'
 # 3. Confirm the manifest advertises it (public endpoint)

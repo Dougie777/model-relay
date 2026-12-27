@@ -3,7 +3,7 @@
 A **server** (`relayd`) is the hub: a small Rust HTTP/WebSocket service that
 accepts OpenAI-compatible chat requests and routes them to connected workers,
 owner-first with preemption. One server can exist per pool; the shared one for
-this group runs at `https://frogger.collinspainting.ca`.
+this group runs at `https://openmytoken.com`.
 
 Future direction: servers will be **peer to peer** -- the plan is for servers
 to gossip worker/model/health state so two pools can act as one. Until then,
@@ -57,7 +57,7 @@ in front for TLS and a real domain -- the worker CLI refuses non-TLS `ws://`
 except to loopback, and the dashboard is session-cookie based.
 
 Live example (this group's server): binary at `/opt/llm-cloud/target/release/relayd`,
-systemd unit `model-relay.service`, nginx proxying `frogger.collinspainting.ca`
+systemd unit `model-relay.service`, nginx proxying `openmytoken.com`
 to `127.0.0.1:8395`. Rebuilds are done **on the server itself** (cross-compiling
 from macOS fails on `openssl-sys`); swap the binary, `systemctl restart
 model-relay` -- seconds of downtime, workers reconnect automatically. Keep a
