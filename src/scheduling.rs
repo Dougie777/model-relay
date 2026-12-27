@@ -2115,13 +2115,28 @@ impl RelayCore {
         };
         // Contribution ledger: chat jobs earn speed-weighted credits for the
         // worker's owner (Doug's exchange-system design, Dec 15 2026).
+        // SELF-SERVICE GUARD (design: "Serving yourself earns nothing" —
+        // docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md): an owner chatting with
+        // their OWN server must not farm contribution credits (Doug, Dec 25
+        // 2026 — Amanda's XPS self-chat exposed the infinity loop). The exchange
+        // block below already enforces this via record_exchange's SelfService
+        // outcome; mirror it here so the legacy contribution ledger stays
+        // consistent. Guests (caller=None) are not the owner and still count as
+        // "someone else", so they keep earning for the owner.
         if chat_accounting {
             let s_adj = core_speed * norm_ratio;
-            if let Some(owner) = {
+            let owner = {
                 let core = self.lock();
                 core.workers.get(&lease.worker).map(|w| w.owner.clone())
-            } {
-                self.ledger.record_job(&owner, tokens, seconds, s_adj, ttft);
+            };
+            let is_self_service = match (owner.as_deref(), lease.session.caller.as_deref()) {
+                (Some(o), Some(c)) => o == c,
+                _ => false,
+            };
+            if let Some(owner) = owner {
+                if !is_self_service {
+                    self.ledger.record_job(&owner, tokens, seconds, s_adj, ttft);
+                }
             }
             // Per-model RAW stats (tokens/seconds/jobs) land AFTER the ratio
             // was computed: this job's own speed must not move the average it
@@ -4647,6 +4662,43 @@ mod contribution_tests {
         CallerLoad { active: avail + credit, avail, credit }
     }
 
+    /// Regression (Doug, Dec 25 2026): "you should only earn credits when
+    /// somebody else is using your server not yourself or it would be an
+    /// Infinity glitch." An owner chatting with their OWN worker must not farm
+    /// contribution credits. The exchange ledger already guarded this (the
+    /// SelfService outcome of record_exchange); the legacy contribution ledger
+    /// must stay consistent. A guest (caller=None) is "someone else" and still
+    /// earns for the owner, so the credit path stays alive.
+    #[test]
+    fn self_service_earns_no_contribution_credits() {
+        let f = fixture("selfserve");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = f.core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+
+        let chat = |caller: &str| {
+            let (session, _rx) = Session::new(
+                Some(caller.to_string()), None, 0, "fast".to_string(), None, false,
+                "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat);
+            let lease = Arc::new(Lease::new(session, worker.id.clone()));
+            f.core.record_stats(&lease, 100, 4.0, Some(500), Some(200), Some(1.0));
+        };
+
+        // Self-service: alice's own request on alice's own worker earns nothing.
+        chat("alice");
+        assert!(f.core.ledger.owner("alice").is_none(),
+            "self-service must not earn contribution credits");
+        assert_eq!(f.core.exchange.balance("alice"), 0.0,
+            "self-service must not move exchange balances");
+
+        // Cross-owner: bob's request on alice's worker DOES earn for alice.
+        chat("bob");
+        let alice = f.core.ledger.owner("alice").expect("cross-owner must earn");
+        assert!(alice.credits > 0.0, "credits={}", alice.credits);
+        assert_eq!(alice.jobs, 1, "only the cross-owner job counts");
+    }
+
     /// Spec test #1: a sole contributing requester can use ALL compatible spare
     /// capacity, even with a negative exchange balance. Negative balance is
     /// not a debt — it must not restrict spare-capacity use.
@@ -5941,9 +5993,9 @@ mod normalization_tests {
     }
 
     /// A chat session requesting `model`.
-    fn session_for(model: &str) -> Arc<Session> {
+    fn session_for(caller: &str, model: &str) -> Arc<Session> {
         let (session, _rx) = Session::new(
-            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            Some(caller.to_string()), None, 0, "fast".to_string(), None, false,
             model.to_string(), serde_json::json!({}), JobKind::Chat);
         session
     }
@@ -5971,7 +6023,7 @@ mod normalization_tests {
         let ratio = core.ledger.normalization_ratio("xl-model");
         assert!((ratio - 1.25).abs() < 1e-9, "ratio={ratio}");
         // XL job at par for its model: 1000 tokens in 12.5s = 80 tok/s raw.
-        let lease = Arc::new(Lease::new(session_for("xl-model"), worker.id.clone()));
+        let lease = Arc::new(Lease::new(session_for("bob", "xl-model"), worker.id.clone()));
         core.record_stats(&lease, 1000, 12.5, None, None, None);
         let alice = core.ledger.owner("alice").unwrap();
         // s_adj = 80 * 1.25 = 100 = bar => 1.0 credit/token => 1000 credits.
@@ -5988,13 +6040,13 @@ mod normalization_tests {
         let core = fixture("selfnorm");
         let worker = attach_worker(&core, "alice", "w1", "m1");
         // No model data yet: ratio is 1.0 (no-op), job records raw stats.
-        let lease = Arc::new(Lease::new(session_for("m1"), worker.id.clone()));
+        let lease = Arc::new(Lease::new(session_for("bob", "m1"), worker.id.clone()));
         core.record_stats(&lease, 1000, 10.0, None, None, None);
         let avg = core.ledger.model_avg_speed("m1").unwrap();
         assert!((avg - 100.0).abs() < 1e-9, "avg={avg}");
         // A second job on the same model: its ratio is computed BEFORE its
         // own stats land, so it sees only the first job's average.
-        let lease2 = Arc::new(Lease::new(session_for("m1"), worker.id.clone()));
+        let lease2 = Arc::new(Lease::new(session_for("bob", "m1"), worker.id.clone()));
         core.record_stats(&lease2, 1000, 10.0, None, None, None);
         let avg2 = core.ledger.model_avg_speed("m1").unwrap();
         assert!((avg2 - 100.0).abs() < 1e-9, "avg={avg2}");
@@ -6008,7 +6060,7 @@ mod normalization_tests {
         let worker = attach_worker(&core, "alice", "w1", "xl-model");
         seed_model(&core.ledger, core.ledger.baseline_model(), 10, 1000, 100.0);
         seed_model(&core.ledger, "xl-model", 10, 1000, 80.0);
-        let lease = Arc::new(Lease::new(session_for("xl-model"), worker.id.clone()));
+        let lease = Arc::new(Lease::new(session_for("bob", "xl-model"), worker.id.clone()));
         // 80 tok/s raw job: the worker sample must be 80, not 80*1.25=100.
         core.record_stats(&lease, 800, 10.0, None, None, None);
         let samples = worker.raw_samples();
@@ -6040,7 +6092,7 @@ mod normalization_tests {
     fn no_model_data_is_a_noop() {
         let core = fixture("noop");
         let worker = attach_worker(&core, "alice", "w1", "m1");
-        let lease = Arc::new(Lease::new(session_for("m1"), worker.id.clone()));
+        let lease = Arc::new(Lease::new(session_for("bob", "m1"), worker.id.clone()));
         // 50 tok/s job, empty ledger: bar seeds at its own speed, credits =
         // tokens * (s_eff/bar) = 1.0/token — identical to pre-normalization.
         core.record_stats(&lease, 1000, 20.0, None, None, None);

@@ -1105,21 +1105,27 @@ async fn cache_stats_track_hits_and_pinned_chat() {
 
 #[tokio::test]
 async fn prefill_and_effective_speeds_reported_per_worker() {
-    let server = start_server("speeds", &[("alice", "alice-password-123")]).await;
+    // Two owners: alice owns the worker, bob makes the request. A self-service
+    // request (owner chatting through their own worker) is skipped by the
+    // contribution ledger's self-service guard ("serving yourself earns
+    // nothing"), so this test needs a cross-owner job to seed the ledger/bar.
+    let server = start_server("speeds", &[("alice", "alice-password-123"), ("bob", "bob-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
-    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    server.ledger.credit_owner_for_test("bob", 100_000.0);
+    let worker_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let requester_key = owner_api_key(server.port, "bob", "bob-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     // Worker reports 0.25s time-to-first-token per job (5-token prompt).
     let _w = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        key.clone(), "alice".to_string(), "speed-worker".to_string(),
+        worker_key, "alice".to_string(), "speed-worker".to_string(),
         vec!["speed-model".to_string()], HashMap::new(), "ttft:0.25".to_string(), ready_tx));
     ready_rx.recv().await.unwrap();
 
     let client = reqwest::Client::new();
     let turn = client
         .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
-        .bearer_auth(&key)
+        .bearer_auth(&requester_key)
         .json(&serde_json::json!({"model": "speed-model",
             "messages": [{"role": "user", "content": "q"}], "stream": false}))
         .send().await.unwrap();
