@@ -523,14 +523,6 @@ fn owner_status(state: &AppState, name: &str) -> Value {
         .collect();
     transfer_recipients.sort();
     object.insert("transfer_recipients".to_string(), json!(transfer_recipients));
-    // Available to send (marketplace v1): the owner's full earned balance —
-    // exchange spendable + ledger spendable. This is the number the Send
-    // tokens card shows and enforces.
-    let exchange_available = state.core.exchange.spendable(name);
-    let ledger_available = state.ledger.owner(name)
-        .map(|credits| credits.spendable()).unwrap_or(0.0);
-    object.insert("transfer_available".to_string(),
-        json!(exchange_available + ledger_available));
 
     // My stats: contributed vs withdrawn, own vs other server split.
     let credits = state.ledger.owner(name);
@@ -580,6 +572,11 @@ fn owner_status(state: &AppState, name: &str) -> Value {
             "exchange": exchange_balance,
             "contribution": contribution_spendable,
         },
+        // Available to send (marketplace v1): exchange spendable + ledger
+        // spendable — the SAME figure /api/transfer enforces. Lives INSIDE
+        // the contribution object because that is what the Send tokens card
+        // renders from (owner view and /api/my-status alike).
+        "transfer_available": state.core.exchange.spendable(name) + contribution_spendable,
         "availability_score": state.core.availability.score(name),
         "online": state.core.availability.is_online(name),
         "uptime": {

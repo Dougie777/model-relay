@@ -1346,11 +1346,12 @@ function renderTransfer(recipients, contribution) {
     if (Array.from(select.options).some(o => o.value === previous)) select.value = previous;
   }
   // Available to send = contribution.transfer_available (exchange spendable
-  // + ledger spendable — the full earned balance). The soft pre-check uses
-  // it; the server is the authority. Falls back to earned credits when the
-  // field is absent (older payload).
+  // + ledger spendable — the full earned balance, same figure the server
+  // enforces). Falls back to earned credits when the field is absent.
   const available = contribution && Number.isFinite(Number(contribution.transfer_available))
-    ? Number(contribution.transfer_available) : null;
+    ? Number(contribution.transfer_available)
+    : (contribution && Number.isFinite(Number(contribution.earned_credits))
+      ? Number(contribution.earned_credits) : null);
   const earned = contribution && Number.isFinite(Number(contribution.earned_credits))
     ? Number(contribution.earned_credits) : null;
   transferState.available = available;
@@ -2187,4 +2188,14 @@ window.addEventListener('resize', closeHelpPop);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeHelpPop(); });
 
 refresh();
-setInterval(() => { if (!byId('console').hidden || byId('signin').hidden) refresh(); }, 3000);
+setInterval(() => {
+  if (byId('console').hidden || byId('signin').hidden) return;
+  // Don't re-render under the operator's hands while they're filling the
+  // Send tokens card (Doug, Jan 1 2027: the 3s live updates made the form
+  // nearly impossible to use). Values catch up on the next poll after focus
+  // leaves the card; a completed send refreshes explicitly.
+  const card = byId('transfer-card');
+  const active = document.activeElement;
+  if (card && !card.hidden && active && card.contains(active)) return;
+  refresh();
+}, 3000);

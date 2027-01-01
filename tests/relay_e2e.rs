@@ -2339,6 +2339,8 @@ async fn my_status_serves_scoped_payload_to_admin_owners() {
     assert_eq!(recipients, &vec![serde_json::json!("bob")],
         "alice's own name excluded, other owners listed");
     assert!(scoped["contribution"].get("earned_credits").is_some());
+    assert!(scoped["contribution"].get("transfer_available").is_some(),
+        "transfer_available rides inside contribution (where the card reads it)");
     assert!(scoped.get("my_stats").is_some(), "scoped my_stats present");
     let ledger_scoped = scoped.get("ledger");
     assert!(
