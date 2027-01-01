@@ -77,8 +77,11 @@ byId('mode-signup').addEventListener('click', () => setLoginMode('signup'));
 function applyRole(role, owner) {
   mySession = { role, owner };
   const admin = role === 'admin';
-  byId('nav-mystats').hidden = admin && !owner;
-  byId('mystats').hidden = admin;
+  // Jan 1 2027: My stats (and the Send tokens card inside it) belongs to any
+  // signed-in OWNER, admin or not — the admin-owner fetches scoped data from
+  // /api/my-status because /api/status hands them the full admin payload.
+  byId('nav-mystats').hidden = !owner;
+  byId('mystats').hidden = !owner;
   byId('nav-owners').hidden = !admin;
   byId('owners').hidden = !admin;
   byId('nav-ledger').hidden = !admin;
@@ -1287,9 +1290,34 @@ byId('comms-worker')?.addEventListener('change', () => {
 // --- Peer-to-peer token transfers (marketplace v1) --------------------------------
 // Owner-only "Send tokens" card inside My stats. Populated from the
 // "transfer_recipients" field on the owner-scoped /api/status payload (all other
-// owner accounts, sorted). Admin/master sessions never receive the field, so the
-// card stays hidden for them.
+// owner accounts, sorted). /api/status never carries the field for admin or
+// master sessions, but admin owners receive it via /api/my-status.
 const transferState = { exchangeBalance: null };
+
+// Scoped My-stats fetch for ADMIN-OWNER sessions (Jan 1 2027). Plain owners
+// already receive the scoped fields on /api/status; admin owners get the
+// admin payload there, so this pulls their own view from /api/my-status on
+// the same 3s poll cadence. In-flight guard keeps the polls from stacking.
+let myStatusInFlight = false;
+async function refreshMyStatus() {
+  if (myStatusInFlight) return;
+  myStatusInFlight = true;
+  try {
+    const response = await fetch('/api/my-status', { credentials: 'same-origin' });
+    if (!response.ok) return;
+    const data = await response.json();
+    renderMyStats(data.my_stats);
+    renderOwnerContribution(data.contribution);
+    renderTransfer(data.transfer_recipients, data.contribution);
+    renderOwnerCapacity(data.capacity);
+    renderTimeAllocation(data.time_allocation);
+    renderPower(data.power);
+  } catch {
+    // Network hiccup: leave the last rendered values in place.
+  } finally {
+    myStatusInFlight = false;
+  }
+}
 
 function renderTransfer(recipients, contribution) {
   const card = byId('transfer-card');
@@ -1385,6 +1413,12 @@ document.addEventListener('click', async event => {
 
 function render(data) {
   lastStatus = data;
+  // Admin-owner sessions (RELAY_ADMIN_OWNERS): /api/status carries the full
+  // admin payload, so the My stats / Send tokens panels get their scoped
+  // data from /api/my-status instead (Jan 1 2027).
+  if (mySession && mySession.role === 'admin' && mySession.owner) {
+    refreshMyStatus();
+  }
   // Per-user view: hide admin-only panels for scoped users and render the
   // My stats block. The server already strips other owners' data, so this
   // is presentation, not enforcement.

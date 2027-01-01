@@ -2302,6 +2302,61 @@ async fn worker_version_reported_in_status() {
 // --- Peer-to-peer token transfers (marketplace v1) ---
 
 #[tokio::test]
+async fn my_status_serves_scoped_payload_to_admin_owners() {
+    // Jan 1 2027: Doug's account is in RELAY_ADMIN_OWNERS, so /api/status
+    // returns the full admin payload for him and the My stats / Send tokens
+    // panels had no scoped data source. /api/my-status serves the owner-
+    // scoped payload to any owner session, admin or not.
+    let server = start_server_with_admins("my-status", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+    ], &["alice"]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // No session -> 401.
+    let response = client.get(format!("{base}/api/my-status")).send().await.unwrap();
+    assert_eq!(response.status(), 401);
+
+    // Master session -> 403 (no owner identity).
+    let master = dashboard_cookie(server.port).await;
+    let response = client.get(format!("{base}/api/my-status"))
+        .header("Cookie", master).send().await.unwrap();
+    assert_eq!(response.status(), 403);
+
+    // Admin owner: /api/status is admin-shaped, /api/my-status is scoped.
+    let alice = owner_cookie(server.port, "alice", "alice-password-1").await;
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &alice).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "admin", "alice is an admin owner");
+    let admin_status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice).send().await.unwrap().json().await.unwrap();
+    assert!(admin_status.get("transfer_recipients").is_none(),
+        "admin /api/status payload has no transfer_recipients");
+    let scoped: Value = client.get(format!("{base}/api/my-status"))
+        .header("Cookie", &alice).send().await.unwrap().json().await.unwrap();
+    let recipients = scoped["transfer_recipients"].as_array().unwrap();
+    assert_eq!(recipients, &vec![serde_json::json!("bob")],
+        "alice's own name excluded, other owners listed");
+    assert!(scoped["contribution"].get("earned_credits").is_some());
+    assert!(scoped.get("my_stats").is_some(), "scoped my_stats present");
+    let ledger_scoped = scoped.get("ledger");
+    assert!(
+        ledger_scoped.map_or(true, |v| v.is_null() || !v["owners"].is_array()),
+        "no admin ledger table in the scoped payload"
+    );
+
+    // Plain owner: /api/my-status matches the /api/status scoped payload.
+    let bob = owner_cookie(server.port, "bob", "bob-password-1").await;
+    let scoped_bob: Value = client.get(format!("{base}/api/my-status"))
+        .header("Cookie", &bob).send().await.unwrap().json().await.unwrap();
+    let status_bob: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &bob).send().await.unwrap().json().await.unwrap();
+    assert_eq!(scoped_bob["transfer_recipients"], status_bob["transfer_recipients"]);
+    assert_eq!(scoped_bob["contribution"], status_bob["contribution"]);
+}
+
+#[tokio::test]
 async fn token_transfer_contract_owner_auth_and_validation() {
     let server = start_server("token-transfer", &[
         ("alice", "alice-password-1"),

@@ -662,6 +662,25 @@ fn owner_status(state: &AppState, name: &str) -> Value {
     value
 }
 
+/// GET /api/my-status — the owner-scoped dashboard payload for the signed-in
+/// owner, regardless of admin rights (Jan 1 2027: Doug's account is in
+/// RELAY_ADMIN_OWNERS, so /api/status hands him the full admin payload and
+/// the My stats / Send tokens panels had no scoped data source). Master
+/// sessions have no owner identity → 403; unauthenticated → 401.
+pub async fn my_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match session(&state, &headers) {
+        Some(Session::Owner(owner, _)) => {
+            Json(owner_status(&state, &owner.name)).into_response()
+        }
+        Some(Session::Master) => error_response(RelayError::new(
+            403,
+            "owner_required",
+            "My stats requires an owner account session.",
+        )),
+        None => unauthorized("Sign in to view your stats."),
+    }
+}
+
 /// POST /api/transfer — peer-to-peer token transfer (marketplace v1).
 ///
 /// Auth: dashboard session cookie, owner sessions only. The sender is always
