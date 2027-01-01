@@ -1284,6 +1284,105 @@ byId('comms-worker')?.addEventListener('change', () => {
   if (!byId('comms-content')?.hidden) loadComms();
 });
 
+// --- Peer-to-peer token transfers (marketplace v1) --------------------------------
+// Owner-only "Send tokens" card inside My stats. Populated from the
+// "transfer_recipients" field on the owner-scoped /api/status payload (all other
+// owner accounts, sorted). Admin/master sessions never receive the field, so the
+// card stays hidden for them.
+const transferState = { exchangeBalance: null };
+
+function renderTransfer(recipients, contribution) {
+  const card = byId('transfer-card');
+  if (!card) return;
+  const select = byId('transfer-to');
+  if (!Array.isArray(recipients) || recipients.length === 0) {
+    card.hidden = true;
+    transferState.exchangeBalance = null;
+    return;
+  }
+  // Preserve the operator's current choice across re-renders when possible.
+  const previous = select.value;
+  select.replaceChildren();
+  for (const name of recipients) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    select.append(opt);
+  }
+  if (Array.from(select.options).some(o => o.value === previous)) select.value = previous;
+  // Exchange balance = contribution.earned_breakdown.exchange (NOT spendable —
+  // held reservations can reduce what is actually transferable, and the server
+  // is the authority; this is a soft pre-check only).
+  const breakdown = contribution && typeof contribution.earned_breakdown === 'object'
+    && contribution.earned_breakdown !== null ? contribution.earned_breakdown : null;
+  const exchange = breakdown && Number.isFinite(Number(breakdown.exchange))
+    ? Number(breakdown.exchange) : null;
+  const earned = contribution && Number.isFinite(Number(contribution.earned_credits))
+    ? Number(contribution.earned_credits) : null;
+  transferState.exchangeBalance = exchange;
+  setText('transfer-exchange', exchange === null ? '—' : fmtAmount(exchange));
+  setText('transfer-credits', earned === null ? '—' : fmtAmount(earned));
+  card.hidden = false;
+}
+
+function transferStatus(msg, ok) {
+  const status = byId('transfer-status');
+  if (!status) return;
+  status.textContent = msg;
+  status.classList.toggle('ok', Boolean(ok));
+}
+
+// Delegated listener: the card is rendered at runtime (and re-rendered on every
+// status poll), so per project rules runtime elements bind via delegation.
+document.addEventListener('click', async event => {
+  const button = event.target.closest('#transfer-send');
+  if (!button) return;
+  const recipientInput = byId('transfer-to');
+  const amountInput = byId('transfer-amount');
+  if (!recipientInput || !amountInput) return;
+  const recipient = recipientInput.value;
+  const raw = amountInput.value.trim();
+  const amount = Number(raw);
+  if (!recipient) { transferStatus('Choose a recipient first.', false); return; }
+  if (!raw || !Number.isFinite(amount) || amount <= 0) {
+    transferStatus('Enter an amount greater than 0.', false);
+    return;
+  }
+  // Soft pre-check against the exchange balance shown on the card; the server
+  // re-validates (402 insufficient_balance) and is the source of truth.
+  if (transferState.exchangeBalance !== null && amount > transferState.exchangeBalance) {
+    transferStatus(`That exceeds your exchange balance (${fmtAmount(transferState.exchangeBalance)}).`, false);
+    return;
+  }
+  button.disabled = true;
+  transferStatus('Sending…', true);
+  try {
+    const response = await fetch('/api/transfer', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: recipient, amount }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+      // Error shapes: {"error": "...", "message": "..."} or {"error": "..."}.
+      const msg = (body && (body.message || body.error)) || `Transfer failed (${response.status}).`;
+      transferStatus(msg, false);
+      return;
+    }
+    const sent = body && body.amount !== undefined && body.amount !== null
+      ? Number(body.amount) : amount;
+    transferStatus(`Sent ${fmtAmount(sent)} tokens to ${recipient}.`, true);
+    amountInput.value = '';
+    await refresh();
+  } catch (error) {
+    transferStatus(error && error.message ? error.message : 'Transfer failed. Try again.', false);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function render(data) {
   lastStatus = data;
   // Per-user view: hide admin-only panels for scoped users and render the
@@ -1305,6 +1404,7 @@ function render(data) {
     setText('preempts', data.counts?.preempts ?? 0);
     renderMyStats(data.my_stats);
     renderOwnerContribution(data.contribution);
+    renderTransfer(data.transfer_recipients, data.contribution);
     renderOwnerCapacity(data.capacity);
     renderTimeAllocation(data.time_allocation);
     renderPower(data.power);
@@ -1338,6 +1438,8 @@ function render(data) {
     updateModels();
     return;
   }
+  const transferCard = byId('transfer-card');
+  if (transferCard) transferCard.hidden = true;
   renderCacheTable(data.workers || []);
   const workers = data.workers || [];
   setText('worker-count', workers.length);

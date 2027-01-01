@@ -184,6 +184,25 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 #login-email-row input{width:100%;box-sizing:border-box}
 .my-stats-note{margin:16px 0 0;font-size:13px;color:var(--muted,inherit);line-height:1.5}
 
+/* Transfer card (marketplace v1): owner-only "Send tokens" inside My stats.
+   All selectors scoped to #transfer-* ids so broad .signin-card button rules
+   never leak in; grid uses minmax(0,1fr) to avoid horizontal overflow at 390px. */
+#transfer-card .transfer-hint{margin:0 0 12px;font-size:12px;line-height:1.4;color:var(--muted)}
+#transfer-card .transfer-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:9px;align-items:end}
+#transfer-card .transfer-field{display:grid;gap:5px;min-width:0}
+#transfer-card .transfer-field label{font-size:12px;font-weight:600;color:var(--muted)}
+#transfer-card #transfer-to,#transfer-card #transfer-amount{width:100%;min-width:0}
+#transfer-card #transfer-send{height:38px;white-space:nowrap}
+#transfer-card .transfer-readouts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:12px}
+#transfer-card .transfer-readouts article{border:1px solid var(--line);border-radius:10px;background:#fbfcfa;padding:13px 15px;display:grid;gap:8px;align-content:start}
+#transfer-card .transfer-readouts p{margin:0;font-size:12px;line-height:1.35;color:var(--muted)}
+#transfer-card .transfer-readouts strong{font-size:24px;font-weight:630;line-height:1;letter-spacing:-.05em;font-variant-numeric:tabular-nums}
+#transfer-card .transfer-status{margin:10px 0 0;font-size:13px;min-height:1.2em}
+#transfer-card .transfer-status:empty{display:none}
+#transfer-card .transfer-status.ok{color:var(--green,#1a7f4c)}
+#transfer-card .transfer-status:not(.ok){color:var(--rust,#934320)}
+@media(max-width:740px){#transfer-card .transfer-row{grid-template-columns:minmax(0,1fr)}}
+
 /* Per-user stat groups (Dec 18): labelled stat-card groups inside My stats */
 .stats-body{padding:4px 19px 17px}
 .stat-group{padding:15px 0}
