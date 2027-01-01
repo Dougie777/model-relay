@@ -1022,6 +1022,11 @@ impl CacheStats {
 /// reports, so the dashboard can show how much of a request's time was
 /// actual model work versus allocation/connection/queue overhead. Both
 /// clocks are measured; see `record_lifecycle`.
+/// Physical decode-speed ceiling for the Timing generation split. Consumer
+/// GPUs on 30B-class models measure 10–300 tok/s; 2,000 is generous headroom
+/// that still catches single-chunk artifacts (implied 10⁵ tok/s).
+const MAX_PLAUSIBLE_GEN_TPS: f64 = 2_000.0;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timing {
     /// Chat jobs with a usable ttft measurement.
@@ -1070,8 +1075,26 @@ impl Timing {
         }
         self.jobs += 1;
         self.prefill_secs += ttft;
-        self.generation_secs += generation_secs;
-        self.generation_tokens += completion;
+        // Generation split guard (Jan 1 2027, "crazy high throughput" incident):
+        // ttft is time-to-FIRST content token. When a response arrives in a
+        // single chunk (small completions, batched/non-streaming replies)
+        // ttft ≈ the whole job, so `seconds − ttft` collapses toward 0 while
+        // completion tokens stay real — the implied decode speed is garbage
+        // (10⁵ tok/s, live: 418 tokens / 0.004s = 105k tok/s on London).
+        // Count the generation side only when the implied speed is physically
+        // plausible; the prefill side (prompt / ttft) stays valid either way.
+        let generation_counted = if completion == 0 {
+            generation_secs
+        } else if generation_secs > 0.0 {
+            let implied_tok_s = completion as f64 / generation_secs;
+            if implied_tok_s <= MAX_PLAUSIBLE_GEN_TPS { generation_secs } else { 0.0 }
+        } else {
+            0.0
+        };
+        self.generation_secs += generation_counted;
+        if generation_counted > 0.0 {
+            self.generation_tokens += completion;
+        }
         // Cache hits are a subset of the prompt tokens on the same job, so
         // clamp to the reported prompt total and only count when a prompt was
         // seen — keeps cached_tokens <= prefill_tokens exact for the split.
@@ -4365,6 +4388,35 @@ mod timing_tests {
         // not.
         timing.record(1.0, 0.0, None, 0, None);
         assert_eq!(timing.jobs, 1);
+    }
+
+    #[test]
+    fn timing_drops_single_chunk_generation_artifacts() {
+        // Jan 1 2027 incident: a response arriving in ONE chunk makes
+        // ttft ≈ the whole job, so `seconds − ttft` collapses toward 0 while
+        // completion tokens stay real (live: 418 tokens / 0.004s). The
+        // generation side must be dropped; the prefill side stays valid.
+        let mut timing = Timing::default();
+        timing.record(4.146, 0.004, Some(1200), 418, None);
+        assert_eq!(timing.jobs, 1, "prefill half of the sample is still valid");
+        assert!((timing.prefill_secs - 4.146).abs() < 1e-9);
+        assert_eq!(timing.prefill_tokens, 1200);
+        assert_eq!(timing.generation_secs, 0.0, "garbage generation split dropped");
+        assert_eq!(timing.generation_tokens, 0);
+        // Zero generation time with real tokens is the same artifact.
+        timing.record(2.0, 0.0, Some(50), 185, None);
+        assert_eq!(timing.jobs, 2);
+        assert_eq!(timing.generation_tokens, 0);
+        // A plausible decode speed still counts normally.
+        timing.record(0.5, 4.0, Some(50), 400, None);
+        assert_eq!(timing.jobs, 3);
+        assert!((timing.generation_secs - 4.0).abs() < 1e-9);
+        assert_eq!(timing.generation_tokens, 400);
+        // Prefill-only jobs (no completion tokens) still count their time.
+        timing.record(1.0, 0.5, Some(10), 0, None);
+        assert_eq!(timing.jobs, 4);
+        assert!((timing.generation_secs - 4.5).abs() < 1e-9);
+        assert_eq!(timing.generation_tokens, 400);
     }
 
     #[test]
