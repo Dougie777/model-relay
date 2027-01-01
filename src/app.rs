@@ -30,7 +30,8 @@ pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_own
                     verify_email, resend_verification, forgot_password, reset_password,
                     toggle_worker_pause, reset_worker_stats, set_cooldown,
                     rediscover_vision, reprobe_worker_vision,
-                    signup_agent, verify_email_code, get_agent_key, comms_log};
+                    signup_agent, verify_email_code, get_agent_key, comms_log,
+                    transfer_tokens};
 pub use release::{worker_release_manifest, release_binary};
 pub use worker::worker_upgrade;
 
@@ -237,6 +238,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{p1}/v1/models", get(list_models))
         .route("/{p1}/{p2}/v1/models", get(list_models))
         .route("/api/status", get(dashboard_status))
+        .route("/api/transfer", post(transfer_tokens))
         .route("/api/comms", get(comms_log))
         .route("/api/login", post(dashboard_login))
         .route("/api/login-owner", post(dashboard_owner_login))

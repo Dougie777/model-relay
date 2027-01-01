@@ -2299,6 +2299,92 @@ async fn worker_version_reported_in_status() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+// --- Peer-to-peer token transfers (marketplace v1) ---
+
+#[tokio::test]
+async fn token_transfer_contract_owner_auth_and_validation() {
+    let server = start_server("token-transfer", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+        ("carol", "carol-password-1"),
+    ]).await;
+    // Seed alice's exchange balance: alice is the provider (+1000).
+    server.exchange.record_exchange("alice", "bob", 1_000.0, "seed-alice");
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let transfer = |cookie: Option<String>, body: Value| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let mut request = client.post(format!("{base}/api/transfer")).json(&body);
+            if let Some(cookie) = cookie {
+                request = request.header("Cookie", cookie);
+            }
+            request.send().await.unwrap()
+        }
+    };
+
+    // No session -> 401.
+    let response = transfer(None, serde_json::json!({"to": "bob", "amount": 100.0})).await;
+    assert_eq!(response.status(), 401);
+
+    // Master session -> 403.
+    let master = dashboard_cookie(server.port).await;
+    let response = transfer(Some(master), serde_json::json!({"to": "bob", "amount": 100.0})).await;
+    assert_eq!(response.status(), 403);
+
+    let alice = owner_cookie(server.port, "alice", "alice-password-1").await;
+
+    // Unknown recipient -> 404.
+    let response = transfer(Some(alice.clone()), serde_json::json!({"to": "ghost", "amount": 100.0})).await;
+    assert_eq!(response.status(), 404);
+    let body: Value = response.json().await.unwrap();
+    assert!(body.get("error").is_some(), "error field present: {body}");
+
+    // Self-transfer -> 400.
+    let response = transfer(Some(alice.clone()), serde_json::json!({"to": "alice", "amount": 100.0})).await;
+    assert_eq!(response.status(), 400);
+
+    // Invalid amounts -> 400.
+    for amount in [0.0, -1.0] {
+        let response = transfer(Some(alice.clone()), serde_json::json!({"to": "bob", "amount": amount})).await;
+        assert_eq!(response.status(), 400, "amount={amount}");
+    }
+    let response = transfer(Some(alice.clone()), serde_json::json!({"to": "bob", "amount": "100"})).await;
+    assert_eq!(response.status(), 400);
+
+    // More than transferable -> 402 with JSON error field.
+    let response = transfer(Some(alice.clone()), serde_json::json!({"to": "bob", "amount": 1_000.01})).await;
+    assert_eq!(response.status(), 402);
+    let body: Value = response.json().await.unwrap();
+    assert!(body.get("error").is_some(), "error field present: {body}");
+
+    // Success: sender is always the session owner (from/sender ignored).
+    let bob_before = server.core.earned_credits("bob");
+    let response = transfer(
+        Some(alice.clone()),
+        serde_json::json!({"to": "bob", "amount": 100.0, "from": "carol", "sender": "carol"}),
+    ).await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["from"], "alice");
+    assert_eq!(body["to"], "bob");
+    assert_eq!(body["amount"], 100.0);
+    assert!((body["from_transferable"].as_f64().unwrap() - 900.0).abs() < 1e-9);
+    assert!((body["to_earned_credits"].as_f64().unwrap() - (bob_before + 100.0)).abs() < 1e-9);
+    assert!((server.exchange.spendable("alice") - 900.0).abs() < 1e-9);
+    assert!((server.exchange.balance("bob") - (-900.0)).abs() < 1e-9);
+
+    // Recipient picker: owner status lists other registry names, sorted,
+    // excluding self.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice).send().await.unwrap().json().await.unwrap();
+    assert_eq!(status["transfer_recipients"], serde_json::json!(["bob", "carol"]));
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
 // --- Earned-credit priority (design Dec 21 2026 §7) ----------------------
 
 #[tokio::test]

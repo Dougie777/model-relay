@@ -516,6 +516,14 @@ fn owner_status(state: &AppState, name: &str) -> Value {
     object.insert("owners".to_string(), Value::Array(vec![]));
     object.insert("ledger".to_string(), Value::Null);
 
+    // Recipient names for the peer-to-peer transfer picker (exclude self).
+    let mut transfer_recipients: Vec<String> = state.registry.list().into_iter()
+        .map(|owner| owner.name)
+        .filter(|owner| owner != name)
+        .collect();
+    transfer_recipients.sort();
+    object.insert("transfer_recipients".to_string(), json!(transfer_recipients));
+
     // My stats: contributed vs withdrawn, own vs other server split.
     let credits = state.ledger.owner(name);
     let allowance = state.ledger.surplus_allowance(name);
@@ -652,6 +660,89 @@ fn owner_status(state: &AppState, name: &str) -> Value {
         },
     }));
     value
+}
+
+/// POST /api/transfer — peer-to-peer token transfer (marketplace v1).
+///
+/// Auth: dashboard session cookie, owner sessions only. The sender is always
+/// the signed-in owner; any `from`/`sender` body field is ignored. Transferable
+/// balance is strictly the exchange spendable balance (balance minus
+/// outstanding reservations); ledger/contribution credits are not transferable
+/// in v1.
+pub async fn transfer_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let sender = match session(&state, &headers) {
+        Some(Session::Owner(owner, _)) => owner.name,
+        Some(Session::Master) => {
+            return error_response(RelayError::new(
+                403,
+                "forbidden",
+                "Token transfers require an owner session.",
+            ));
+        }
+        None => return unauthorized("Sign in to transfer tokens."),
+    };
+
+    let Some(to) = body.get("to").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
+        return error_response(RelayError::new(
+            400,
+            "invalid_value",
+            "A recipient is required.",
+        ));
+    };
+    if state.registry.get(to).is_none() {
+        return error_response(RelayError::new(404, "not_found", "No such recipient."));
+    }
+    if to == sender {
+        return error_response(RelayError::new(
+            400,
+            "invalid_value",
+            "You cannot transfer tokens to yourself.",
+        ));
+    }
+    let amount = match body.get("amount").and_then(Value::as_f64) {
+        Some(amount) if amount.is_finite() && amount > 0.0 => amount,
+        _ => {
+            return error_response(RelayError::new(
+                400,
+                "invalid_value",
+                "amount must be a finite number greater than 0.",
+            ));
+        }
+    };
+    let available = state.core.exchange.spendable(&sender);
+    if amount > available + 1e-9 {
+        return error_response(RelayError::new(
+            402,
+            "insufficient_balance",
+            "Insufficient transferable balance.",
+        ));
+    }
+
+    // Server-generated idempotency key; the store dedupes on it like a lease id.
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+    match state.core.exchange.record_transfer(&sender, to, amount, &transfer_id) {
+        crate::exchange::RecordOutcome::Recorded => {
+            let from_transferable = state.core.exchange.spendable(&sender);
+            let to_earned_credits = state.core.earned_credits(to);
+            (StatusCode::OK, Json(json!({
+                "ok": true,
+                "from": sender,
+                "to": to,
+                "amount": amount,
+                "from_transferable": from_transferable,
+                "to_earned_credits": to_earned_credits,
+            }))).into_response()
+        }
+        _ => error_response(RelayError::new(
+            500,
+            "transfer_failed",
+            "The transfer could not be recorded.",
+        )),
+    }
 }
 
 /// The additive power breakdown for the owner dashboard (plan 2026-12-26
