@@ -68,6 +68,10 @@ pub const RESERVATION_TTL_SECS: f64 = 900.0;
 /// One recorded exchange side. Every completed exchange is stored as TWO
 /// entries sharing the same `exchange_id` and `credits`: one counted on the
 /// provider's supply side, one on the requester's consumption side.
+///
+/// `kind` distinguishes ordinary contribution exchanges from peer-to-peer
+/// token transfers. Legacy entries without this field are treated as
+/// `"exchange"`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangeEntry {
     /// Epoch seconds when the exchange happened.
@@ -80,6 +84,13 @@ pub struct ExchangeEntry {
     pub credits: f64,
     /// Dedupe key (the relay lease id).
     pub exchange_id: String,
+    /// `"exchange"` (default) or `"transfer"`.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+}
+
+fn default_kind() -> String {
+    "exchange".to_string()
 }
 
 /// Per-owner cumulative totals: the PERMANENT source of truth for earned
@@ -281,16 +292,22 @@ impl ExchangeStore {
     }
 
     /// Rebuild per-owner totals from audit entries (legacy-file migration).
+    /// Transfer entries are intentionally reversed versus exchanges: the
+    /// provider side represents credits sent out, and the requester side
+    /// represents credits received.
     fn totals_from_entries(entries: &[ExchangeEntry]) -> HashMap<String, OwnerTotals> {
         let mut totals: HashMap<String, OwnerTotals> = HashMap::new();
         let mut supplied_seen: HashSet<&str> = HashSet::new();
         let mut consumed_seen: HashSet<&str> = HashSet::new();
         for e in entries {
+            let is_transfer = e.kind == "transfer";
             if supplied_seen.insert(e.exchange_id.as_str()) {
-                totals.entry(e.provider.clone()).or_default().supplied_total += e.credits;
+                let provider = if is_transfer { e.requester.clone() } else { e.provider.clone() };
+                totals.entry(provider).or_default().supplied_total += e.credits;
             }
             if consumed_seen.insert(e.exchange_id.as_str()) {
-                totals.entry(e.requester.clone()).or_default().consumed_total += e.credits;
+                let requester = if is_transfer { e.provider.clone() } else { e.requester.clone() };
+                totals.entry(requester).or_default().consumed_total += e.credits;
             }
         }
         totals
@@ -383,6 +400,7 @@ impl ExchangeStore {
                 requester: requester.to_string(),
                 credits,
                 exchange_id: exchange_id.to_string(),
+                kind: default_kind(),
             });
         }
         // Running totals are the permanent balance source: updated once per
@@ -397,6 +415,73 @@ impl ExchangeStore {
             // Collect first: borrowing inner.data.entries inside the
             // seen_ids.extend(..) call conflicts with the DerefMut borrow
             // the receiver needs (E0502 through the MutexGuard).
+            let ids: Vec<String> = inner
+                .data
+                .entries
+                .iter()
+                .map(|e| e.exchange_id.clone())
+                .collect();
+            inner.seen_ids.clear();
+            inner.seen_ids.extend(ids);
+        }
+        inner.dirty = true;
+        let _ = self.save(&inner);
+        RecordOutcome::Recorded
+    }
+
+    /// Record a peer-to-peer token transfer: `sender` loses `credits` from
+    /// their exchange balance and `recipient` gains the same amount. Two
+    /// audit entries are stored (`kind = "transfer"`), with provider=sender
+    /// and requester=recipient; totals are updated in the reversed direction
+    /// relative to a normal exchange (sender consumed, recipient supplied).
+    /// Invalid credits are ignored and counted in `invalid_count`; a
+    /// repeated `transfer_id` is a no-op (`duplicate_count`); self-transfer
+    /// is a no-op (`self_service_count`).
+    pub fn record_transfer(
+        &self,
+        sender: &str,
+        recipient: &str,
+        credits: f64,
+        transfer_id: &str,
+    ) -> RecordOutcome {
+        if !credits.is_finite() || credits <= 0.0 {
+            let mut inner = self.lock();
+            inner.data.invalid_count += 1;
+            inner.dirty = true;
+            let _ = self.save(&inner);
+            return RecordOutcome::Duplicate;
+        }
+        let mut inner = self.lock();
+        if inner.seen_ids.contains(transfer_id) {
+            inner.data.duplicate_count += 1;
+            inner.dirty = true;
+            let _ = self.save(&inner);
+            return RecordOutcome::Duplicate;
+        }
+        if sender == recipient {
+            inner.data.self_service_count += 1;
+            inner.dirty = true;
+            let _ = self.save(&inner);
+            return RecordOutcome::SelfService;
+        }
+        let ts = now();
+        for _ in 0..2 {
+            inner.data.entries.push(ExchangeEntry {
+                ts,
+                provider: sender.to_string(),
+                requester: recipient.to_string(),
+                credits,
+                exchange_id: transfer_id.to_string(),
+                kind: "transfer".to_string(),
+            });
+        }
+        // Transfers reverse the exchange orientation: the sender consumes,
+        // the recipient supplies (so the recipient's balance rises).
+        inner.data.totals.entry(sender.to_string()).or_default().consumed_total += credits;
+        inner.data.totals.entry(recipient.to_string()).or_default().supplied_total += credits;
+        Self::prune_entries(&mut inner.data.entries, self.max_entries);
+        inner.seen_ids.insert(transfer_id.to_string());
+        if inner.seen_ids.len() > self.max_entries {
             let ids: Vec<String> = inner
                 .data
                 .entries
@@ -921,6 +1006,145 @@ mod tests {
         assert_eq!(stats.duplicate_count, 0);
         assert_eq!(store.balance("alice"), 0.0);
         assert_eq!(store.balance("bob"), 0.0);
+    }
+
+    #[test]
+    fn transfer_moves_balances_both_ways() {
+        let store = open_tmp("transfer-moves");
+        // alice supplies 500 to seed, then transfers 200 to bob.
+        store.record_exchange("alice", "carol", 500.0, "seed-a");
+        assert_eq!(
+            store.record_transfer("alice", "bob", 200.0, "tr-1"),
+            RecordOutcome::Recorded
+        );
+        assert!((store.balance("alice") - 300.0).abs() < 1e-9);
+        assert!((store.balance("bob") - 200.0).abs() < 1e-9);
+        assert!((store.supplied_total("bob") - 200.0).abs() < 1e-9);
+        assert!((store.consumed_total("alice") - 200.0).abs() < 1e-9);
+        let entries = store.recent("alice", 10);
+        let transfer_entries: Vec<_> = entries
+            .iter()
+            .filter(|e| e.exchange_id == "tr-1")
+            .collect();
+        assert_eq!(transfer_entries.len(), 2);
+        assert!(transfer_entries.iter().all(|e| e.kind == "transfer"));
+        assert!(transfer_entries
+            .iter()
+            .all(|e| e.provider == "alice" && e.requester == "bob"));
+    }
+
+    #[test]
+    fn transfer_duplicate_id_is_idempotent() {
+        let store = open_tmp("transfer-dup");
+        store.record_exchange("alice", "carol", 500.0, "seed-a");
+        assert_eq!(
+            store.record_transfer("alice", "bob", 100.0, "tr-dup"),
+            RecordOutcome::Recorded
+        );
+        assert_eq!(
+            store.record_transfer("alice", "bob", 100.0, "tr-dup"),
+            RecordOutcome::Duplicate
+        );
+        assert_eq!(store.stats().entries, 4); // seed pair + transfer pair
+        assert_eq!(store.stats().duplicate_count, 1);
+        assert!((store.balance("alice") - 400.0).abs() < 1e-9);
+        assert!((store.balance("bob") - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn transfer_self_no_op() {
+        let store = open_tmp("transfer-self");
+        assert_eq!(
+            store.record_transfer("alice", "alice", 100.0, "tr-self"),
+            RecordOutcome::SelfService
+        );
+        assert_eq!(store.stats().entries, 0);
+        assert_eq!(store.stats().self_service_count, 1);
+        assert_eq!(store.balance("alice"), 0.0);
+    }
+
+    #[test]
+    fn transfer_invalid_credits_no_op() {
+        let store = open_tmp("transfer-invalid");
+        for (credits, id) in [(0.0, "tr-bad-0"), (-5.0, "tr-bad-neg"), (f64::NAN, "tr-bad-nan")] {
+            assert_eq!(
+                store.record_transfer("alice", "bob", credits, id),
+                RecordOutcome::Duplicate
+            );
+        }
+        let stats = store.stats();
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.invalid_count, 3);
+        assert_eq!(stats.duplicate_count, 0);
+        assert_eq!(store.balance("alice"), 0.0);
+        assert_eq!(store.balance("bob"), 0.0);
+    }
+
+    #[test]
+    fn totals_from_entries_rebuilds_transfer_reversed() {
+        let entries = vec![
+            ExchangeEntry {
+                ts: 1.0,
+                provider: "alice".to_string(),
+                requester: "bob".to_string(),
+                credits: 100.0,
+                exchange_id: "ex-1".to_string(),
+                kind: "exchange".to_string(),
+            },
+            ExchangeEntry {
+                ts: 1.0,
+                provider: "alice".to_string(),
+                requester: "bob".to_string(),
+                credits: 100.0,
+                exchange_id: "ex-1".to_string(),
+                kind: "exchange".to_string(),
+            },
+            ExchangeEntry {
+                ts: 2.0,
+                provider: "alice".to_string(),
+                requester: "bob".to_string(),
+                credits: 40.0,
+                exchange_id: "tr-1".to_string(),
+                kind: "transfer".to_string(),
+            },
+            ExchangeEntry {
+                ts: 2.0,
+                provider: "alice".to_string(),
+                requester: "bob".to_string(),
+                credits: 40.0,
+                exchange_id: "tr-1".to_string(),
+                kind: "transfer".to_string(),
+            },
+        ];
+        let totals = ExchangeStore::totals_from_entries(&entries);
+        // Exchange: alice supplied 100, bob consumed 100.
+        assert!((totals["alice"].supplied_total - 100.0).abs() < 1e-9);
+        assert!((totals["bob"].consumed_total - 100.0).abs() < 1e-9);
+        // Transfer: alice sent 40 (consumed), bob received 40 (supplied).
+        assert!((totals["alice"].consumed_total - 40.0).abs() < 1e-9);
+        assert!((totals["bob"].supplied_total - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn transfer_persists_across_reopen() {
+        let path = temp_path("transfer-persist");
+        {
+            let store = ExchangeStore::open(&path).unwrap();
+            store.record_exchange("alice", "carol", 500.0, "seed-a");
+            assert_eq!(
+                store.record_transfer("alice", "bob", 125.0, "tr-persist"),
+                RecordOutcome::Recorded
+            );
+        }
+        let store = ExchangeStore::open(&path).unwrap();
+        assert!((store.balance("alice") - 375.0).abs() < 1e-9);
+        assert!((store.balance("bob") - 125.0).abs() < 1e-9);
+        // Dedupe survives reopen (ids reseed from entries).
+        assert_eq!(
+            store.record_transfer("alice", "bob", 125.0, "tr-persist"),
+            RecordOutcome::Duplicate
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
