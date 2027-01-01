@@ -1292,7 +1292,7 @@ byId('comms-worker')?.addEventListener('change', () => {
 // "transfer_recipients" field on the owner-scoped /api/status payload (all other
 // owner accounts, sorted). /api/status never carries the field for admin or
 // master sessions, but admin owners receive it via /api/my-status.
-const transferState = { exchangeBalance: null };
+const transferState = { available: null, recipientsKey: null };
 
 // Scoped My-stats fetch for ADMIN-OWNER sessions (Jan 1 2027). Plain owners
 // already receive the scoped fields on /api/status; admin owners get the
@@ -1325,30 +1325,36 @@ function renderTransfer(recipients, contribution) {
   const select = byId('transfer-to');
   if (!Array.isArray(recipients) || recipients.length === 0) {
     card.hidden = true;
-    transferState.exchangeBalance = null;
+    transferState.available = null;
     return;
   }
-  // Preserve the operator's current choice across re-renders when possible.
-  const previous = select.value;
-  select.replaceChildren();
-  for (const name of recipients) {
-    const opt = document.createElement('option');
-    opt.value = name;
-    opt.textContent = name;
-    select.append(opt);
+  // Rebuild the recipient options ONLY when the list actually changes: the
+  // status poll fires every ~3s and rebuilding the options closes an open
+  // dropdown mid-selection (Doug, Jan 1 2027: "very hard to select who it
+  // is because the screen keeps refreshing").
+  const listKey = recipients.join('\n');
+  if (transferState.recipientsKey !== listKey) {
+    transferState.recipientsKey = listKey;
+    const previous = select.value;
+    select.replaceChildren();
+    for (const name of recipients) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      select.append(opt);
+    }
+    if (Array.from(select.options).some(o => o.value === previous)) select.value = previous;
   }
-  if (Array.from(select.options).some(o => o.value === previous)) select.value = previous;
-  // Exchange balance = contribution.earned_breakdown.exchange (NOT spendable —
-  // held reservations can reduce what is actually transferable, and the server
-  // is the authority; this is a soft pre-check only).
-  const breakdown = contribution && typeof contribution.earned_breakdown === 'object'
-    && contribution.earned_breakdown !== null ? contribution.earned_breakdown : null;
-  const exchange = breakdown && Number.isFinite(Number(breakdown.exchange))
-    ? Number(breakdown.exchange) : null;
+  // Available to send = contribution.transfer_available (exchange spendable
+  // + ledger spendable — the full earned balance). The soft pre-check uses
+  // it; the server is the authority. Falls back to earned credits when the
+  // field is absent (older payload).
+  const available = contribution && Number.isFinite(Number(contribution.transfer_available))
+    ? Number(contribution.transfer_available) : null;
   const earned = contribution && Number.isFinite(Number(contribution.earned_credits))
     ? Number(contribution.earned_credits) : null;
-  transferState.exchangeBalance = exchange;
-  setText('transfer-exchange', exchange === null ? '—' : fmtAmount(exchange));
+  transferState.available = available;
+  setText('transfer-available', available === null ? '—' : fmtAmount(available));
   setText('transfer-credits', earned === null ? '—' : fmtAmount(earned));
   card.hidden = false;
 }
@@ -1376,10 +1382,10 @@ document.addEventListener('click', async event => {
     transferStatus('Enter an amount greater than 0.', false);
     return;
   }
-  // Soft pre-check against the exchange balance shown on the card; the server
-  // re-validates (402 insufficient_balance) and is the source of truth.
-  if (transferState.exchangeBalance !== null && amount > transferState.exchangeBalance) {
-    transferStatus(`That exceeds your exchange balance (${fmtAmount(transferState.exchangeBalance)}).`, false);
+  // Soft pre-check against the available-to-send figure on the card; the
+  // server re-validates (402 insufficient_balance) and is the source of truth.
+  if (transferState.available !== null && amount > transferState.available) {
+    transferStatus(`That exceeds what you can send (${fmtAmount(transferState.available)}).`, false);
     return;
   }
   button.disabled = true;
@@ -1474,6 +1480,9 @@ function render(data) {
   }
   const transferCard = byId('transfer-card');
   if (transferCard) transferCard.hidden = true;
+  // Reset the recipient-list cache so a re-login rebuilds the options.
+  transferState.available = null;
+  transferState.recipientsKey = null;
   renderCacheTable(data.workers || []);
   const workers = data.workers || [];
   setText('worker-count', workers.length);

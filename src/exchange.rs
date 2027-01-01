@@ -300,6 +300,12 @@ impl ExchangeStore {
         let mut supplied_seen: HashSet<&str> = HashSet::new();
         let mut consumed_seen: HashSet<&str> = HashSet::new();
         for e in entries {
+            // Ledger-funded transfer legs are audit trail only: the balances
+            // moved in the contribution ledger, so a totals rebuild must not
+            // count them here.
+            if e.kind == "ledger_transfer" {
+                continue;
+            }
             let is_transfer = e.kind == "transfer";
             if supplied_seen.insert(e.exchange_id.as_str()) {
                 let provider = if is_transfer { e.requester.clone() } else { e.provider.clone() };
@@ -582,6 +588,64 @@ impl ExchangeStore {
             .filter(|r| r.owner == owner && r.ts >= now - RESERVATION_TTL_SECS)
             .map(|r| r.credits)
             .sum()
+    }
+
+    /// Ledger-funded leg of a peer-to-peer transfer (marketplace v1, Jan 1
+    /// 2027). Records ONE audit entry (provider=sender, requester=recipient,
+    /// kind "ledger_transfer") but touches NO totals: the movement happened
+    /// in the contribution ledger (transfer_debit/transfer_credit), not in
+    /// the exchange. Keeping the entry here means the whole transfer story
+    /// — exchange part and ledger part — reads from one entries list.
+    pub fn record_transfer_ledger_leg(
+        &self,
+        sender: &str,
+        recipient: &str,
+        credits: f64,
+        transfer_id: &str,
+    ) -> RecordOutcome {
+        if !credits.is_finite() || credits <= 0.0 {
+            let mut inner = self.lock();
+            inner.data.invalid_count += 1;
+            inner.dirty = true;
+            let _ = self.save(&inner);
+            return RecordOutcome::Duplicate;
+        }
+        let mut inner = self.lock();
+        if inner.seen_ids.contains(transfer_id) {
+            inner.data.duplicate_count += 1;
+            inner.dirty = true;
+            let _ = self.save(&inner);
+            return RecordOutcome::Duplicate;
+        }
+        if sender == recipient {
+            inner.data.self_service_count += 1;
+            inner.dirty = true;
+            let _ = self.save(&inner);
+            return RecordOutcome::SelfService;
+        }
+        inner.data.entries.push(ExchangeEntry {
+            ts: now(),
+            provider: sender.to_string(),
+            requester: recipient.to_string(),
+            credits,
+            exchange_id: transfer_id.to_string(),
+            kind: "ledger_transfer".to_string(),
+        });
+        Self::prune_entries(&mut inner.data.entries, self.max_entries);
+        inner.seen_ids.insert(transfer_id.to_string());
+        if inner.seen_ids.len() > self.max_entries {
+            let ids: Vec<String> = inner
+                .data
+                .entries
+                .iter()
+                .map(|e| e.exchange_id.clone())
+                .collect();
+            inner.seen_ids.clear();
+            inner.seen_ids.extend(ids);
+        }
+        inner.dirty = true;
+        let _ = self.save(&inner);
+        RecordOutcome::Recorded
     }
 
     /// Balance - outstanding reservations. May be negative.
@@ -1006,6 +1070,36 @@ mod tests {
         assert_eq!(stats.duplicate_count, 0);
         assert_eq!(store.balance("alice"), 0.0);
         assert_eq!(store.balance("bob"), 0.0);
+    }
+
+    #[test]
+    fn ledger_transfer_leg_is_audit_only() {
+        // Marketplace v1 (Jan 1 2027): the ledger-funded part of a transfer
+        // is recorded as an entry but must NOT move exchange totals — the
+        // balances moved in the contribution ledger. A totals rebuild skips
+        // these entries too.
+        let store = open_tmp("transfer-ledger-leg");
+        store.record_exchange("alice", "carol", 500.0, "seed-a");
+        let before = store.balance("alice");
+        assert_eq!(
+            store.record_transfer_ledger_leg("alice", "bob", 200.0, "tr-ll-1"),
+            RecordOutcome::Recorded
+        );
+        assert!((store.balance("alice") - before).abs() < 1e-9,
+            "ledger leg leaves exchange balance untouched");
+        assert!((store.balance("bob") - 0.0).abs() < 1e-9);
+        assert!((store.supplied_total("bob") - 0.0).abs() < 1e-9);
+        assert!((store.consumed_total("alice") - 0.0).abs() < 1e-9);
+        // Audit entry present, duplicate id idempotent.
+        let entries = store.recent("alice", 10);
+        assert!(entries.iter().any(|e| e.exchange_id == "tr-ll-1"
+            && e.kind == "ledger_transfer"
+            && e.provider == "alice" && e.requester == "bob"));
+        assert_eq!(
+            store.record_transfer_ledger_leg("alice", "bob", 200.0, "tr-ll-1"),
+            RecordOutcome::Duplicate
+        );
+        assert!(entries.iter().any(|e| e.exchange_id == "tr-ll-1"));
     }
 
     #[test]

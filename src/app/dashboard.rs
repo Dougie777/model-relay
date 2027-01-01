@@ -523,6 +523,14 @@ fn owner_status(state: &AppState, name: &str) -> Value {
         .collect();
     transfer_recipients.sort();
     object.insert("transfer_recipients".to_string(), json!(transfer_recipients));
+    // Available to send (marketplace v1): the owner's full earned balance —
+    // exchange spendable + ledger spendable. This is the number the Send
+    // tokens card shows and enforces.
+    let exchange_available = state.core.exchange.spendable(name);
+    let ledger_available = state.ledger.owner(name)
+        .map(|credits| credits.spendable()).unwrap_or(0.0);
+    object.insert("transfer_available".to_string(),
+        json!(exchange_available + ledger_available));
 
     // My stats: contributed vs withdrawn, own vs other server split.
     let credits = state.ledger.owner(name);
@@ -732,7 +740,15 @@ pub async fn transfer_tokens(
             ));
         }
     };
-    let available = state.core.exchange.spendable(&sender);
+    // Available to send = the owner's FULL earned balance: exchange balance
+    // (minus held reservations) + spendable contribution credits (Jan 1 2027:
+    // Doug's account carries a negative exchange balance alongside a large
+    // contribution balance — the token balance he sees on the dashboard is
+    // the SUM, and transfers draw on that sum).
+    let exchange_available = state.core.exchange.spendable(&sender);
+    let ledger_available = state.ledger.owner(&sender)
+        .map(|credits| credits.spendable()).unwrap_or(0.0);
+    let available = exchange_available + ledger_available;
     if amount > available + 1e-9 {
         return error_response(RelayError::new(
             402,
@@ -741,27 +757,55 @@ pub async fn transfer_tokens(
         ));
     }
 
+    // Split funding: the exchange balance funds the transfer first (same
+    // currency unit as the exchange-side bookkeeping), the remainder comes
+    // from the ledger's spendable credits. The exchange part conserves
+    // within the exchange store; the ledger part conserves within the
+    // contribution ledger. The recipient's earned credits rise by the full
+    // amount either way, and the sender's fall by exactly the amount.
+    let exchange_part = exchange_available.max(0.0).min(amount);
+    let ledger_part = amount - exchange_part;
+
     // Server-generated idempotency key; the store dedupes on it like a lease id.
     let transfer_id = uuid::Uuid::new_v4().to_string();
-    match state.core.exchange.record_transfer(&sender, to, amount, &transfer_id) {
-        crate::exchange::RecordOutcome::Recorded => {
-            let from_transferable = state.core.exchange.spendable(&sender);
-            let to_earned_credits = state.core.earned_credits(to);
-            (StatusCode::OK, Json(json!({
-                "ok": true,
-                "from": sender,
-                "to": to,
-                "amount": amount,
-                "from_transferable": from_transferable,
-                "to_earned_credits": to_earned_credits,
-            }))).into_response()
+    if ledger_part > 0.0 {
+        if state.ledger.transfer_debit(&sender, ledger_part).is_err() {
+            return error_response(RelayError::new(
+                402,
+                "insufficient_balance",
+                "Insufficient transferable balance.",
+            ));
         }
-        _ => error_response(RelayError::new(
-            500,
-            "transfer_failed",
-            "The transfer could not be recorded.",
-        )),
+        state.ledger.transfer_credit(to, ledger_part);
+        let ledger_leg_id = format!("{transfer_id}-ledger");
+        state.core.exchange.record_transfer_ledger_leg(
+            &sender, to, ledger_part, &ledger_leg_id);
     }
+    if exchange_part > 0.0 {
+        match state.core.exchange.record_transfer(&sender, to, exchange_part, &transfer_id) {
+            crate::exchange::RecordOutcome::Recorded => {}
+            _ => {
+                return error_response(RelayError::new(
+                    500,
+                    "transfer_failed",
+                    "The transfer could not be recorded.",
+                ));
+            }
+        }
+    }
+    let from_transferable = state.core.exchange.spendable(&sender)
+        + state.ledger.owner(&sender).map(|c| c.spendable()).unwrap_or(0.0);
+    let to_earned_credits = state.core.earned_credits(to);
+    (StatusCode::OK, Json(json!({
+        "ok": true,
+        "from": sender,
+        "to": to,
+        "amount": amount,
+        "exchange_part": exchange_part,
+        "ledger_part": ledger_part,
+        "from_transferable": from_transferable,
+        "to_earned_credits": to_earned_credits,
+    }))).into_response()
 }
 
 /// The additive power breakdown for the owner dashboard (plan 2026-12-26

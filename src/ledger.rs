@@ -982,7 +982,45 @@ impl LedgerStore {
         self.trial_credits
     }
 
-    /// Test/admin helper: credit an owner directly (bypasses the speed math).
+    /// Peer-to-peer transfer: debit the SENDER's spendable contribution
+    /// credits (marketplace v1, Jan 1 2027). Combined with the exchange
+    /// balance these ARE the owner's earned credits, so a transfer may draw
+    /// on the ledger when the sender's exchange balance is short or negative
+    /// (Doug: "send tokens from their token balance"). Only spendable credits
+    /// move — the debit check guarantees credits stay >= locked, so the
+    /// solvency reserve is never unlocked, and spendable drops by exactly
+    /// the transferred amount (one-for-one with the recipient's gain).
+    pub fn transfer_debit(&self, owner: &str, credits: f64) -> Result<(), &'static str> {
+        if !credits.is_finite() || credits <= 0.0 {
+            return Err("invalid_amount");
+        }
+        let mut inner = self.lock();
+        let Some(entry) = inner.data.owners.get_mut(owner) else {
+            return Err("insufficient");
+        };
+        if entry.credits - entry.locked + 1e-9 < credits {
+            return Err("insufficient");
+        }
+        entry.credits -= credits;
+        inner.dirty = true;
+        let _ = self.save(&inner);
+        Ok(())
+    }
+
+    /// Peer-to-peer transfer: credit the RECIPIENT. A transfer is a movement,
+    /// not an earning, so the reserve (locked) is untouched: the recipient's
+    /// spendable rises by exactly the transferred amount.
+    pub fn transfer_credit(&self, owner: &str, credits: f64) {
+        if !credits.is_finite() || credits <= 0.0 {
+            return;
+        }
+        let mut inner = self.lock();
+        let entry = inner.data.owners.entry(owner.to_string()).or_default();
+        entry.credits += credits;
+        inner.dirty = true;
+        let _ = self.save(&inner);
+    }
+
     /// Used by e2e tests to put owners on the Tier-1 path; not called from
     /// the request path.
     #[doc(hidden)]
@@ -1044,6 +1082,42 @@ mod tests {
     fn temp_store(name: &str) -> LedgerStore {
         let path = std::env::temp_dir().join(format!("ledger-test-{name}-{}.json", now() as u64));
         LedgerStore::open(path).unwrap()
+    }
+
+    #[test]
+    fn transfer_legs_move_spendable_one_for_one() {
+        // Marketplace v1 (Jan 1 2027): a transfer may draw on the ledger when
+        // the sender's exchange balance is short. Debit/credit must move
+        // spendable by exactly the amount — conservation between sender and
+        // recipient — and never touch the solvency reserve.
+        let store = temp_store("transfer");
+        store.credit_owner_for_test("alice", 1_000.0);
+        store.credit_owner_for_test("bob", 100.0);
+        let alice_before = store.owner("alice").unwrap().spendable();
+        let bob_before = store.owner("bob").unwrap().spendable();
+        let alice_locked_before = store.owner("alice").unwrap().locked;
+
+        store.transfer_debit("alice", 400.0).unwrap();
+        store.transfer_credit("bob", 400.0);
+
+        let alice_after = store.owner("alice").unwrap().spendable();
+        let bob_after = store.owner("bob").unwrap().spendable();
+        assert!((alice_before - alice_after - 400.0).abs() < 1e-6,
+            "sender spendable drops by exactly the amount");
+        assert!((bob_after - bob_before - 400.0).abs() < 1e-6,
+            "recipient spendable rises by exactly the amount");
+        assert!((store.owner("alice").unwrap().locked - alice_locked_before).abs() < 1e-9,
+            "solvency reserve untouched");
+
+        // Over-spendable debits are refused; the reserve can never be unlocked
+        // to fund a transfer.
+        let spendable = store.owner("alice").unwrap().spendable();
+        assert!(store.transfer_debit("alice", spendable + 1.0).is_err());
+        assert!((store.owner("alice").unwrap().spendable() - spendable).abs() < 1e-9,
+            "refused debit changed nothing");
+        assert!(store.transfer_debit("ghost", 1.0).is_err());
+        assert!(store.transfer_debit("alice", 0.0).is_err());
+        assert!(store.transfer_debit("alice", f64::NAN).is_err());
     }
 
     #[test]

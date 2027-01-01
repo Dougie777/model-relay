@@ -225,7 +225,7 @@
           </div>
           <div class="stat-group" id="transfer-card" hidden>
             <h3>Send tokens</h3>
-            <p class="transfer-hint">Transfers draw from your exchange balance (minus any held reservations). Contribution credits can&#39;t be transferred yet.</p>
+            <p class="transfer-hint">Transfers draw from your full earned balance: exchange balance first (minus any held reservations), then contribution credits.</p>
             <div class="transfer-row">
               <div class="transfer-field">
                 <label for="transfer-to">Recipient</label>
@@ -238,7 +238,7 @@
               <button id="transfer-send" class="primary" type="button">Send</button>
             </div>
             <div class="transfer-readouts">
-              <article><p>Exchange balance</p><strong id="transfer-exchange">&mdash;</strong></article>
+              <article><p>Available to send</p><strong id="transfer-available">&mdash;</strong></article>
               <article><p>Earned credits</p><strong id="transfer-credits">&mdash;</strong></article>
             </div>
             <p id="transfer-status" class="transfer-status" role="alert" aria-live="alert"></p>

@@ -2357,6 +2357,60 @@ async fn my_status_serves_scoped_payload_to_admin_owners() {
 }
 
 #[tokio::test]
+async fn token_transfer_draws_on_combined_earned_balance() {
+    // Jan 1 2027 (Doug: "it shows I have -600,000 tokens... I own half the
+    // cluster"): an owner can carry a NEGATIVE exchange balance next to a
+    // large contribution-credit balance. The token balance is the SUM, and
+    // transfers draw on that sum — exchange part first, ledger remainder.
+    let server = start_server("transfer-combined", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+        ("carol", "carol-password-1"),
+    ]).await;
+    // alice: exchange balance -100 (consumed more than supplied) but 1,000
+    // ledger credits (part locked as the solvency reserve).
+    server.exchange.record_exchange("carol", "alice", 100.0, "seed-neg");
+    server.ledger.credit_owner_for_test("alice", 1_000.0);
+    let alice_ledger_before = server.ledger.owner("alice").unwrap().spendable();
+    assert!(alice_ledger_before > 400.0, "seeded spendable covers the transfer");
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let alice = owner_cookie(server.port, "alice", "alice-password-1").await;
+
+    // Send 300: exchange part is 0 (balance negative), ledger part 300.
+    let bob_before = server.core.earned_credits("bob");
+    let response = client.post(format!("{base}/api/transfer"))
+        .header("Cookie", &alice)
+        .json(&serde_json::json!({"to": "bob", "amount": 300.0}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["exchange_part"], 0.0);
+    assert_eq!(body["ledger_part"], 300.0);
+    // Conservation: bob's earned credits rose by exactly 300; alice's ledger
+    // spendable fell by exactly 300; her exchange balance is untouched.
+    assert!((server.core.earned_credits("bob") - bob_before - 300.0).abs() < 1e-6);
+    assert!((server.ledger.owner("alice").unwrap().spendable()
+        - (alice_ledger_before - 300.0)).abs() < 1e-6);
+    assert!((server.core.exchange.balance("alice") + 100.0).abs() < 1e-9);
+
+    // The combined limit is enforced: exchange + ledger spendable is all
+    // there is. Overshoot -> 402.
+    let available = server.core.exchange.spendable("alice")
+        + server.ledger.owner("alice").unwrap().spendable();
+    let response = client.post(format!("{base}/api/transfer"))
+        .header("Cookie", &alice)
+        .json(&serde_json::json!({"to": "bob", "amount": available + 50.0}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 402);
+    // Nothing moved on the refused path.
+    assert!((server.ledger.owner("alice").unwrap().spendable()
+        - (alice_ledger_before - 300.0)).abs() < 1e-6);
+}
+
+#[tokio::test]
 async fn token_transfer_contract_owner_auth_and_validation() {
     let server = start_server("token-transfer", &[
         ("alice", "alice-password-1"),
