@@ -223,6 +223,26 @@
             </div>
             <p class="explainer" style="padding-left:0;padding-right:0">Earned Credits are permanent and never expire. Holding earned credits is guaranteed priority — you are never queued behind members without credits, and when multiple credit holders compete, access scales with your balance: a place in line, not a fixed quota. Anyone may also use Open Network Capacity (capacity idle right now) in proportion to their availability score, which is normalized for the time since they joined (capped at 7 days). <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
           </div>
+          <div class="stat-group" id="transfer-card" hidden>
+            <h3>Send tokens</h3>
+            <p class="transfer-hint">Transfers draw from your exchange balance (minus any held reservations). Contribution credits can&#39;t be transferred yet.</p>
+            <div class="transfer-row">
+              <div class="transfer-field">
+                <label for="transfer-to">Recipient</label>
+                <select id="transfer-to" aria-label="Transfer recipient"></select>
+              </div>
+              <div class="transfer-field">
+                <label for="transfer-amount">Amount</label>
+                <input id="transfer-amount" type="number" min="0" step="any" placeholder="0" inputmode="decimal">
+              </div>
+              <button id="transfer-send" class="primary" type="button">Send</button>
+            </div>
+            <div class="transfer-readouts">
+              <article><p>Exchange balance</p><strong id="transfer-exchange">&mdash;</strong></article>
+              <article><p>Earned credits</p><strong id="transfer-credits">&mdash;</strong></article>
+            </div>
+            <p id="transfer-status" class="transfer-status" role="alert" aria-live="alert"></p>
+          </div>
           <div class="stat-group">
             <h3>Contribution credits</h3>
             <div class="stat-row">
